@@ -24,7 +24,9 @@ use super::{
     permissions::{self, Verdict},
     providers::ProviderService,
     runtimes,
-    sessions::{self, Journal, Message, MessageRole, RuntimeKind, TraceEntry, TurnStatus},
+    sessions::{
+        self, ApprovalRecord, Journal, Message, MessageRole, RuntimeKind, TraceEntry, TurnStatus,
+    },
     store::Store,
     workspaces,
 };
@@ -100,6 +102,7 @@ pub(super) enum AgentEvent {
     ApprovalClosed {
         turn_id: Uuid,
         approval_id: Uuid,
+        record: Option<ApprovalRecord>,
     },
     TitleUpdated {
         turn_id: Uuid,
@@ -207,13 +210,18 @@ impl Agents {
             emit: &emit,
         };
         let result = (|| {
+            let mode = permissions::get(
+                store,
+                permissions::PermissionScope::Session { session_id: id },
+            )?
+            .effective_mode;
             let driver = spawn(session.runtime, &root, session.provider_id)?;
-            let remote_id = driver.connect(&root, session.runtime_session_id.as_deref())?;
+            let remote_id = driver.connect(&root, session.runtime_session_id.as_deref(), mode)?;
             sessions::mark_used(store, id, Some(&remote_id))?;
             if active.control.cancelled.load(Ordering::Relaxed) {
                 return Ok(TurnStatus::Cancelled);
             }
-            let turn = driver.prompt(remote_id, input)?;
+            let turn = driver.prompt(remote_id, input, mode)?;
             drive(
                 store,
                 session.workspace_id,
@@ -335,6 +343,36 @@ struct TurnOutput<'a> {
 }
 
 impl TurnOutput<'_> {
+    fn record_approval(
+        &mut self,
+        approval: &Approval,
+        decision: Decision,
+        automatic: bool,
+    ) -> ApprovalRecord {
+        let request = approval.permission_request();
+        let title = match request.tool {
+            permissions::ToolCategory::Command => "Run a command",
+            permissions::ToolCategory::FileWrite => "Edit files",
+            permissions::ToolCategory::FileRead => "Read files",
+            permissions::ToolCategory::Mcp => "Use an MCP tool",
+            permissions::ToolCategory::Web => "Access the web",
+            permissions::ToolCategory::Any => approval.details["toolCall"]["title"]
+                .as_str()
+                .unwrap_or("Use a tool"),
+        };
+        let record = ApprovalRecord {
+            id: approval.public_id,
+            title: title.chars().take(200).collect(),
+            target: request.targets.join("\n"),
+            allowed: matches!(decision, Decision::AllowOnce),
+            automatic,
+        };
+        self.trace.push(TraceEntry::Approval {
+            record: record.clone(),
+        });
+        record
+    }
+
     fn mark_tool_boundary(&mut self) {
         if !self.text.is_empty() {
             self.needs_separator = true;
@@ -475,10 +513,7 @@ fn parse_tool_trace(method: &str, params: &Value) -> Option<TraceEntry> {
         if kind != "tool_call" && kind != "tool_call_update" {
             return None;
         }
-        let id = update["toolCallId"]
-            .as_str()
-            .unwrap_or("tool")
-            .to_owned();
+        let id = update["toolCallId"].as_str().unwrap_or("tool").to_owned();
         let title = update["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -556,6 +591,9 @@ fn drive(
     output: &mut TurnOutput<'_>,
 ) -> Result<TurnStatus> {
     let mut approvals = HashMap::<Uuid, Approval>::new();
+    let mut file_changes = HashMap::<String, Value>::new();
+    let mut streamed_messages = std::collections::HashSet::new();
+    let mut acp_completion = None;
     let mut interrupt = None;
     loop {
         if control.cancelled.load(Ordering::Relaxed) {
@@ -563,7 +601,7 @@ fn drive(
                 let cancelled_at = Instant::now();
                 for (_, approval) in approvals.drain() {
                     approval.reply(&driver.rpc, None)?;
-                    close_approval(control, output, approval.public_id);
+                    close_approval(control, output, approval.public_id, None);
                 }
                 driver.interrupt(turn)?;
                 interrupt = Some(cancelled_at);
@@ -573,16 +611,23 @@ fn drive(
             }
         }
         respond_to_approvals(driver, control, output, &mut approvals)?;
-        let message = match driver.events.recv_timeout(Duration::from_millis(50)) {
+        let mut message = match driver.events.recv_timeout(Duration::from_millis(50)) {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(status) = turn.acp_status() {
-                    return status;
+                if acp_completion.is_none() {
+                    acp_completion = turn.acp_status();
                 }
-                continue;
+                if acp_completion.is_none() {
+                    continue;
+                }
+                // The reader can queue the final update between the timeout and the response poll.
+                match driver.events.try_recv() {
+                    Ok(message) => message,
+                    Err(_) => return acp_completion.take().unwrap(),
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = turn.acp_status() {
+                if let Some(status) = acp_completion.take().or_else(|| turn.acp_status()) {
                     return status;
                 }
                 return Err(Error::Runtime(
@@ -590,6 +635,17 @@ fn drive(
                 ));
             }
         };
+        if message["method"] == "item/fileChange/requestApproval"
+            && turn.matches(&message["params"])
+        {
+            let params = &mut message["params"];
+            if let Some(changes) = params["itemId"]
+                .as_str()
+                .and_then(|id| file_changes.get(id))
+            {
+                params["changes"] = changes.clone();
+            }
+        }
         let method = message["method"].as_str().unwrap_or("");
         let params = &message["params"];
         if !turn.matches(params) {
@@ -606,15 +662,18 @@ fn drive(
                         store,
                         workspace_id,
                         session_id,
-                        &approval.permission_request(),
-                    )
-                    .unwrap_or(Verdict::Ask);
+                        approval.permission_request(),
+                    )?;
                     match verdict {
-                        Verdict::Allow => {
-                            approval.reply(&driver.rpc, Some(Decision::AllowOnce))?;
-                        }
-                        Verdict::Deny => {
-                            approval.reply(&driver.rpc, Some(Decision::Deny))?;
+                        Verdict::Allow | Verdict::Deny => {
+                            let decision = if verdict == Verdict::Allow {
+                                Decision::AllowOnce
+                            } else {
+                                Decision::Deny
+                            };
+                            approval.reply(&driver.rpc, Some(decision))?;
+                            let record = output.record_approval(&approval, decision, true);
+                            close_approval(control, output, approval.public_id, Some(record));
                         }
                         Verdict::Ask => {
                             let id = approval.public_id;
@@ -648,7 +707,7 @@ fn drive(
                 .find_map(|(id, entry)| entry.matches(&params["requestId"]).then_some(*id))
             {
                 approvals.remove(&id);
-                close_approval(control, output, id);
+                close_approval(control, output, id, None);
             }
         } else if method == "turn/completed" && driver.kind == RuntimeKind::Codex {
             return match params["turn"]["status"].as_str() {
@@ -665,10 +724,37 @@ fn drive(
                 )),
             };
         } else if let Some(text) = text_delta(method, params) {
+            if method == "item/agentMessage/delta"
+                && !text.is_empty()
+                && let Some(id) = params["itemId"].as_str()
+            {
+                streamed_messages.insert(id.to_owned());
+            }
+            if !output.delta(text)? {
+                control.cancelled.store(true, Ordering::Relaxed);
+            }
+        } else if driver.kind == RuntimeKind::Codex
+            && method == "item/completed"
+            && params["item"]["type"] == "agentMessage"
+            && let Some(id) = params["item"]["id"].as_str()
+            && streamed_messages.insert(id.to_owned())
+            && let Some(text) = params["item"]["text"].as_str()
+        {
             if !output.delta(text)? {
                 control.cancelled.store(true, Ordering::Relaxed);
             }
         } else if reviewable_update(method, params) {
+            let item = &params["item"];
+            if driver.kind == RuntimeKind::Codex
+                && item["type"] == "fileChange"
+                && let Some(id) = item["id"].as_str()
+            {
+                if method == "item/started" && item["changes"].is_array() {
+                    file_changes.insert(id.to_owned(), item["changes"].clone());
+                } else if method == "item/completed" {
+                    file_changes.remove(id);
+                }
+            }
             if is_tool_update(method, params) {
                 output.mark_tool_boundary();
                 output.record_tool_update(method, params);
@@ -729,7 +815,7 @@ fn reviewable_update(method: &str, params: &Value) -> bool {
 fn respond_to_approvals(
     driver: &Driver,
     control: &Control,
-    output: &TurnOutput<'_>,
+    output: &mut TurnOutput<'_>,
     approvals: &mut HashMap<Uuid, Approval>,
 ) -> Result<()> {
     let decisions: Vec<_> = control
@@ -742,17 +828,24 @@ fn respond_to_approvals(
     for (id, decision) in decisions {
         if let Some(approval) = approvals.remove(&id) {
             approval.reply(&driver.rpc, Some(decision))?;
-            close_approval(control, output, id);
+            let record = output.record_approval(&approval, decision, false);
+            close_approval(control, output, id, Some(record));
         }
     }
     Ok(())
 }
 
-fn close_approval(control: &Control, output: &TurnOutput<'_>, id: Uuid) {
+fn close_approval(
+    control: &Control,
+    output: &TurnOutput<'_>,
+    id: Uuid,
+    record: Option<ApprovalRecord>,
+) {
     control.approvals.lock().unwrap().remove(&id);
     (output.emit)(AgentEvent::ApprovalClosed {
         turn_id: output.turn_id,
         approval_id: id,
+        record,
     });
 }
 

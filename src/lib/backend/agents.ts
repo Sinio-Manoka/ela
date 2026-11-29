@@ -1,7 +1,16 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { TerminalEvent } from "./terminal";
 
-export type AgentRuntime = "codex" | "claude" | "openCode";
+export type AgentRuntime = "codex" | "claude" | "gemini" | "antigravity" | "copilot" | "openCode";
+
+export const agentRuntimeLabels: Record<AgentRuntime, string> = {
+  codex: "Codex",
+  claude: "Claude",
+  gemini: "Gemini CLI (legacy)",
+  antigravity: "Google Antigravity",
+  copilot: "GitHub Copilot",
+  openCode: "OpenCode",
+};
 export type TurnStatus = "completed" | "cancelled" | "failed";
 export type ApprovalDecision = "allowOnce" | "deny";
 
@@ -9,7 +18,7 @@ export interface RuntimeInfo {
   kind: AgentRuntime;
   executable: string;
   available: boolean;
-  source: "managed" | "path" | null;
+  source: "managed" | "path" | "localInstall" | null;
 }
 
 export interface RuntimeProbe {
@@ -33,8 +42,17 @@ export interface Session {
   runtimeSessionId?: string;
 }
 
+export interface ApprovalRecord {
+  id: string;
+  title: string;
+  target: string;
+  allowed: boolean;
+  automatic: boolean;
+}
+
 export type MessageTraceEntry =
   | { type: "text"; text: string }
+  | { type: "approval"; record: ApprovalRecord }
   | {
       type: "tool";
       id: string;
@@ -83,7 +101,7 @@ export type AgentEvent = { turnId: string } & (
   | { type: "text"; delta: string }
   | { type: "update"; method: string; data: unknown }
   | { type: "approval"; approvalId: string; method: string; details: unknown; canAllow: boolean }
-  | { type: "approvalClosed"; approvalId: string }
+  | { type: "approvalClosed"; approvalId: string; record: ApprovalRecord | null }
   | { type: "titleUpdated"; title: string }
   | { type: "finished"; status: TurnStatus }
 );

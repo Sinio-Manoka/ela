@@ -117,7 +117,7 @@ pub(super) struct PermissionView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PermissionRequest {
     pub tool: ToolCategory,
-    pub target: Option<String>,
+    pub targets: Vec<String>,
     pub can_allow: bool,
 }
 
@@ -286,7 +286,14 @@ pub(super) fn evaluate_state(
 
     // 1. Deny rules across Session → Workspace → Global always win.
     for level in levels.into_iter().flatten() {
-        if level.deny.iter().any(|rule| rule_matches(rule, request)) {
+        if level.deny.iter().any(|rule| {
+            category_matches(rule, request)
+                && (is_unconditional(rule)
+                    || request
+                        .targets
+                        .iter()
+                        .any(|target| pattern_matches(rule, target)))
+        }) {
             return Verdict::Deny;
         }
     }
@@ -294,7 +301,15 @@ pub(super) fn evaluate_state(
     // 2. Saved Always-Allow rules across Session → Workspace → Global.
     if request.can_allow {
         for level in levels.into_iter().flatten() {
-            if level.allow.iter().any(|rule| rule_matches(rule, request)) {
+            if level.allow.iter().any(|rule| {
+                category_matches(rule, request)
+                    && (is_unconditional(rule)
+                        || (!request.targets.is_empty()
+                            && request
+                                .targets
+                                .iter()
+                                .all(|target| pattern_matches(rule, target))))
+            }) {
                 return Verdict::Allow;
             }
         }
@@ -319,21 +334,17 @@ pub(super) fn evaluate_state(
     }
 }
 
-fn rule_matches(rule: &PermissionRule, request: &PermissionRequest) -> bool {
-    if rule.tool != ToolCategory::Any && rule.tool != request.tool {
-        return false;
-    }
-    let Some(pattern) = rule.pattern.as_deref() else {
-        return true;
-    };
-    if pattern == "*" {
-        return true;
-    }
-    let Some(target) = request.target.as_deref() else {
-        return false;
-    };
+fn category_matches(rule: &PermissionRule, request: &PermissionRequest) -> bool {
+    rule.tool == ToolCategory::Any || rule.tool == request.tool
+}
+
+fn is_unconditional(rule: &PermissionRule) -> bool {
+    matches!(rule.pattern.as_deref(), None | Some("*"))
+}
+
+fn pattern_matches(rule: &PermissionRule, target: &str) -> bool {
     let normalized_target = target.replace('\\', "/");
-    let normalized_pattern = pattern.replace('\\', "/");
+    let normalized_pattern = rule.pattern.as_deref().unwrap_or("*").replace('\\', "/");
     GlobBuilder::new(&normalized_pattern)
         .case_insensitive(cfg!(windows))
         .build()
@@ -342,10 +353,9 @@ fn rule_matches(rule: &PermissionRule, request: &PermissionRequest) -> bool {
 }
 
 fn validate_glob(pattern: &str) -> Result<()> {
-    GlobBuilder::new(pattern)
-        .build()
-        .map(|_| ())
-        .map_err(|_| Error::InvalidInput("Enter a valid glob pattern (e.g. git status* or src/**)."))
+    GlobBuilder::new(pattern).build().map(|_| ()).map_err(|_| {
+        Error::InvalidInput("Enter a valid glob pattern (e.g. git status* or src/**).")
+    })
 }
 
 fn clean_optional(value: Option<String>, max_len: usize) -> Result<Option<String>> {
@@ -357,7 +367,9 @@ fn clean_optional(value: Option<String>, max_len: usize) -> Result<Option<String
         return Ok(None);
     }
     if trimmed.chars().count() > max_len || trimmed.chars().any(char::is_control) {
-        return Err(Error::InvalidInput("Pattern or note is too long or invalid."));
+        return Err(Error::InvalidInput(
+            "Pattern or note is too long or invalid.",
+        ));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -400,9 +412,46 @@ mod tests {
     fn cmd(command: &str) -> PermissionRequest {
         PermissionRequest {
             tool: ToolCategory::Command,
-            target: Some(command.into()),
+            targets: vec![command.into()],
             can_allow: true,
         }
+    }
+
+    #[test]
+    fn multi_file_changes_require_all_targets_to_be_allowed_and_any_deny_wins() {
+        let workspace = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let mut state = PermissionState::default();
+        state.global.allow.push(PermissionRule {
+            id: Uuid::new_v4(),
+            tool: ToolCategory::FileWrite,
+            pattern: Some("src/**".into()),
+            note: None,
+        });
+        let mut request = PermissionRequest {
+            tool: ToolCategory::FileWrite,
+            targets: vec!["src/new.txt".into(), "README.md".into()],
+            can_allow: true,
+        };
+        assert_eq!(
+            evaluate_state(&state, workspace, session, &request),
+            Verdict::Ask
+        );
+        request.targets[1] = "src/existing.txt".into();
+        assert_eq!(
+            evaluate_state(&state, workspace, session, &request),
+            Verdict::Allow
+        );
+        state.global.deny.push(PermissionRule {
+            id: Uuid::new_v4(),
+            tool: ToolCategory::FileWrite,
+            pattern: Some("src/existing.txt".into()),
+            note: None,
+        });
+        assert_eq!(
+            evaluate_state(&state, workspace, session, &request),
+            Verdict::Deny
+        );
     }
 
     #[test]
@@ -413,7 +462,7 @@ mod tests {
         let session =
             sessions::create(&store, ws.id, RuntimeKind::Codex, "Chat".into(), None).unwrap();
 
-        // Default Global mode is Auto -> asks on runtime approval requests.
+        // Default Global mode is Ask.
         assert_eq!(
             evaluate(&store, ws.id, session.id, &cmd("git status")).unwrap(),
             Verdict::Ask
@@ -441,7 +490,9 @@ mod tests {
         // Workspace sets AllowAll -> inherits to Session, auto-approves safe commands.
         set_mode(
             &store,
-            PermissionScope::Workspace { workspace_id: ws.id },
+            PermissionScope::Workspace {
+                workspace_id: ws.id,
+            },
             Some(PermissionMode::AllowAll),
         )
         .unwrap();
@@ -511,7 +562,7 @@ mod tests {
                 session.id,
                 &PermissionRequest {
                     tool: ToolCategory::Command,
-                    target: Some("git status".into()),
+                    targets: vec!["git status".into()],
                     can_allow: false,
                 }
             )

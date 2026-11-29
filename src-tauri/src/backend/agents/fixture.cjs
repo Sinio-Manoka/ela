@@ -1,5 +1,6 @@
 const readline = require("node:readline");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const [runtime, scenario] = process.argv.slice(1);
 const codex = runtime === "codex";
 const session = "fixture-session";
@@ -8,6 +9,10 @@ const notifications = codex ? { threadId: session, turnId } : { sessionId: sessi
 let promptId;
 let resumed = false;
 let selectedModel;
+const fileScenarios = ["file-approve", "file-deny", "file-allow-all", "file-deny-rule", "file-auto"];
+const fileScenario = fileScenarios.includes(scenario);
+const outputFile = "approval-fixture.txt";
+const approvalPolicy = scenario === "file-auto" ? "on-request" : "untrusted";
 
 function send(message) {
   if (!codex) message.jsonrpc = "2.0";
@@ -17,7 +22,7 @@ const reply = (id, result) => send({ id, result });
 const emit = (method, params) => send({ method, params: { ...notifications, ...params } });
 
 function text(value) {
-  if (codex) emit("item/agentMessage/delta", { delta: value });
+  if (codex) emit("item/agentMessage/delta", { itemId: "streamed-message", delta: value });
   else emit("session/update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } });
 }
 
@@ -40,13 +45,25 @@ function prompt(message) {
     assert.equal(entries[0].text, "hello");
   }
   if (codex) {
-    assert.equal(message.params.approvalPolicy, "on-request");
+    assert.equal(message.params.approvalPolicy, approvalPolicy);
+    assert.equal(message.params.approvalsReviewer, "user");
     assert.equal(message.params.sandboxPolicy.type, "readOnly");
     reply(message.id, { turn: { id: turnId } });
   } else promptId = message.id;
   if (scenario === "disconnect") process.exit(0);
   text(resumed ? "resumed" : "first");
   if (scenario === "cancel") return;
+  if (fileScenario) {
+    emit("item/started", { item: {
+      id: "file-item", type: "fileChange", status: "inProgress",
+      changes: [{ path: outputFile, kind: { type: "add" }, diff: "+approved" }],
+    } });
+    send({
+      id: "file-approval", method: "item/fileChange/requestApproval",
+      params: { ...notifications, itemId: "file-item" },
+    });
+    return;
+  }
   if (scenario === "approve" || scenario === "deny") {
     const id = "fixture-approval";
     if (codex) send({
@@ -68,12 +85,23 @@ function prompt(message) {
     return;
   }
   text(" reply");
+  if (scenario === "completed-message") {
+    emit("item/completed", { item: { id: "streamed-message", type: "agentMessage", text: "first reply" } });
+    emit("item/completed", { item: { id: "final-message", type: "agentMessage", text: "\nFinal answer." } });
+  }
   finish(false);
 }
 
 const io = readline.createInterface({ input: process.stdin });
 io.on("line", (line) => {
   const message = JSON.parse(line);
+  if (message.id === "file-approval") {
+    const accepted = scenario === "file-approve" || scenario === "file-allow-all";
+    assert.equal(message.result.decision, accepted ? "accept" : "decline");
+    if (accepted) fs.writeFileSync(outputFile, "approved", { flag: "wx" });
+    finish(false);
+    return;
+  }
   if (message.id === "fixture-approval") {
     const accepted = scenario === "approve";
     if (codex) assert.equal(message.result.decision, accepted ? "accept" : "decline");
@@ -96,8 +124,13 @@ io.on("line", (line) => {
       // fall through
     case "thread/start":
       assert.equal(message.params.sandbox, "read-only");
-      assert.equal(message.params.approvalPolicy, "on-request");
-      reply(message.id, { thread: { id: session } });
+      assert.equal(message.params.approvalPolicy, approvalPolicy);
+      assert.equal(message.params.approvalsReviewer, "user");
+      reply(message.id, {
+        thread: { id: session }, approvalPolicy,
+        approvalsReviewer: scenario === "unexpected-reviewer" ? "auto_review" : "user",
+        sandbox: { type: "readOnly" },
+      });
       break;
     case "session/load":
       assert.equal(message.params.sessionId, session);

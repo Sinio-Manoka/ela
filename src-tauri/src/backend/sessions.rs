@@ -20,6 +20,9 @@ use super::{
 pub(super) enum RuntimeKind {
     Codex,
     Claude,
+    Gemini,
+    Antigravity,
+    Copilot,
     OpenCode,
 }
 
@@ -28,6 +31,9 @@ impl RuntimeKind {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude-agent-acp",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
+            Self::Copilot => "copilot",
             Self::OpenCode => "opencode",
         }
     }
@@ -79,6 +85,16 @@ pub(super) enum TurnStatus {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ApprovalRecord {
+    pub id: Uuid,
+    pub title: String,
+    pub target: String,
+    pub allowed: bool,
+    pub automatic: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(super) enum TraceEntry {
     Text {
@@ -92,6 +108,9 @@ pub(super) enum TraceEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
         state: String,
+    },
+    Approval {
+        record: ApprovalRecord,
     },
 }
 
@@ -441,7 +460,9 @@ impl Journal {
 
     pub fn replace(&self, messages: &[Message]) -> Result<()> {
         fs::create_dir_all(&self.base)?;
-        let temp = self.base.join(format!("{}-{}.tmp", self.id, Uuid::new_v4()));
+        let temp = self
+            .base
+            .join(format!("{}-{}.tmp", self.id, Uuid::new_v4()));
         let mut file = File::create_new(&temp)?;
         for message in messages {
             let mut bytes = serde_json::to_vec(message)?;
@@ -783,7 +804,12 @@ mod tests {
         );
         assert!(!root.join("created-in-turn-2.txt").exists());
         assert_eq!(history(&store, session.id).unwrap().len(), 2);
-        assert!(get(&store, session.id).unwrap().runtime_session_id.is_none());
+        assert!(
+            get(&store, session.id)
+                .unwrap()
+                .runtime_session_id
+                .is_none()
+        );
     }
 
     #[test]
@@ -809,8 +835,8 @@ mod tests {
         );
 
         // Once named, subsequent prompts do not overwrite the title.
-        let second = auto_rename_if_default(&store, session.id, "Something completely different")
-            .unwrap();
+        let second =
+            auto_rename_if_default(&store, session.id, "Something completely different").unwrap();
         assert!(second.is_none());
     }
 }

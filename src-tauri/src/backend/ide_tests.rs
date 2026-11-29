@@ -148,11 +148,12 @@ fn frontend_contract_preserves_stream_and_scope_fields() {
     let event = serde_json::to_value(AgentEvent::ApprovalClosed {
         turn_id: id,
         approval_id: id,
+        record: None,
     })
     .unwrap();
     assert_eq!(
         event,
-        json!({"type":"approvalClosed", "turnId":id, "approvalId":id})
+        json!({"type":"approvalClosed", "turnId":id, "approvalId":id, "record":null})
     );
     let error = serde_json::to_value(Error::Conflict("stale")).unwrap();
     assert_eq!(error, json!({"code":"conflict", "message":"stale"}));
@@ -330,6 +331,7 @@ fn git_status_and_diffs_respect_workspace_boundaries() {
     git_fixture(root, &["mv", "sub/original name.txt", "sub/new name.txt"]);
     fs::write(sub.join("updating.txt"), "after\n").unwrap();
     fs::write(sub.join("new.txt"), "untracked fixture\n").unwrap();
+    fs::write(sub.join("untracked.bin"), [0, 4, 9]).unwrap();
     fs::write(root.join("outside.txt"), "changed outside\n").unwrap();
 
     let status = git::status(&sub).unwrap();
@@ -347,6 +349,27 @@ fn git_status_and_diffs_respect_workspace_boundaries() {
             .any(|change| change.index == '?' && change.path == "new.txt")
     );
     assert!(!status.iter().any(|change| change.path == "outside.txt"));
+    let summary = serde_json::to_value(git::summary(&sub).unwrap()).unwrap();
+    assert_eq!(summary["added"], 2);
+    assert_eq!(summary["removed"], 1);
+    assert_eq!(summary["partial"], false);
+    let summary_changes = summary["changes"].as_array().unwrap();
+    assert_eq!(summary_changes.len(), 4);
+    for (path, added, removed, binary) in [
+        ("new.txt", 1, 0, false),
+        ("new name.txt", 0, 0, false),
+        ("updating.txt", 1, 1, false),
+        ("untracked.bin", 0, 0, true),
+    ] {
+        let change = summary_changes
+            .iter()
+            .find(|change| change["path"] == path)
+            .unwrap();
+        assert_eq!(
+            change["lines"],
+            serde_json::json!({ "added": added, "removed": removed, "binary": binary })
+        );
+    }
     assert!(
         git::diff(&sub, git::DiffKind::Staged, None)
             .unwrap()

@@ -14,7 +14,18 @@ import {
   Wrench,
 } from "lucide-react";
 
+import { ChatDetails } from "@/components/chat/ChatDetails";
 import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
+import AIToolApproval, {
+  type ToolCall,
+} from "@/components/kokonutui/ai-tool-approval";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Tooltip,
   TooltipContent,
@@ -28,14 +39,12 @@ import AI_Prompt, {
   type PromptModel,
 } from "@/components/kokonutui/ai-prompt";
 import AITextLoading from "@/components/kokonutui/ai-text-loading";
-import AIToolApproval, {
-  type ToolCall,
-} from "@/components/kokonutui/ai-tool-approval";
 import AIToolCalls, {
   type ToolCallItem,
   type ToolTraceItem,
 } from "@/components/kokonutui/ai-tool-calls";
 import {
+  agentRuntimeLabels,
   answerAgentApproval,
   cancelAgentTurn,
   getSessionHistory,
@@ -43,6 +52,8 @@ import {
   runtimeInventory,
   sendAgentPrompt,
   type AgentEvent,
+  type AgentRuntime,
+  type ApprovalRecord,
   type Message,
   type MessageTraceEntry,
   type Session,
@@ -53,7 +64,7 @@ import {
   type PermissionMode,
   type PermissionScope,
 } from "@/lib/backend/permissions";
-import { listProviders, type Provider } from "@/lib/backend/providers";
+import { listProviders } from "@/lib/backend/providers";
 import type { Workspace } from "@/lib/backend/workspaces";
 import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
@@ -61,7 +72,12 @@ import { cn } from "@/lib/utils";
 interface ChatViewProps {
   workspace: Workspace;
   session: Session | null;
-  onEnsureSession: (firstPrompt: string) => Promise<Session | null>;
+  onEnsureSession: (
+    firstPrompt: string,
+    runtime: AgentRuntime,
+    providerId?: string,
+  ) => Promise<Session | null>;
+  onSessionReply: (sessionId: string) => void;
   onSessionTitleUpdated?: (
     workspaceId: string,
     sessionId: string,
@@ -69,26 +85,15 @@ interface ChatViewProps {
   ) => void;
 }
 
-const FALLBACK_MODELS: PromptModel[] = [
-  {
-    name: "Claude",
-    description: "Claude Agent ACP runtime",
-    efforts: ["Low", "Medium", "High"],
-    defaultEffort: "Medium",
-  },
-  {
-    name: "Codex",
-    description: "OpenAI Codex App Server",
-    efforts: ["Low", "Medium", "High"],
-    defaultEffort: "Medium",
-  },
-  {
-    name: "OpenCode",
-    description: "OpenCode ACP runtime",
-    efforts: ["Low", "Medium", "High"],
-    defaultEffort: "Medium",
-  },
-];
+type AgentChoice = PromptModel & { runtime: AgentRuntime; providerId?: string };
+
+function agentErrorMessage(cause: unknown, fallback: string) {
+  if (typeof cause === "string" && cause.trim()) return cause;
+  if (typeof cause === "object" && cause !== null && "message" in cause) {
+    if (typeof cause.message === "string" && cause.message.trim()) return cause.message;
+  }
+  return fallback;
+}
 
 const CHAT_COMMANDS: PromptCommand[] = [
   {
@@ -127,6 +132,7 @@ function toApprovalCall(
   event: Extract<AgentEvent, { type: "approval" }>,
 ): ToolCall {
   const details = isRecord(event.details) ? event.details : {};
+  const acpTool = isRecord(details.toolCall) ? details.toolCall : {};
   const isCommand = event.method.includes("command");
   const isFile = event.method.includes("file");
 
@@ -149,11 +155,19 @@ function toApprovalCall(
     ? "Run a command"
     : isFile
       ? "Edit a file"
-      : event.method.replace(/[/_]/g, " ");
+    : typeof acpTool.title === "string"
+      ? acpTool.title
+      : "Review tool call";
 
   let input: ToolCall["input"];
   if (commandStr) {
     input = commandStr;
+  } else if (isFile && Array.isArray(details.changes)) {
+    input = details.changes
+      .flatMap((change: unknown) =>
+        isRecord(change) && typeof change.path === "string" ? [change.path] : [],
+      )
+      .join("\n");
   } else {
     const fields: Record<string, string | number | boolean> = {};
     for (const [k, v] of Object.entries(details)) {
@@ -183,6 +197,7 @@ function toApprovalCall(
     input,
     reason,
     destructive,
+    canAllow: event.canAllow,
     state: "approval-requested",
   };
 }
@@ -317,8 +332,11 @@ function hydrateTimelineFromTrace(
   const entries: TurnTimelineEntry[] = [];
   for (let i = 0; i < trace.length; i += 1) {
     const item = trace[i];
+    if (item.type === "approval") continue;
     if (item.type === "text") {
-      entries.push({ id: `persisted-text-${i}`, type: "text", text: item.text });
+      const last = entries[entries.length - 1];
+      if (last?.type === "text") last.text += item.text;
+      else entries.push({ id: `persisted-text-${i}`, type: "text", text: item.text });
     } else {
       const call: ToolCallItem = {
         id: item.id,
@@ -352,7 +370,9 @@ function splitCompletedTurn(
   trace: ToolTraceItem[];
   finalText: string;
 } {
-  const effective = timeline ?? hydrateTimelineFromTrace(persistedTrace);
+  const effective = persistedTrace?.length
+    ? hydrateTimelineFromTrace(persistedTrace)
+    : timeline;
   if (!effective || effective.length === 0) {
     return { allCalls: [], trace: [], finalText: fallbackText };
   }
@@ -397,6 +417,7 @@ export function ChatView({
   workspace,
   session,
   onEnsureSession,
+  onSessionReply,
   onSessionTitleUpdated,
 }: ChatViewProps) {
   const { pack } = useIconPack();
@@ -413,17 +434,37 @@ export function ChatView({
   >({});
   const [planSteps, setPlanSteps] = useState<AgentStep[]>([]);
   const [approvalCalls, setApprovalCalls] = useState<ToolCall[]>([]);
+  const [liveApprovals, setLiveApprovals] = useState<ApprovalRecord[]>([]);
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(
     null,
   );
   const [permissionMode, setLocalPermissionMode] =
     useState<PermissionMode>("ask");
+  const permissionSaveRef = useRef<Promise<boolean> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [models, setModels] = useState<PromptModel[]>(FALLBACK_MODELS);
+  const [availableAgents, setAvailableAgents] = useState<AgentChoice[]>([]);
+  const [agentInventoryLoaded, setAgentInventoryLoaded] = useState(false);
   const activeSessionRef = useRef<string | null>(session?.id ?? null);
+  const selectionRef = useRef({
+    workspaceId: workspace.id,
+    sessionId: session?.id ?? null,
+  });
+  const turnRef = useRef<{ workspaceId: string; sessionId: string } | null>(
+    null,
+  );
+  const historyRequestRef = useRef(0);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const approvalTitleRef = useRef<HTMLHeadingElement | null>(null);
+  const preApprovalFocusRef = useRef<HTMLElement | null>(null);
 
-  activeSessionRef.current = session?.id ?? null;
+  const sessionId = session?.id ?? null;
+  if (
+    selectionRef.current.workspaceId !== workspace.id ||
+    selectionRef.current.sessionId !== sessionId
+  ) {
+    selectionRef.current = { workspaceId: workspace.id, sessionId };
+    activeSessionRef.current = sessionId;
+  }
 
   const chatPermissionScope = useMemo<PermissionScope>(
     () =>
@@ -454,11 +495,13 @@ export function ChatView({
 
   const handleSelectPermissionMode = useCallback(
     (mode: PermissionMode) => {
-      setLocalPermissionMode(mode);
       if (!isTauri()) return;
-      void setPermissionMode(chatPermissionScope, mode)
-        .then((view) => {
-          setLocalPermissionMode(view.effectiveMode);
+      const previousSave = permissionSaveRef.current;
+      const save = Promise.resolve(previousSave)
+        .then(() => setPermissionMode(chatPermissionScope, mode))
+        .then(() => {
+          window.dispatchEvent(new Event("ela:permissions-changed"));
+          return true;
         })
         .catch((cause) => {
           setError(
@@ -466,7 +509,12 @@ export function ChatView({
               ? cause.message
               : "Could not update permission mode.",
           );
+          return false;
         });
+      permissionSaveRef.current = save;
+      void save.then(() => {
+        if (permissionSaveRef.current === save) permissionSaveRef.current = null;
+      });
     },
     [chatPermissionScope],
   );
@@ -521,39 +569,24 @@ export function ChatView({
       runtimeInventory().catch(() => []),
     ]).then(([catalog, runtimes]) => {
       if (!active) return;
-      const items: PromptModel[] = [];
-
-      for (const provider of catalog.providers as Provider[]) {
+      const items: AgentChoice[] = runtimes
+        .filter((runtime) => runtime.available)
+        .map((runtime) => ({
+          name: agentRuntimeLabels[runtime.kind],
+          description: runtime.executable,
+          runtime: runtime.kind,
+        }));
+      const openCodeAvailable = items.some((choice) => choice.runtime === "openCode");
+      for (const provider of openCodeAvailable ? catalog.providers : []) {
         items.push({
           name: `${provider.name} (${provider.model})`,
           description: provider.baseUrl ?? provider.kind,
-          efforts: ["Low", "Medium", "High"],
-          defaultEffort: "Medium",
+          runtime: "openCode",
+          providerId: provider.id,
         });
       }
-
-      for (const rt of runtimes) {
-        const label =
-          rt.kind === "claude"
-            ? "Claude"
-            : rt.kind === "codex"
-              ? "Codex"
-              : "OpenCode";
-        if (!items.some((m) => m.name === label)) {
-          items.push({
-            name: label,
-            description: rt.available
-              ? `${rt.executable} (${rt.source ?? "ready"})`
-              : `${rt.executable} (not installed)`,
-            efforts: ["Low", "Medium", "High"],
-            defaultEffort: "Medium",
-          });
-        }
-      }
-
-      if (items.length > 0) {
-        setModels(items);
-      }
+      setAvailableAgents(items);
+      setAgentInventoryLoaded(true);
     });
     return () => {
       active = false;
@@ -562,6 +595,12 @@ export function ChatView({
 
   // Load persisted history whenever the active session changes
   useEffect(() => {
+    const turn = turnRef.current;
+    if (turn?.workspaceId === workspace.id && turn.sessionId === sessionId) {
+      // Creating a chat from the composer selects the session during its first turn.
+      return;
+    }
+    turnRef.current = null;
     setError(null);
     setStreamingText("");
     setIsResponding(false);
@@ -569,18 +608,20 @@ export function ChatView({
     setTimelineByTurn({});
     setPlanSteps([]);
     setApprovalCalls([]);
+    setLiveApprovals([]);
     setDraft(null);
-    if (!session || !isTauri()) {
-      setMessages([]);
-      return;
-    }
+    setMessages([]);
+    if (!sessionId || !isTauri()) return;
     let active = true;
-    void getSessionHistory(session.id)
+    const request = ++historyRequestRef.current;
+    void getSessionHistory(sessionId)
       .then((history) => {
-        if (active) setMessages(history);
+        if (active && !turnRef.current && request === historyRequestRef.current) {
+          setMessages(history);
+        }
       })
       .catch((cause) => {
-        if (active) {
+        if (active && !turnRef.current && request === historyRequestRef.current) {
           setMessages([]);
           setError(
             cause instanceof Error
@@ -592,12 +633,22 @@ export function ChatView({
     return () => {
       active = false;
     };
-  }, [session?.id]);
+  }, [sessionId, workspace.id]);
 
   const activeTimeline = useMemo(
     () => (activeTurnId ? (timelineByTurn[activeTurnId] ?? []) : []),
     [activeTurnId, timelineByTurn],
   );
+  const approvalHistory = useMemo(() => {
+    const records = new Map<string, ApprovalRecord>();
+    for (const message of messages) {
+      for (const entry of message.trace ?? []) {
+        if (entry.type === "approval") records.set(entry.record.id, entry.record);
+      }
+    }
+    for (const record of liveApprovals) records.set(record.id, record);
+    return Array.from(records.values());
+  }, [messages, liveApprovals]);
 
   // Keep latest message / tool activity in view
   useEffect(() => {
@@ -607,7 +658,6 @@ export function ChatView({
     streamingText,
     activeTimeline.length,
     planSteps.length,
-    approvalCalls.length,
   ]);
 
   const appendTurnText = useCallback((turnId: string, delta: string) => {
@@ -783,14 +833,44 @@ export function ChatView({
   );
 
   const sendPromptText = useCallback(
-    async (text: string) => {
+    async (text: string, choice?: AgentChoice) => {
       setError(null);
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed || !isTauri()) return;
 
-      const targetSession = session ?? (await onEnsureSession(trimmed));
+      while (permissionSaveRef.current) {
+        const save = permissionSaveRef.current;
+        const saved = await save;
+        if (!saved && !permissionSaveRef.current) return;
+      }
+
+      if (!session && !choice) {
+        setError(
+          agentInventoryLoaded
+            ? "No supported local agent is installed."
+            : "Local agents are still loading.",
+        );
+        return;
+      }
+      const targetSession = session ?? (choice
+        ? await onEnsureSession(trimmed, choice.runtime, choice.providerId)
+        : null);
       if (!targetSession) return;
+      if (selectionRef.current.workspaceId !== targetSession.workspaceId) return;
+      const selected = selectionRef.current.sessionId;
+      if (selected !== null && selected !== targetSession.id) return;
       activeSessionRef.current = targetSession.id;
+      const currentTurn = {
+        workspaceId: targetSession.workspaceId,
+        sessionId: targetSession.id,
+      };
+      const isCurrentTurn = () =>
+        turnRef.current === currentTurn &&
+        activeSessionRef.current === targetSession.id;
+      const canUpdateHistory = () =>
+        isCurrentTurn() ||
+        (turnRef.current === null && selectionRef.current.sessionId === targetSession.id);
+      turnRef.current = currentTurn;
 
       const optimisticId = `local-${Date.now()}`;
       setMessages((prev) => [
@@ -804,10 +884,6 @@ export function ChatView({
         },
       ]);
 
-      if (!isTauri()) {
-        return;
-      }
-
       setIsResponding(true);
       setActiveTurnId(null);
       setStreamingText("");
@@ -815,6 +891,7 @@ export function ChatView({
       setApprovalCalls([]);
       let accumulated = "";
       let currentTurnId: string | null = null;
+      let turnError: string | null = null;
 
       try {
         await sendAgentPrompt(
@@ -825,6 +902,18 @@ export function ChatView({
             includeWorkspaceMemory,
           },
           (event: AgentEvent) => {
+            if (event.type === "text" && event.delta.trim()) {
+              onSessionReply(targetSession.id);
+            }
+            if (event.type === "titleUpdated") {
+              onSessionTitleUpdated?.(
+                targetSession.workspaceId,
+                targetSession.id,
+                event.title,
+              );
+              return;
+            }
+            if (!isCurrentTurn()) return;
             if (event.turnId && event.turnId !== currentTurnId) {
               currentTurnId = event.turnId;
               setActiveTurnId(event.turnId);
@@ -839,22 +928,14 @@ export function ChatView({
               setApprovalCalls((prev) => [...prev, toApprovalCall(event)]);
             } else if (event.type === "approvalClosed") {
               setApprovalCalls((prev) =>
-                prev.map((call) =>
-                  call.id === event.approvalId &&
-                  call.state === "approval-requested"
-                    ? { ...call, state: "output-available" }
-                    : call,
-                ),
+                prev.filter((call) => call.id !== event.approvalId),
               );
-            } else if (event.type === "titleUpdated") {
-              onSessionTitleUpdated?.(
-                targetSession.workspaceId,
-                targetSession.id,
-                event.title,
-              );
+              const record = event.record;
+              if (record) setLiveApprovals((prev) => [...prev, record]);
             }
           },
         );
+        if (!canUpdateHistory()) return;
         // Ensure any still-running tool call for this turn closes cleanly so AIToolCalls folds.
         if (currentTurnId) {
           const finishedId = currentTurnId;
@@ -879,16 +960,29 @@ export function ChatView({
             };
           });
         }
-        const updated = await getSessionHistory(targetSession.id);
-        setMessages(updated);
       } catch (cause) {
-        setError(
-          cause instanceof Error ? cause.message : "Agent turn failed.",
-        );
+        turnError = agentErrorMessage(cause, "Agent turn failed.");
       } finally {
-        setIsResponding(false);
-        setActiveTurnId(null);
-        setStreamingText("");
+        if (canUpdateHistory()) {
+          const request = ++historyRequestRef.current;
+          try {
+            const updated = await getSessionHistory(targetSession.id);
+            if (canUpdateHistory() && request === historyRequestRef.current) {
+              setMessages(updated);
+              setLiveApprovals([]);
+            }
+          } catch (cause) {
+            turnError ??= agentErrorMessage(cause, "Could not reload chat history.");
+          }
+        }
+        if (isCurrentTurn()) {
+          if (turnError) setError(turnError);
+          turnRef.current = null;
+          setApprovalCalls([]);
+          setIsResponding(false);
+          setActiveTurnId(null);
+          setStreamingText("");
+        }
       }
     },
     [
@@ -897,7 +991,9 @@ export function ChatView({
       includeGlobalMemory,
       includeWorkspaceMemory,
       onEnsureSession,
+      onSessionReply,
       onSessionTitleUpdated,
+      agentInventoryLoaded,
       session,
     ],
   );
@@ -905,7 +1001,7 @@ export function ChatView({
   const handleSubmit = useCallback(
     async (
       rawText: string,
-      _model: string,
+      model: string,
       options: {
         effort: string | null;
         files: File[];
@@ -916,9 +1012,9 @@ export function ChatView({
       const prefix = options.command ? `/${options.command.id} ` : "";
       const text = `${prefix}${rawText}`.trim();
       if (!text) return;
-      await sendPromptText(text);
+      await sendPromptText(text, availableAgents.find((choice) => choice.name === model));
     },
-    [sendPromptText],
+    [availableAgents, sendPromptText],
   );
 
   const handleRevertToMessage = useCallback(
@@ -1008,17 +1104,8 @@ export function ChatView({
   const handleApprovalRespond = useCallback(
     (approvalId: string, approved: boolean) => {
       const id = activeSessionRef.current;
-      setApprovalCalls((prev) =>
-        prev.map((call) =>
-          call.id === approvalId
-            ? {
-                ...call,
-                state: approved ? "approval-responded" : "output-denied",
-              }
-            : call,
-        ),
-      );
       if (!id || !isTauri()) return;
+      setError(null);
       void answerAgentApproval(
         id,
         approvalId,
@@ -1034,19 +1121,73 @@ export function ChatView({
     [],
   );
 
-  const defaultModelName = useMemo(() => models[0]?.name ?? "Claude", [models]);
+  const models: PromptModel[] = session
+    ? [availableAgents.find((choice) =>
+        choice.runtime === session.runtime &&
+        choice.providerId === session.providerId,
+      ) ?? { name: agentRuntimeLabels[session.runtime] }]
+    : availableAgents;
+  const defaultModelName = models[0]?.name ?? "Select an agent";
+  const approvalOpen = approvalCalls.length > 0;
   const hasConversation =
     messages.length > 0 ||
     isResponding ||
     streamingText.length > 0 ||
     activeTimeline.length > 0 ||
-    planSteps.length > 0 ||
-    approvalCalls.length > 0;
+    planSteps.length > 0;
 
   return (
-    <div className="flex h-full w-full flex-col">
+    <div className="@container h-full w-full">
+      <Dialog open={approvalOpen}>
+        <DialogContent
+          showCloseButton={false}
+          className="max-h-[calc(100dvh-2rem)] max-w-[calc(100%-2rem)] gap-3 overflow-y-auto sm:max-w-lg"
+          onInteractOutside={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => event.preventDefault()}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            const focused = document.activeElement;
+            preApprovalFocusRef.current =
+              focused instanceof HTMLElement ? focused : null;
+            approvalTitleRef.current?.focus();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const previous = preApprovalFocusRef.current;
+            if (previous?.isConnected) previous.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle
+              ref={approvalTitleRef}
+              tabIndex={-1}
+              className="outline-none"
+            >
+              Permission required
+            </DialogTitle>
+            <DialogDescription>
+              Review this tool request before it runs.
+            </DialogDescription>
+          </DialogHeader>
+          <AIToolApproval
+            calls={approvalCalls}
+            className="max-w-none"
+            onRespond={handleApprovalRespond}
+          />
+          {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+        </DialogContent>
+      </Dialog>
+      <div className="grid h-full grid-rows-[auto_minmax(0,1fr)_auto_auto] @min-[880px]:grid-cols-[minmax(0,1fr)_20rem] @min-[880px]:grid-rows-[minmax(0,1fr)_auto_auto]">
+        <aside className="row-start-1 max-h-[42vh] w-[min(20rem,100%)] justify-self-end overflow-y-auto px-3 pb-2 pt-3 @min-[880px]:col-start-2 @min-[880px]:row-span-3 @min-[880px]:row-start-1 @min-[880px]:max-h-full @min-[880px]:self-start">
+          <ChatDetails
+            key={workspace.id}
+            workspace={workspace}
+            pendingCount={approvalCalls.length}
+            approvals={approvalHistory}
+          />
+        </aside>
       {/* Scrollable conversation area */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-8">
+      <div className="row-start-2 flex min-h-0 min-w-0 flex-col overflow-y-auto px-8 @min-[880px]:col-start-1 @min-[880px]:row-start-1">
         {!hasConversation ? (
           <div className="flex flex-1 flex-col items-center justify-center text-center">
             <div className="flex max-w-lg flex-col items-center gap-3">
@@ -1114,10 +1255,12 @@ export function ChatView({
                         trace={trace}
                       />
                     )}
-                    <MarkdownMessage
-                      content={finalText}
-                      workspaceRoot={workspace.path}
-                    />
+                    {finalText.trim() && (
+                      <MarkdownMessage
+                        content={finalText}
+                        workspaceRoot={workspace.path}
+                      />
+                    )}
                     <div
                       className={cn(
                         "flex items-center gap-0.5 transition-opacity duration-150",
@@ -1182,17 +1325,6 @@ export function ChatView({
               </div>
             )}
 
-            {/* Kokonut UI AI Tool Approval for consequential actions */}
-            {approvalCalls.length > 0 && (
-              <AIToolApproval
-                calls={approvalCalls}
-                className="max-w-none py-0"
-                onRespond={(id, approved) =>
-                  handleApprovalRespond(id, approved)
-                }
-              />
-            )}
-
             {/* Kokonut UI AI Text Loading while waiting for first tokens */}
             {isResponding &&
               !streamingText &&
@@ -1227,8 +1359,8 @@ export function ChatView({
       </div>
 
       {/* Error banner */}
-      {error && (
-        <div className="mx-auto w-full max-w-4xl px-8 pb-1">
+      {error && !approvalOpen && (
+        <div className="row-start-3 mx-auto w-full max-w-4xl px-8 pb-1 @min-[880px]:col-start-1 @min-[880px]:row-start-2">
           <p role="alert" className="text-xs text-destructive">
             {error}
           </p>
@@ -1236,7 +1368,7 @@ export function ChatView({
       )}
 
       {/* Kokonut UI AI Prompt composer */}
-      <div className="mx-auto w-full max-w-4xl shrink-0 px-8 pb-3">
+      <div className="row-start-4 mx-auto w-full max-w-4xl px-8 pb-3 @min-[880px]:col-start-1 @min-[880px]:row-start-3">
         <AI_Prompt
           className="max-w-none py-2"
           commands={composerCommands}
@@ -1264,6 +1396,7 @@ export function ChatView({
             },
           ]}
         />
+      </div>
       </div>
     </div>
   );

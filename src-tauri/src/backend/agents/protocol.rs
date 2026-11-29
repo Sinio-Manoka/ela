@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{
     error::{Error, Result},
+    permissions::PermissionMode,
     providers::ProviderBinding,
     rpc::{Call, Rpc, Wire},
     sessions::{RuntimeKind, TurnStatus},
@@ -35,9 +36,24 @@ impl Driver {
                 command.args(["app-server", "--listen", "stdio://"]);
             }
             RuntimeKind::Claude => {}
+            RuntimeKind::Antigravity => {
+                command.args(["acp", "--sandbox"]);
+            }
+            RuntimeKind::Gemini => {
+                // Keep the ACP pipes attached to the process we supervise.
+                command
+                    .args(["--acp", "--approval-mode", "default"])
+                    .env("GEMINI_CLI_NO_RELAUNCH", "1");
+            }
+            RuntimeKind::Copilot => {
+                command.args(["--acp", "--stdio"]);
+            }
             RuntimeKind::OpenCode => {
                 command.arg("acp");
-                command.env("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"*":"ask"}}"#);
+                command.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    r#"{"permissions":[{"action":"*","resource":"*","effect":"ask"}]}"#,
+                );
             }
         }
         Self::spawn_with_profile(kind, command, binding)
@@ -60,6 +76,9 @@ impl Driver {
         let (label, wire) = match kind {
             RuntimeKind::Codex => ("Codex App Server", Wire::CodexLines),
             RuntimeKind::Claude => ("Claude Agent ACP", Wire::JsonRpcLines),
+            RuntimeKind::Gemini => ("Gemini CLI ACP", Wire::JsonRpcLines),
+            RuntimeKind::Antigravity => ("Google Antigravity ACP", Wire::JsonRpcLines),
+            RuntimeKind::Copilot => ("GitHub Copilot CLI ACP", Wire::JsonRpcLines),
             RuntimeKind::OpenCode => ("OpenCode ACP", Wire::JsonRpcLines),
         };
         let (rpc, events) = Rpc::start(command, label, wire)?;
@@ -71,11 +90,21 @@ impl Driver {
         })
     }
 
-    pub fn connect(&self, root: &Path, existing: Option<&str>) -> Result<String> {
+    pub fn connect(
+        &self,
+        root: &Path,
+        existing: Option<&str>,
+        mode: PermissionMode,
+    ) -> Result<String> {
         let init = self.initialize()?;
         if self.kind == RuntimeKind::Codex {
-            let mut params =
-                json!({"cwd":root, "approvalPolicy":"on-request", "sandbox":"read-only"});
+            let approval_policy = codex_approval_policy(mode);
+            let mut params = json!({
+                "cwd":root,
+                "approvalPolicy":approval_policy,
+                "approvalsReviewer":"user",
+                "sandbox":"read-only"
+            });
             let method = if let Some(id) = existing {
                 params["threadId"] = json!(id);
                 params["excludeTurns"] = json!(true);
@@ -84,6 +113,14 @@ impl Driver {
                 "thread/start"
             };
             let response = self.rpc.request(method, params)?;
+            if response["approvalsReviewer"] != "user"
+                || response["approvalPolicy"] != approval_policy
+                || response["sandbox"]["type"] != "readOnly"
+            {
+                return Err(Error::Runtime(
+                    "Codex did not confirm Ela's approval and sandbox settings.".into(),
+                ));
+            }
             return required_id(
                 &response["thread"]["id"],
                 "The Codex thread ID was missing.",
@@ -91,6 +128,16 @@ impl Driver {
         }
 
         let mut params = json!({"cwd":root, "mcpServers":[]});
+        if self.kind == RuntimeKind::Claude {
+            params["_meta"] = json!({"claudeCode":{"options":{
+                "allowDangerouslySkipPermissions":false,
+                "settingSources":[],
+                "strictMcpConfig":true,
+                "settings":{"permissions":{"ask":[
+                    "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"
+                ]}}
+            }}});
+        }
         if let Some(id) = existing {
             params["sessionId"] = json!(id);
             let method = if init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object() {
@@ -176,7 +223,7 @@ impl Driver {
         Ok(())
     }
 
-    pub fn prompt(&self, session: String, text: String) -> Result<LiveTurn> {
+    pub fn prompt(&self, session: String, text: String, mode: PermissionMode) -> Result<LiveTurn> {
         let input = [json!({"type":"text","text":text})];
         let (native_turn, acp_prompt) = if self.kind == RuntimeKind::Codex {
             let response = self.rpc.request(
@@ -184,7 +231,8 @@ impl Driver {
                 json!({
                     "threadId":session,
                     "input":input,
-                    "approvalPolicy":"on-request",
+                    "approvalPolicy":codex_approval_policy(mode),
+                    "approvalsReviewer":"user",
                     "sandboxPolicy":{"type":"readOnly","networkAccess":false}
                 }),
             )?;
@@ -222,6 +270,13 @@ impl Driver {
                 .notify("session/cancel", json!({"sessionId":turn.remote_session}))?;
         }
         Ok(())
+    }
+}
+
+fn codex_approval_policy(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Auto => "on-request",
+        PermissionMode::Ask | PermissionMode::AllowAll => "untrusted",
     }
 }
 

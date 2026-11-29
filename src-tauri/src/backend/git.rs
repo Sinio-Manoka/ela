@@ -1,6 +1,12 @@
 mod local;
 
-use std::{path::Path, process::Command};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    process::Command,
+};
 
 pub(super) use local::*;
 
@@ -34,6 +40,175 @@ pub(super) enum DiffKind {
 pub(super) struct Diff {
     pub text: String,
     pub truncated: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct LineCounts {
+    added: u64,
+    removed: u64,
+    binary: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SummaryChange {
+    #[serde(flatten)]
+    change: Change,
+    lines: Option<LineCounts>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Summary {
+    branch: String,
+    changes: Vec<SummaryChange>,
+    added: u64,
+    removed: u64,
+    partial: bool,
+}
+
+pub(super) fn summary(root: &Path) -> Result<Summary> {
+    let changes = status(root)?;
+    let branch = process::output(
+        git(root)?.args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        "Git",
+        MAX_OUTPUT,
+    )?;
+    let branch = if branch.code == Some(0) {
+        String::from_utf8_lossy(&branch.bytes).trim_end().to_owned()
+    } else {
+        "Detached HEAD".into()
+    };
+    let has_head = process::output(
+        git(root)?.args(["rev-parse", "--verify", "HEAD"]),
+        "Git",
+        MAX_OUTPUT,
+    )?
+    .code
+        == Some(0);
+    let mut tracked = HashMap::<String, LineCounts>::new();
+    let mut tracked_partial = false;
+    let bases: &[&str] = if has_head {
+        &["HEAD"]
+    } else {
+        &["--cached", ""]
+    };
+    for base in bases {
+        let mut command = git(root)?;
+        command.args([
+            "diff",
+            "--numstat",
+            "-z",
+            "--relative",
+            "--no-ext-diff",
+            "--no-textconv",
+        ]);
+        if !base.is_empty() {
+            command.arg(base);
+        }
+        tracked_partial |= read_numstat(command.args(["--", "."]), &mut tracked)?;
+    }
+
+    let mut summary = Summary {
+        branch,
+        changes: Vec::with_capacity(changes.len()),
+        added: 0,
+        removed: 0,
+        partial: tracked_partial,
+    };
+    // Bound reads of untracked text while keeping every file in the summary.
+    let mut remaining = (32 * 1024 * 1024) as u64;
+    for change in changes {
+        let lines = if change.index == '?' {
+            untracked_lines(root, &change.path, &mut remaining)
+        } else {
+            tracked
+                .remove(&change.path)
+                .or_else(|| (!tracked_partial).then(LineCounts::default))
+        };
+        if let Some(lines) = &lines {
+            summary.added += lines.added;
+            summary.removed += lines.removed;
+        } else {
+            summary.partial = true;
+        }
+        summary.changes.push(SummaryChange { change, lines });
+    }
+    Ok(summary)
+}
+
+fn read_numstat(command: &mut Command, counts: &mut HashMap<String, LineCounts>) -> Result<bool> {
+    let out = process::output(command, "Git", MAX_OUTPUT)?;
+    if !out.truncated && out.code != Some(0) {
+        return Err(Error::Runtime("Git could not count changed lines.".into()));
+    }
+    let mut records = out.bytes.split_terminator_value(0);
+    while let Some(record) = records.next() {
+        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let (Some(added), Some(removed), Some(mut path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(Error::Runtime("Git returned malformed line counts.".into()));
+        };
+        // With -z, a rename or copy carries its source and destination as separate records.
+        if path.is_empty() {
+            records.next();
+            let Some(destination) = records.next() else {
+                if out.truncated {
+                    break;
+                }
+                return Err(Error::Runtime("Git omitted the destination path.".into()));
+            };
+            path = destination;
+        }
+        let lines = counts
+            .entry(files::portable_path(&String::from_utf8_lossy(path)))
+            .or_default();
+        let count = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<u64>().ok();
+        match (count(added), count(removed)) {
+            (Some(added), Some(removed)) => {
+                lines.added += added;
+                lines.removed += removed;
+            }
+            (None, None) if added == b"-" && removed == b"-" => lines.binary = true,
+            _ => return Err(Error::Runtime("Git returned invalid line counts.".into())),
+        }
+    }
+    Ok(out.truncated)
+}
+
+fn untracked_lines(root: &Path, path: &str, remaining: &mut u64) -> Option<LineCounts> {
+    let path_in_workspace = files::existing(root, path).ok()?;
+    let metadata = fs::symlink_metadata(root.join(path)).ok()?;
+    if metadata.is_symlink() {
+        return Some(LineCounts {
+            added: 1,
+            ..Default::default()
+        });
+    }
+    if !metadata.is_file() || metadata.len() > *remaining {
+        return None;
+    }
+    let file = File::open(path_in_workspace).ok()?;
+    let mut input = BufReader::with_capacity(8_000, file);
+    if input.fill_buf().ok()?.contains(&0) {
+        return Some(LineCounts {
+            binary: true,
+            ..Default::default()
+        });
+    }
+    let mut text = Vec::new();
+    input.take(*remaining + 1).read_to_end(&mut text).ok()?;
+    let len = text.len() as u64;
+    if len > *remaining {
+        return None;
+    }
+    *remaining -= len;
+    let added = text.iter().filter(|byte| **byte == b'\n').count() as u64
+        + u64::from(text.last().is_some_and(|byte| *byte != b'\n'));
+    Some(LineCounts {
+        added,
+        ..Default::default()
+    })
 }
 
 pub(super) fn status(root: &Path) -> Result<Vec<Change>> {

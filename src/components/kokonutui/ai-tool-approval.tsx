@@ -18,7 +18,7 @@ import {
   SquareTerminal,
   Wrench,
 } from "lucide-react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { AnimatePresence, MotionConfig, motion, useIsPresent } from "motion/react";
 import {
   type ReactNode,
   useCallback,
@@ -53,6 +53,7 @@ export interface ToolCall {
   reason?: string;
   /** Destructive calls need a press and hold, and are never auto-approved. */
   destructive?: boolean;
+  canAllow?: boolean;
   state: ToolCallState;
   /** Output lines, streamed while running and kept once done. */
   output?: string[];
@@ -369,23 +370,28 @@ function HoldToAllow({ onConfirm }: { onConfirm: () => void }) {
 
 function ApprovalCard({
   call,
+  showAlways,
   onRespond,
 }: {
   call: ToolCall;
+  showAlways: boolean;
   onRespond: (approved: boolean, always: boolean) => void;
 }) {
   const [always, setAlways] = useState(false);
+  const isPresent = useIsPresent();
   const alwaysId = useId();
   const titleId = useId();
 
   return (
     // biome-ignore lint/a11y/noNoninteractiveElementInteractions: Escape bubbles up from the card's own buttons and checkbox
     <section
+      aria-hidden={!isPresent || undefined}
       aria-labelledby={titleId}
       className="rounded-xl border border-border bg-card p-3 outline-hidden"
       data-call-id={call.id}
+      inert={!isPresent}
       onKeyDown={(event) => {
-        if (event.key === "Escape") {
+        if (event.key === "Escape" && !event.defaultPrevented) {
           onRespond(false, false);
         }
       }}
@@ -429,7 +435,7 @@ function ApprovalCard({
           <span className="text-xs text-zinc-400 dark:text-zinc-500">
             Asks every time
           </span>
-        ) : (
+        ) : showAlways ? (
           <label
             className="flex cursor-pointer select-none items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400"
             htmlFor={alwaysId}
@@ -468,7 +474,7 @@ function ApprovalCard({
             </span>
             Don't ask again for <code className="font-mono">{call.tool}</code>
           </label>
-        )}
+        ) : null}
         <div className="ml-auto flex items-center gap-1.5">
           <button
             className="h-8 rounded-full px-3.5 text-sm text-zinc-600 outline-hidden transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900 focus-visible:ring-2 focus-visible:ring-zinc-400/50 active:bg-zinc-200 dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
@@ -477,7 +483,7 @@ function ApprovalCard({
           >
             Deny
           </button>
-          {call.destructive ? (
+          {call.canAllow === false ? null : call.destructive ? (
             <HoldToAllow onConfirm={() => onRespond(true, false)} />
           ) : (
             <button
@@ -765,6 +771,7 @@ export default function AIToolApproval({
                 )}
                 <ApprovalCard
                   call={current}
+                  showAlways={callsProp === undefined}
                   onRespond={(approved, always) =>
                     respond(current.id, approved, always)
                   }

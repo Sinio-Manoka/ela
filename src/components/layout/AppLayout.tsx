@@ -19,7 +19,6 @@ import {
   deleteSession,
   listSessions,
   renameSession,
-  runtimeInventory,
   type AgentRuntime,
   type Session,
 } from "@/lib/backend/agents";
@@ -41,6 +40,7 @@ import { cn } from "@/lib/utils";
 
 const SIDEBAR_OPEN_KEY = "ela:layout-sidebar-open:v1";
 const SIDEBAR_WIDTH_KEY = "ela:layout-sidebar-width:v1";
+const UNREAD_CHATS_KEY = "ela:unread-chats:v1";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
@@ -92,6 +92,22 @@ function loadSidebarWidth(): number {
   }
 }
 
+function loadUnreadChats(): Set<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(UNREAD_CHATS_KEY) ?? "[]");
+    if (Array.isArray(value)) {
+      return new Set(value.filter((id): id is string => typeof id === "string"));
+    }
+  } catch {
+    // The indicator still works when local storage is unavailable.
+  }
+  return new Set();
+}
+
+function isWindowViewed() {
+  return document.visibilityState === "visible" && document.hasFocus();
+}
+
 function RailButton({
   item,
   isActive,
@@ -118,14 +134,6 @@ function RailButton({
               : "text-foreground/70 hover:bg-accent/60 hover:text-foreground",
           )}
         >
-          {/* Nothing OS style top-right indicator dot */}
-          <span
-            aria-hidden="true"
-            className={cn(
-              "pointer-events-none absolute top-1 right-1 size-[5px] rounded-full bg-primary transition-all duration-200 ease-out motion-reduce:transition-none",
-              isActive ? "scale-100 opacity-100" : "scale-0 opacity-0",
-            )}
-          />
           <Icon className="size-[18px] stroke-[1.75]" />
         </button>
       </TooltipTrigger>
@@ -160,7 +168,8 @@ export function AppLayout() {
     Record<string, Session[]>
   >({});
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [defaultRuntime, setDefaultRuntime] = useState<AgentRuntime>("codex");
+  const [unreadChats, setUnreadChats] = useState(loadUnreadChats);
+  const viewedSessionRef = useRef<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
@@ -175,6 +184,46 @@ export function AppLayout() {
           (s) => s.id === activeSessionId,
         ) ?? null)
       : null;
+  viewedSessionRef.current = activeSession?.id ?? null;
+
+  const markChatRead = useCallback((id: string) => {
+    setUnreadChats((previous) => {
+      if (!previous.has(id)) return previous;
+      const updated = new Set(previous);
+      updated.delete(id);
+      return updated;
+    });
+  }, []);
+
+  const handleSessionReply = useCallback((id: string) => {
+    if (viewedSessionRef.current === id && isWindowViewed()) return;
+    setUnreadChats((previous) =>
+      previous.has(id) ? previous : new Set(previous).add(id),
+    );
+  }, []);
+
+  useEffect(() => {
+    const readViewedChat = () => {
+      if (viewedSessionRef.current && isWindowViewed()) {
+        markChatRead(viewedSessionRef.current);
+      }
+    };
+    readViewedChat();
+    window.addEventListener("focus", readViewedChat);
+    document.addEventListener("visibilitychange", readViewedChat);
+    return () => {
+      window.removeEventListener("focus", readViewedChat);
+      document.removeEventListener("visibilitychange", readViewedChat);
+    };
+  }, [activeSession?.id, markChatRead]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(UNREAD_CHATS_KEY, JSON.stringify([...unreadChats]));
+    } catch {
+      // Keep unread decisions available for this window.
+    }
+  }, [unreadChats]);
 
   const refreshSessionsFor = useCallback(async (workspaceId: string) => {
     if (!isTauri()) return;
@@ -211,13 +260,6 @@ export function AppLayout() {
 
   useEffect(() => {
     void refreshWorkspaces();
-    if (!isTauri()) return;
-    void runtimeInventory()
-      .then((list) => {
-        const available = list.find((r) => r.available);
-        if (available) setDefaultRuntime(available.kind);
-      })
-      .catch(() => {});
   }, [refreshWorkspaces]);
 
   const handleImportProject = useCallback(async () => {
@@ -283,7 +325,12 @@ export function AppLayout() {
   );
 
   const handleCreateChat = useCallback(
-    async (workspaceId: string, customTitle?: string): Promise<Session | null> => {
+    async (
+      workspaceId: string,
+      runtime: AgentRuntime,
+      customTitle: string,
+      providerId?: string,
+    ): Promise<Session | null> => {
       if (!isTauri()) return null;
       setWorkspaceError(null);
       try {
@@ -295,7 +342,7 @@ export function AppLayout() {
         const usedTitles = new Set(
           existing.map((s) => s.title.trim().toLowerCase()),
         );
-        let title = customTitle?.trim() ?? "";
+        let title = customTitle.trim();
         if (!title) {
           let nextNumber = 1;
           while (usedTitles.has(`new chat ${nextNumber}`)) {
@@ -307,8 +354,9 @@ export function AppLayout() {
         }
         const created = await createSession(
           workspaceId,
-          defaultRuntime,
+          runtime,
           title,
+          providerId,
         );
         await refreshSessionsFor(workspaceId);
         setActiveSessionId(created.id);
@@ -322,7 +370,6 @@ export function AppLayout() {
     },
     [
       activeWorkspaceId,
-      defaultRuntime,
       refreshSessionsFor,
       sessionsByWorkspace,
     ],
@@ -354,12 +401,13 @@ export function AppLayout() {
     async (workspaceId: string, sessionId: string) => {
       if (!isTauri()) return;
       await deleteSession(sessionId);
+      markChatRead(sessionId);
       if (activeSessionId === sessionId) {
         setActiveSessionId(null);
       }
       await refreshSessionsFor(workspaceId);
     },
-    [activeSessionId, refreshSessionsFor],
+    [activeSessionId, markChatRead, refreshSessionsFor],
   );
 
   useEffect(() => {
@@ -602,13 +650,25 @@ export function AppLayout() {
                   activeWorkspaceId={activeWorkspaceId}
                   sessionsByWorkspace={sessionsByWorkspace}
                   activeSessionId={activeSessionId}
+                  unreadChats={unreadChats}
                   isImporting={isImporting}
                   onImportProject={() => void handleImportProject()}
                   onSelectWorkspace={(id) => void handleSelectWorkspace(id)}
                   onRenameWorkspace={handleRenameWorkspace}
                   onArchiveWorkspace={handleArchiveWorkspace}
                   onCreateChat={async (id) => {
-                    await handleCreateChat(id);
+                    try {
+                      if (id !== activeWorkspaceId) {
+                        await selectWorkspace(id);
+                        setActiveWorkspaceId(id);
+                      }
+                      setActiveSessionId(null);
+                      setWorkspaceError(null);
+                    } catch (cause) {
+                      setWorkspaceError(
+                        cause instanceof Error ? cause.message : "Could not open a new chat.",
+                      );
+                    }
                   }}
                   onSelectSession={handleSelectSession}
                   onRenameSession={handleRenameSession}
@@ -698,8 +758,9 @@ export function AppLayout() {
                 <ChatView
                   workspace={activeWorkspace}
                   session={activeSession}
-                  onEnsureSession={(firstPrompt) =>
-                    handleCreateChat(activeWorkspace.id, firstPrompt)
+                  onSessionReply={handleSessionReply}
+                  onEnsureSession={(firstPrompt, runtime, providerId) =>
+                    handleCreateChat(activeWorkspace.id, runtime, firstPrompt, providerId)
                   }
                   onSessionTitleUpdated={(workspaceId, sessionId, title) => {
                     setSessionsByWorkspace((prev) => {

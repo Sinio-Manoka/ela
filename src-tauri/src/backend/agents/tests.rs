@@ -246,6 +246,35 @@ fn acp_resumes_without_persisting_replay() {
 }
 
 #[test]
+fn codex_persists_completed_messages_with_no_deltas() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+    let session =
+        sessions::create(&store, workspace.id, RuntimeKind::Codex, "Thread".into(), None)
+            .unwrap();
+    let (send, receive) = mpsc::channel();
+    Agents::default()
+        .run(
+            &store,
+            session.id,
+            prompt(false),
+            |event| send.send(event).is_ok(),
+            |kind, root, _| fixture(kind, root, "completed-message"),
+        )
+        .unwrap();
+    let streamed: String = receive
+        .try_iter()
+        .filter_map(|event| match event {
+            AgentEvent::Text { delta, .. } => Some(delta),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "first reply\nFinal answer.");
+    assert_eq!(sessions::history(&store, session.id).unwrap()[1].text, streamed);
+}
+
+#[test]
 fn approvals_are_scoped_to_the_active_turn_and_answered_once() {
     let temp = TestDirectory::new();
     let store = temp.store();
@@ -324,6 +353,141 @@ fn disallowed_approval_scopes_do_not_offer_acceptance() {
             .unwrap()
             .can_allow()
     );
+    let root = dunce::canonicalize(&path).unwrap();
+    let request = json!({"method":"item/fileChange/requestApproval","id":8,"params":{"changes":[
+        {"path":"inside.txt", "kind":{"type":"add"}},
+        {"path":Path::new(&other).join("outside.txt"), "kind":{"type":"add"}}
+    ]}});
+    assert!(!Approval::from_request(&request, &root).unwrap().can_allow());
+}
+
+#[test]
+fn codex_file_creation_obeys_ela_approval_modes_and_deny_rules() {
+    use permissions::{PermissionMode, PermissionScope, RuleAction, ToolCategory};
+
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let agents = Agents::default();
+    for (scenario, mode, decision, written) in [
+        (
+            "file-approve",
+            PermissionMode::Ask,
+            Some(Decision::AllowOnce),
+            true,
+        ),
+        (
+            "file-deny",
+            PermissionMode::Ask,
+            Some(Decision::Deny),
+            false,
+        ),
+        (
+            "file-auto",
+            PermissionMode::Auto,
+            Some(Decision::Deny),
+            false,
+        ),
+        ("file-allow-all", PermissionMode::AllowAll, None, true),
+        ("file-deny-rule", PermissionMode::AllowAll, None, false),
+    ] {
+        let workspace = workspaces::open(&store, &temp.workspace(scenario)).unwrap();
+        let session = sessions::create(
+            &store,
+            workspace.id,
+            RuntimeKind::Codex,
+            "Chat".into(),
+            None,
+        )
+        .unwrap();
+        let scope = PermissionScope::Session {
+            session_id: session.id,
+        };
+        permissions::set_mode(&store, scope, Some(mode)).unwrap();
+        if scenario == "file-deny-rule" {
+            permissions::add_rule(
+                &store,
+                scope,
+                RuleAction::Deny,
+                ToolCategory::FileWrite,
+                Some("approval-fixture.txt".into()),
+                None,
+            )
+            .unwrap();
+        }
+        let file = workspaces::root(&store, workspace.id)
+            .unwrap()
+            .join("approval-fixture.txt");
+        let shown = std::cell::Cell::new(false);
+        let status = agents
+            .run(
+                &store,
+                session.id,
+                prompt(false),
+                |event| {
+                    if let AgentEvent::Approval {
+                        approval_id,
+                        can_allow,
+                        details,
+                        ..
+                    } = event
+                    {
+                        assert!(!file.exists());
+                        assert!(can_allow);
+                        assert_eq!(details["changes"][0]["path"], "approval-fixture.txt");
+                        agents
+                            .answer(
+                                session.id,
+                                approval_id,
+                                decision.expect("Unexpected prompt"),
+                            )
+                            .unwrap();
+                        shown.set(true);
+                    }
+                    true
+                },
+                |kind, root, _| fixture(kind, root, scenario),
+            )
+            .unwrap();
+        assert_eq!(status, TurnStatus::Completed);
+        assert_eq!(shown.get(), decision.is_some());
+        assert_eq!(file.exists(), written);
+        let history = sessions::history(&temp.store(), session.id).unwrap();
+        let records: Vec<_> = history[1]
+            .trace
+            .iter()
+            .filter_map(|entry| match entry {
+                TraceEntry::Approval { record } => Some(record),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].target, "approval-fixture.txt");
+        assert_eq!(records[0].allowed, written);
+        assert_eq!(records[0].automatic, decision.is_none());
+    }
+}
+
+#[test]
+fn codex_refuses_to_prompt_if_the_server_keeps_automatic_review() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+    let session = sessions::create(
+        &store,
+        workspace.id,
+        RuntimeKind::Codex,
+        "Chat".into(),
+        None,
+    )
+    .unwrap();
+    let result = Agents::default().run(
+        &store,
+        session.id,
+        prompt(false),
+        |_| true,
+        |kind, root, _| fixture(kind, root, "unexpected-reviewer"),
+    );
+    assert!(matches!(result, Err(Error::Runtime(message)) if message.contains("did not confirm")));
 }
 
 #[test]

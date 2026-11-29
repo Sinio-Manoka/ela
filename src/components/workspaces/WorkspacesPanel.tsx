@@ -47,6 +47,7 @@ interface WorkspacesPanelProps {
   activeWorkspaceId: string | null;
   sessionsByWorkspace: Record<string, Session[]>;
   activeSessionId: string | null;
+  unreadChats: ReadonlySet<string>;
   isImporting: boolean;
   onImportProject: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
@@ -71,6 +72,7 @@ export function WorkspacesPanel({
   activeWorkspaceId,
   sessionsByWorkspace,
   activeSessionId,
+  unreadChats,
   isImporting,
   onImportProject,
   onSelectWorkspace,
@@ -320,6 +322,7 @@ export function WorkspacesPanel({
                         <div className="flex flex-col gap-0.5 border-l border-border/60 pl-2">
                           {sessions.map((session) => {
                             const isSelected = session.id === activeSessionId;
+                            const unread = unreadChats.has(session.id);
                             return (
                               <ContextMenu key={session.id}>
                                 <ContextMenuTrigger asChild>
@@ -333,6 +336,8 @@ export function WorkspacesPanel({
                                   >
                                     <button
                                       type="button"
+                                      aria-current={isSelected ? "true" : undefined}
+                                      aria-description={unread ? "Unread reply" : undefined}
                                       onClick={() =>
                                         onSelectSession(ws.id, session.id)
                                       }
@@ -342,8 +347,12 @@ export function WorkspacesPanel({
                                       <span className="truncate text-xs">
                                         {session.title}
                                       </span>
-                                      {isSelected && (
-                                        <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                                      {unread && (
+                                        <span
+                                          aria-hidden="true"
+                                          title="Unread reply"
+                                          className="size-1.5 shrink-0 rounded-full bg-destructive"
+                                        />
                                       )}
                                     </button>
 

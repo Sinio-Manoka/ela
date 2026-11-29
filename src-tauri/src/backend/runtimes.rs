@@ -17,9 +17,11 @@ use super::{
     terminal::TerminalLaunch,
 };
 
-const KINDS: [RuntimeKind; 3] = [
+const KINDS: [RuntimeKind; 5] = [
     RuntimeKind::Codex,
     RuntimeKind::Claude,
+    RuntimeKind::Antigravity,
+    RuntimeKind::Copilot,
     RuntimeKind::OpenCode,
 ];
 
@@ -28,6 +30,7 @@ const KINDS: [RuntimeKind; 3] = [
 pub(super) enum Source {
     Managed,
     Path,
+    LocalInstall,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +89,16 @@ pub(super) fn probe(store: &Store, kind: RuntimeKind) -> Result<RuntimeProbe> {
 }
 
 pub(super) fn install(store: &Store, kind: RuntimeKind) -> Result<RuntimeInfo> {
+    if kind == RuntimeKind::Antigravity {
+        let runtime = info(store, kind);
+        return if runtime.available {
+            Ok(runtime)
+        } else {
+            Err(Error::Unavailable(
+                "Install the Antigravity CLI from antigravity.google so Ela can find agy.".into(),
+            ))
+        };
+    }
     let root = setup_directory(store)?;
     let destination = root.join(kind.program());
     let lock = OpenOptions::new()
@@ -150,6 +163,8 @@ pub(super) fn sign_in(store: &Store, kind: RuntimeKind) -> Result<TerminalLaunch
     let args = match kind {
         RuntimeKind::Codex => &["login", "--device-auth"][..],
         RuntimeKind::Claude => &["auth", "login", "--console"],
+        RuntimeKind::Gemini | RuntimeKind::Copilot => &[],
+        RuntimeKind::Antigravity => &["acp", "--login"],
         RuntimeKind::OpenCode => &["auth", "login"],
     };
     TerminalLaunch::new(binary, args)
@@ -190,6 +205,23 @@ fn resolve(store: &Store, kind: RuntimeKind) -> Option<(PathBuf, Source)> {
     )
     .map(|path| (path, Source::Managed))
     .or_else(|| process::executable(kind.program()).map(|path| (path, Source::Path)))
+    .or_else(|| {
+        (kind == RuntimeKind::Antigravity)
+            .then(antigravity_install)
+            .flatten()
+            .map(|path| (path, Source::LocalInstall))
+    })
+}
+
+fn antigravity_install() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy").join("bin");
+    #[cfg(unix)]
+    let directory = std::env::home_dir()?.join(".local").join("bin");
+    directory
+        .is_absolute()
+        .then(|| process::executable_in(&directory, "agy"))
+        .flatten()
 }
 
 fn managed_binary(directory: &Path, program: &str) -> Option<PathBuf> {
@@ -268,6 +300,9 @@ fn package_manifest(kind: RuntimeKind) -> Value {
             json!({"@agentclientprotocol/claude-agent-acp":"latest","@anthropic-ai/claude-code":"latest"})
         }
         RuntimeKind::OpenCode => json!({"@opencode/cli":"^2.0.0"}),
+        RuntimeKind::Gemini => json!({"@google/gemini-cli":"latest"}),
+        RuntimeKind::Copilot => json!({"@github/copilot":"latest"}),
+        RuntimeKind::Antigravity => unreachable!("Antigravity uses Google's native installer"),
     };
     json!({"name":"ela-managed-runtime","private":true,"dependencies":packages})
 }
@@ -277,5 +312,105 @@ struct InstallDirectory(PathBuf);
 impl Drop for InstallDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::tests::TestDirectory;
+
+    #[test]
+    #[ignore = "requires Gemini CLI on PATH"]
+    fn installed_gemini_completes_the_acp_handshake() {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        let root = setup_directory(&store).unwrap();
+        let mut cli = command(&store, RuntimeKind::Gemini, &root).unwrap();
+        cli.env("GEMINI_CLI_HOME", &directory.0);
+        let (capabilities, _) = agents::probe_runtime(RuntimeKind::Gemini, &mut cli).unwrap();
+        assert_eq!(capabilities["protocolVersion"], 1);
+        assert_eq!(capabilities["agentCapabilities"]["loadSession"], true);
+    }
+
+    #[test]
+    #[ignore = "requires GitHub Copilot CLI on PATH"]
+    fn installed_copilot_completes_the_acp_handshake() {
+        check_installed_acp(RuntimeKind::Copilot);
+    }
+
+    #[test]
+    #[ignore = "requires the native Antigravity CLI"]
+    fn installed_antigravity_completes_the_acp_handshake() {
+        check_installed_acp(RuntimeKind::Antigravity);
+    }
+
+    fn check_installed_acp(kind: RuntimeKind) {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        let runtime = probe(&store, kind)
+            .unwrap_or_else(|error| panic!("{} ACP handshake failed: {error:?}", kind.program()));
+        assert_eq!(runtime.protocol, "acpV1");
+        assert!(runtime.version.is_some());
+        eprintln!("{}: resume={}", kind.program(), runtime.can_resume);
+    }
+
+    #[test]
+    fn official_runtime_manifests_use_supported_packages() {
+        assert_eq!(
+            package_manifest(RuntimeKind::Codex)["dependencies"]["@openai/codex"],
+            "latest"
+        );
+        assert_eq!(
+            package_manifest(RuntimeKind::Claude)["dependencies"]["@agentclientprotocol/claude-agent-acp"],
+            "latest"
+        );
+        assert_eq!(
+            package_manifest(RuntimeKind::Claude)["dependencies"]["@anthropic-ai/claude-code"],
+            "latest"
+        );
+        assert_eq!(
+            package_manifest(RuntimeKind::OpenCode)["dependencies"]["@opencode/cli"],
+            "^2.0.0"
+        );
+    }
+
+    #[test]
+    fn provider_profiles_require_opencode_v2() {
+        assert!(!open_code_v2("1.9.9"));
+        assert!(open_code_v2("2.0.0"));
+        assert!(open_code_v2("v2.1.3"));
+        assert!(!open_code_v2("unknown"));
+    }
+
+    #[test]
+    fn inventory_prefers_app_managed_runtimes() {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        let bin = store
+            .directory()
+            .join("runtimes")
+            .join("codex")
+            .join("node_modules")
+            .join(".bin");
+        fs::create_dir_all(&bin).unwrap();
+        #[cfg(windows)]
+        fs::write(bin.join("codex.cmd"), "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let binary = bin.join("codex");
+            fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut permissions = fs::metadata(&binary).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(binary, permissions).unwrap();
+        }
+
+        let info = inventory(&store)
+            .into_iter()
+            .find(|runtime| runtime.kind == RuntimeKind::Codex)
+            .unwrap();
+        assert!(info.available);
+        assert!(matches!(info.source, Some(Source::Managed)));
     }
 }

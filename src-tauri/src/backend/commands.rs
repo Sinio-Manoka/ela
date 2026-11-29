@@ -10,7 +10,9 @@ use super::{
     Backend,
     error::{Error, Result},
     memory::{self, Edit, Graph, Graphs, Scope},
-    permissions::{self, PermissionMode, PermissionScope, PermissionView, RuleAction, ToolCategory},
+    permissions::{
+        self, PermissionMode, PermissionScope, PermissionView, RuleAction, ToolCategory,
+    },
     providers::{Provider, ProviderSettings, ProviderState},
     sessions::{self, RevertResult},
     workspaces::{self, Workspace, WorkspaceCatalog},
@@ -55,6 +57,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         ide::start_workspace_watch,
         ide::stop_workspace_watch,
         ide::git_status,
+        ide::git_summary,
         ide::git_diff,
         local::git_set_staged,
         local::git_commit,

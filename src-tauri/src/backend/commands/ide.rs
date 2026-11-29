@@ -6,7 +6,7 @@ use super::{Backend, Result, run};
 use crate::backend::{
     agents::{self, AgentEvent, CatalogModel, Decision, Prompt},
     files::{self, FileText, Listing, SearchHit},
-    git::{self, Change, Diff, DiffKind},
+    git::{self, Change, Diff, DiffKind, Summary},
     language::{Feature, LanguageEvent, Position, ServerKind, Started},
     sessions::{self, Message, RuntimeKind, Session, TurnStatus},
     terminal::TerminalEvent,
@@ -197,6 +197,17 @@ pub(super) async fn git_status(
 ) -> Result<Vec<Change>> {
     run(backend, move |backend| {
         git::status(&workspaces::root(&backend.store, workspace_id)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_summary(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<Summary> {
+    run(backend, move |backend| {
+        git::summary(&workspaces::root(&backend.store, workspace_id)?)
     })
     .await
 }

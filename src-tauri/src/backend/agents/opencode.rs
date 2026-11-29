@@ -122,12 +122,9 @@ impl Launch {
         }
         let config = TempConfig::write(json!({
             "model":full_model,
-            "providers": { (provider): provider_config },
-            "permissions":[{"action":"*","resource":"*","effect":"ask"}]
+            "providers": { (provider): provider_config }
         }))?;
-        command
-            .env_remove("OPENCODE_CONFIG_CONTENT")
-            .env("OPENCODE_CONFIG", &config.0);
+        command.env("OPENCODE_CONFIG", &config.0);
         Ok(Self {
             model: full_model,
             _config: Some(config),

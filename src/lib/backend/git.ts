@@ -14,6 +14,24 @@ export interface GitDiff {
 
 export type DiffKind = "worktree" | "staged" | "untracked";
 
+export interface GitLineCounts {
+  added: number;
+  removed: number;
+  binary: boolean;
+}
+
+export interface GitSummary {
+  branch: string;
+  changes: (GitChange & { lines: GitLineCounts | null })[];
+  added: number;
+  removed: number;
+  partial: boolean;
+}
+
+export function gitSummary(workspaceId: string) {
+  return invoke<GitSummary>("git_summary", { workspaceId });
+}
+
 export interface GitBranch {
   name: string;
   commit: string;

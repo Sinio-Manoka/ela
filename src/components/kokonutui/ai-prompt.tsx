@@ -899,11 +899,16 @@ export default function AI_Prompt({
     maxHeight: 280,
   });
   // A default that is not in `models` would show a model the menu can't pick.
-  const [selectedModel, setSelectedModel] = useState(() =>
+  const [preferredModel, setSelectedModel] = useState(() =>
     models.some((m) => m.name === defaultModel)
       ? defaultModel
       : (models[0]?.name ?? defaultModel)
   );
+  const selectedModel = models.some((model) => model.name === preferredModel)
+    ? preferredModel
+    : models.some((model) => model.name === defaultModel)
+      ? defaultModel
+      : (models[0]?.name ?? defaultModel);
   const currentModel = models.find((m) => m.name === selectedModel);
   const [effort, setEffort] = useState(() => startEffort(currentModel));
   const textareaId = useId();

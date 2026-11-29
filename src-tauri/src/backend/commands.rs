@@ -1,0 +1,207 @@
+mod ide;
+mod local;
+
+use tauri::{Runtime, State, ipc::Invoke};
+use uuid::Uuid;
+
+use super::{
+    Backend,
+    error::{Error, Result},
+    memory::{self, Edit, Graph, Graphs, Scope},
+    providers::{Provider, ProviderSettings, ProviderState},
+    workspaces::{self, Workspace, WorkspaceCatalog},
+};
+
+pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        list_workspaces,
+        open_workspace,
+        select_workspace,
+        rename_workspace,
+        archive_workspace,
+        get_memory_graph,
+        view_memory_graphs,
+        search_memory_graph,
+        apply_memory_graph_edits,
+        list_providers,
+        save_provider,
+        select_provider,
+        remove_provider,
+        provider_has_api_key,
+        set_provider_api_key,
+        local::runtime_inventory,
+        local::probe_runtime,
+        local::install_runtime,
+        local::start_runtime_sign_in,
+        ide::list_provider_models,
+        ide::create_session,
+        ide::list_sessions,
+        ide::get_session_history,
+        local::rename_session,
+        local::archive_session,
+        local::delete_session,
+        local::search_sessions,
+        ide::send_agent_prompt,
+        ide::cancel_agent_turn,
+        ide::answer_agent_approval,
+        ide::list_workspace_files,
+        ide::search_workspace,
+        ide::read_workspace_file,
+        ide::write_workspace_file,
+        ide::start_workspace_watch,
+        ide::stop_workspace_watch,
+        ide::git_status,
+        ide::git_diff,
+        local::git_set_staged,
+        local::git_commit,
+        local::git_branches,
+        local::git_edit_branch,
+        local::git_worktrees,
+        local::git_create_worktree,
+        local::git_remove_worktree,
+        ide::start_terminal,
+        ide::write_terminal,
+        ide::resize_terminal,
+        ide::close_terminal,
+        ide::start_language_server,
+        ide::stop_language_server,
+        ide::open_language_document,
+        ide::change_language_document,
+        ide::save_language_document,
+        ide::close_language_document,
+        ide::query_language_server,
+    ]
+}
+
+async fn run<T: Send + 'static>(
+    backend: State<'_, Backend>,
+    operation: impl FnOnce(Backend) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let backend = backend.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || operation(backend))
+        .await
+        .map_err(|error| Error::Storage(error.to_string()))?
+}
+
+#[tauri::command]
+async fn list_workspaces(backend: State<'_, Backend>) -> Result<WorkspaceCatalog> {
+    run(backend, |backend| workspaces::list(&backend.store)).await
+}
+
+#[tauri::command]
+async fn open_workspace(backend: State<'_, Backend>, path: String) -> Result<Workspace> {
+    run(backend, move |backend| {
+        workspaces::open(&backend.store, &path)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn select_workspace(backend: State<'_, Backend>, id: Option<Uuid>) -> Result<()> {
+    run(backend, move |backend| {
+        workspaces::select(&backend.store, id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rename_workspace(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    name: String,
+) -> Result<Workspace> {
+    run(backend, move |backend| {
+        workspaces::rename(&backend.store, id, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn archive_workspace(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| {
+        workspaces::archive(&backend.store, id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_memory_graph(backend: State<'_, Backend>, scope: Scope) -> Result<Graph> {
+    run(backend, move |backend| memory::get(&backend.store, scope)).await
+}
+
+#[tauri::command]
+async fn view_memory_graphs(
+    backend: State<'_, Backend>,
+    workspace_id: Option<Uuid>,
+) -> Result<Graphs> {
+    run(backend, move |backend| {
+        memory::view(&backend.store, workspace_id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn search_memory_graph(
+    backend: State<'_, Backend>,
+    scope: Scope,
+    query: String,
+) -> Result<Graph> {
+    run(backend, move |backend| {
+        memory::search(&backend.store, scope, &query)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn apply_memory_graph_edits(
+    backend: State<'_, Backend>,
+    scope: Scope,
+    edits: Vec<Edit>,
+    expected_revision: u64,
+) -> Result<Graph> {
+    run(backend, move |backend| {
+        memory::apply(&backend.store, scope, edits, expected_revision)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_providers(backend: State<'_, Backend>) -> Result<ProviderState> {
+    run(backend, |backend| backend.providers.list()).await
+}
+
+#[tauri::command]
+async fn save_provider(
+    backend: State<'_, Backend>,
+    id: Option<Uuid>,
+    settings: ProviderSettings,
+) -> Result<Provider> {
+    run(backend, move |backend| backend.providers.save(id, settings)).await
+}
+
+#[tauri::command]
+async fn select_provider(backend: State<'_, Backend>, id: Option<Uuid>) -> Result<()> {
+    run(backend, move |backend| backend.providers.select(id)).await
+}
+
+#[tauri::command]
+async fn remove_provider(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| backend.providers.remove(id)).await
+}
+
+#[tauri::command]
+async fn provider_has_api_key(backend: State<'_, Backend>, id: Uuid) -> Result<bool> {
+    run(backend, move |backend| backend.providers.has_key(id)).await
+}
+
+#[tauri::command]
+async fn set_provider_api_key(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    key: Option<String>,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend.providers.set_key(id, key.as_deref())
+    })
+    .await
+}

@@ -1,0 +1,138 @@
+const readline = require("node:readline");
+const assert = require("node:assert/strict");
+const [runtime, scenario] = process.argv.slice(1);
+const codex = runtime === "codex";
+const session = "fixture-session";
+const turnId = "fixture-turn";
+const notifications = codex ? { threadId: session, turnId } : { sessionId: session };
+let promptId;
+let resumed = false;
+let selectedModel;
+
+function send(message) {
+  if (!codex) message.jsonrpc = "2.0";
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+const reply = (id, result) => send({ id, result });
+const emit = (method, params) => send({ method, params: { ...notifications, ...params } });
+
+function text(value) {
+  if (codex) emit("item/agentMessage/delta", { delta: value });
+  else emit("session/update", { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } } });
+}
+
+function finish(cancelled) {
+  if (codex) emit("turn/completed", { turn: { id: turnId, status: cancelled ? "interrupted" : "completed" } });
+  else reply(promptId, { stopReason: cancelled ? "cancelled" : "end_turn" });
+}
+
+function prompt(message) {
+  const entries = codex ? message.params.input : message.params.prompt;
+  assert.equal(entries[0].type, "text");
+  if (scenario === "profile") assert.equal(selectedModel, "openrouter/org/example");
+  if (scenario === "model-mismatch") assert.fail("A prompt must not use the fallback model");
+  if (scenario === "memory") {
+    const graph = JSON.parse(entries[0].text.split("\n")[1]);
+    assert.equal(graph.global.nodes[0].content, "persisted global");
+    assert.equal(graph.project.nodes[0].content, "persisted project");
+    assert.match(entries[0].text, /User request\nhello/);
+  } else {
+    assert.equal(entries[0].text, "hello");
+  }
+  if (codex) {
+    assert.equal(message.params.approvalPolicy, "on-request");
+    assert.equal(message.params.sandboxPolicy.type, "readOnly");
+    reply(message.id, { turn: { id: turnId } });
+  } else promptId = message.id;
+  if (scenario === "disconnect") process.exit(0);
+  text(resumed ? "resumed" : "first");
+  if (scenario === "cancel") return;
+  if (scenario === "approve" || scenario === "deny") {
+    const id = "fixture-approval";
+    if (codex) send({
+      id, method: "item/commandExecution/requestApproval",
+      params: { ...notifications, command: "fixture check", cwd: process.cwd() },
+    });
+    else send({
+      id, method: "session/request_permission",
+      params: {
+        ...notifications,
+        toolCall: { toolCallId: "fixture-tool", title: "fixture check" },
+        options: [
+          { kind: "allow_always", optionId: "never-use-always" },
+          { kind: "allow_once", optionId: "allow-fixture" },
+          { kind: "reject_once", optionId: "deny-fixture" },
+        ],
+      },
+    });
+    return;
+  }
+  text(" reply");
+  finish(false);
+}
+
+const io = readline.createInterface({ input: process.stdin });
+io.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.id === "fixture-approval") {
+    const accepted = scenario === "approve";
+    if (codex) assert.equal(message.result.decision, accepted ? "accept" : "decline");
+    else assert.equal(message.result.outcome.optionId, accepted ? "allow-fixture" : "deny-fixture");
+    text(accepted ? " allowed" : " denied");
+    finish(false);
+    return;
+  }
+  switch (message.method) {
+    case "initialize":
+      assert.equal(message.params.clientInfo.name, "ela");
+      reply(message.id, codex ? {} : { protocolVersion: 1, agentCapabilities: { loadSession: true } });
+      break;
+    case "initialized":
+      break;
+    case "thread/resume":
+      assert.equal(message.params.threadId, session);
+      assert.equal(message.params.excludeTurns, true);
+      resumed = true;
+      // fall through
+    case "thread/start":
+      assert.equal(message.params.sandbox, "read-only");
+      assert.equal(message.params.approvalPolicy, "on-request");
+      reply(message.id, { thread: { id: session } });
+      break;
+    case "session/load":
+      assert.equal(message.params.sessionId, session);
+      resumed = true;
+      text("replayed old message");
+      reply(message.id, {});
+      break;
+    case "session/new":
+      reply(message.id, { sessionId: session });
+      break;
+    case "session/set_mode":
+      assert.equal(message.params.modeId, "default");
+      reply(message.id, {});
+      break;
+    case "session/set_config_option":
+      assert.equal(message.params.configId, "model");
+      assert.equal(message.params.value, "openrouter/org/example");
+      selectedModel = message.params.value;
+      reply(message.id, { configOptions: [{
+        id: "model", currentValue: scenario === "model-mismatch" ? "fallback/model" : selectedModel,
+      }] });
+      break;
+    case "turn/start":
+    case "session/prompt":
+      prompt(message);
+      break;
+    case "turn/interrupt":
+      assert.equal(message.params.turnId, turnId);
+      reply(message.id, {});
+      finish(true);
+      break;
+    case "session/cancel":
+      finish(true);
+      break;
+    default:
+      assert.fail(`Unexpected request ${message.method}`);
+  }
+});

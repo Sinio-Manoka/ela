@@ -1,0 +1,124 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type { TerminalEvent } from "./terminal";
+
+export type AgentRuntime = "codex" | "claude" | "openCode";
+export type TurnStatus = "completed" | "cancelled" | "failed";
+export type ApprovalDecision = "allowOnce" | "deny";
+
+export interface RuntimeInfo {
+  kind: AgentRuntime;
+  executable: string;
+  available: boolean;
+  source: "managed" | "path" | null;
+}
+
+export interface RuntimeProbe {
+  runtime: RuntimeInfo;
+  protocol: "codexAppServer" | "acpV1";
+  version: string | null;
+  signedIn: boolean | null;
+  canResume: boolean;
+  providerProfiles: boolean;
+}
+
+export interface Session {
+  id: string;
+  workspaceId: string;
+  runtime: AgentRuntime;
+  providerId?: string;
+  title: string;
+  createdAt: number;
+  lastUsedAt: number;
+  archived: boolean;
+  runtimeSessionId?: string;
+}
+
+export interface Message {
+  turnId: string;
+  role: "user" | "assistant";
+  text: string;
+  at: number;
+  status: TurnStatus | null;
+}
+
+export interface SessionSearchResults {
+  hits: {
+    sessionId: string;
+    title: string;
+    turnId: string | null;
+    role: Message["role"] | null;
+    excerpt: string;
+  }[];
+  truncated: boolean;
+}
+
+export interface AgentPrompt {
+  text: string;
+  includeGlobalMemory?: boolean;
+  includeWorkspaceMemory?: boolean;
+}
+
+export type AgentEvent = { turnId: string } & (
+  | { type: "started" }
+  | { type: "text"; delta: string }
+  | { type: "update"; method: string; data: unknown }
+  | { type: "approval"; approvalId: string; method: string; details: unknown; canAllow: boolean }
+  | { type: "approvalClosed"; approvalId: string }
+  | { type: "finished"; status: TurnStatus }
+);
+
+export function runtimeInventory() {
+  return invoke<RuntimeInfo[]>("runtime_inventory");
+}
+
+export function probeRuntime(kind: AgentRuntime) {
+  return invoke<RuntimeProbe>("probe_runtime", { kind });
+}
+
+export function installRuntime(kind: AgentRuntime) {
+  return invoke<RuntimeInfo>("install_runtime", { kind });
+}
+
+export function startRuntimeSignIn(kind: AgentRuntime, cols: number, rows: number, onEvent: (event: TerminalEvent) => void) {
+  return invoke<string>("start_runtime_sign_in", { kind, cols, rows, events: new Channel(onEvent) });
+}
+
+export function createSession(workspaceId: string, runtime: AgentRuntime, title: string, providerId: string | null = null) {
+  return invoke<Session>("create_session", { workspaceId, runtime, title, providerId });
+}
+
+export function listSessions(workspaceId: string, includeArchived = false) {
+  return invoke<Session[]>("list_sessions", { workspaceId, includeArchived });
+}
+
+export function getSessionHistory(id: string) {
+  return invoke<Message[]>("get_session_history", { id });
+}
+
+export function renameSession(id: string, title: string) {
+  return invoke<Session>("rename_session", { id, title });
+}
+
+export function archiveSession(id: string, archived: boolean) {
+  return invoke<Session>("archive_session", { id, archived });
+}
+
+export function deleteSession(id: string) {
+  return invoke<void>("delete_session", { id });
+}
+
+export function searchSessions(workspaceId: string, query: string, includeArchived = false) {
+  return invoke<SessionSearchResults>("search_sessions", { workspaceId, query, includeArchived });
+}
+
+export function sendAgentPrompt(id: string, prompt: AgentPrompt, onEvent: (event: AgentEvent) => void) {
+  return invoke<TurnStatus>("send_agent_prompt", { id, prompt, events: new Channel(onEvent) });
+}
+
+export function cancelAgentTurn(id: string) {
+  return invoke<void>("cancel_agent_turn", { id });
+}
+
+export function answerAgentApproval(id: string, approvalId: string, decision: ApprovalDecision) {
+  return invoke<void>("answer_agent_approval", { id, approvalId, decision });
+}

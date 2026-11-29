@@ -1,0 +1,281 @@
+use std::{
+    fs::{self, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    agents,
+    error::{Error, Result},
+    process,
+    sessions::RuntimeKind,
+    store::Store,
+    terminal::TerminalLaunch,
+};
+
+const KINDS: [RuntimeKind; 3] = [
+    RuntimeKind::Codex,
+    RuntimeKind::Claude,
+    RuntimeKind::OpenCode,
+];
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Source {
+    Managed,
+    Path,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RuntimeInfo {
+    pub kind: RuntimeKind,
+    pub executable: &'static str,
+    pub available: bool,
+    pub source: Option<Source>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RuntimeProbe {
+    pub runtime: RuntimeInfo,
+    pub protocol: &'static str,
+    pub version: Option<String>,
+    pub signed_in: Option<bool>,
+    pub can_resume: bool,
+    pub provider_profiles: bool,
+}
+
+pub(super) fn inventory(store: &Store) -> Vec<RuntimeInfo> {
+    KINDS.into_iter().map(|kind| info(store, kind)).collect()
+}
+
+pub(super) fn probe(store: &Store, kind: RuntimeKind) -> Result<RuntimeProbe> {
+    let root = setup_directory(store)?;
+    let mut process = command(store, kind, &root)?;
+    let (capabilities, signed_in) = agents::probe_runtime(kind, &mut process)?;
+    let version = version(store, kind, &root).or_else(|| {
+        capabilities["agentInfo"]["version"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let signed_in = if kind == RuntimeKind::Claude {
+        claude_auth(store, &root)
+    } else {
+        signed_in
+    };
+    Ok(RuntimeProbe {
+        runtime: info(store, kind),
+        protocol: if kind == RuntimeKind::Codex {
+            "codexAppServer"
+        } else {
+            "acpV1"
+        },
+        provider_profiles: kind == RuntimeKind::OpenCode
+            && version.as_deref().is_some_and(open_code_v2),
+        can_resume: kind == RuntimeKind::Codex
+            || capabilities["agentCapabilities"]["loadSession"] == true
+            || capabilities["agentCapabilities"]["sessionCapabilities"]["resume"].is_object(),
+        version,
+        signed_in,
+    })
+}
+
+pub(super) fn install(store: &Store, kind: RuntimeKind) -> Result<RuntimeInfo> {
+    let root = setup_directory(store)?;
+    let destination = root.join(kind.program());
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(format!("{}.lock", kind.program())))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(Error::Conflict("This runtime is already being installed."));
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    if managed_binary(&destination, kind.program()).is_some() {
+        return Ok(info(store, kind));
+    }
+    if destination.exists() {
+        return Err(Error::Conflict(
+            "The managed runtime folder already exists without a runnable binary.",
+        ));
+    }
+    let stage = root.join(format!("install-{}-{}", kind.program(), Uuid::new_v4()));
+    fs::create_dir(&stage)?;
+    let _temporary = InstallDirectory(stage.clone());
+    fs::write(
+        stage.join("package.json"),
+        serde_json::to_vec(&package_manifest(kind))?,
+    )?;
+    let cache = root.join("package-cache");
+    fs::create_dir_all(&cache)?;
+    let mut bun = process::command("bun", &stage)?;
+    bun.args(["install", "--ignore-scripts", "--no-progress"])
+        .env("BUN_INSTALL_CACHE_DIR", &cache)
+        .env("BUN_TMPDIR", &stage);
+    let output = process::output(&mut bun, "Bun", 1024 * 1024)?;
+    if output.code != Some(0) || output.truncated {
+        return Err(Error::Runtime(
+            "Runtime installation failed. Check Bun and access to the package registry.".into(),
+        ));
+    }
+    let binary = managed_binary(&stage, kind.program()).ok_or(Error::Unavailable(
+        "The official package did not install a runnable runtime for this platform.".into(),
+    ))?;
+    let mut command = process::at(&binary, &stage);
+    bind_claude_cli(&mut command, kind, managed_binary(&stage, "claude"));
+    agents::probe_runtime(kind, &mut command)?;
+    fs::rename(&stage, &destination)?;
+    Ok(info(store, kind))
+}
+
+pub(super) fn sign_in(store: &Store, kind: RuntimeKind) -> Result<TerminalLaunch> {
+    let binary = if kind == RuntimeKind::Claude {
+        claude_cli(store)
+    } else {
+        resolve(store, kind).map(|(path, _)| path)
+    }
+    .ok_or(Error::Unavailable(
+        "Install the runtime before starting sign-in.".into(),
+    ))?;
+    let args = match kind {
+        RuntimeKind::Codex => &["login", "--device-auth"][..],
+        RuntimeKind::Claude => &["auth", "login", "--console"],
+        RuntimeKind::OpenCode => &["auth", "login"],
+    };
+    TerminalLaunch::new(binary, args)
+}
+
+pub(super) fn setup_directory(store: &Store) -> Result<PathBuf> {
+    let directory = store.directory().join("runtimes");
+    fs::create_dir_all(&directory)?;
+    Ok(directory)
+}
+
+pub(super) fn command(store: &Store, kind: RuntimeKind, root: &Path) -> Result<Command> {
+    let (binary, _) = resolve(store, kind).ok_or_else(|| {
+        Error::Unavailable(format!(
+            "Install {} in Ela or add it to PATH.",
+            kind.program()
+        ))
+    })?;
+    let mut command = process::at(&binary, root);
+    bind_claude_cli(&mut command, kind, claude_cli(store));
+    Ok(command)
+}
+
+fn info(store: &Store, kind: RuntimeKind) -> RuntimeInfo {
+    let source = resolve(store, kind).map(|(_, source)| source);
+    RuntimeInfo {
+        kind,
+        executable: kind.program(),
+        available: source.is_some(),
+        source,
+    }
+}
+
+fn resolve(store: &Store, kind: RuntimeKind) -> Option<(PathBuf, Source)> {
+    managed_binary(
+        &store.directory().join("runtimes").join(kind.program()),
+        kind.program(),
+    )
+    .map(|path| (path, Source::Managed))
+    .or_else(|| process::executable(kind.program()).map(|path| (path, Source::Path)))
+}
+
+fn managed_binary(directory: &Path, program: &str) -> Option<PathBuf> {
+    process::executable_in(&directory.join("node_modules").join(".bin"), program)
+}
+
+fn claude_cli(store: &Store) -> Option<PathBuf> {
+    managed_binary(
+        &store
+            .directory()
+            .join("runtimes")
+            .join(RuntimeKind::Claude.program()),
+        "claude",
+    )
+    .or_else(|| process::executable("claude"))
+}
+
+fn bind_claude_cli(command: &mut Command, kind: RuntimeKind, claude: Option<PathBuf>) {
+    if kind == RuntimeKind::Claude
+        && let Some(claude) = claude
+    {
+        command.env("CLAUDE_CODE_EXECUTABLE", claude);
+    }
+}
+
+fn claude_auth(store: &Store, root: &Path) -> Option<bool> {
+    let cli = claude_cli(store)?;
+    let mut command = process::at(&cli, root);
+    let output =
+        process::output(command.args(["auth", "status"]), "Claude Code", 32 * 1024).ok()?;
+    if output.truncated || !matches!(output.code, Some(0 | 1)) {
+        return None;
+    }
+    let status: Value = serde_json::from_slice(&output.bytes).ok()?;
+    match status["authMethod"].as_str()? {
+        "none" | "claude.ai" | "oauth_token" => Some(false),
+        "api_key" | "api_key_helper" | "third_party" => status["loggedIn"].as_bool(),
+        _ => None,
+    }
+}
+
+fn version(store: &Store, kind: RuntimeKind, root: &Path) -> Option<String> {
+    let mut command = command(store, kind, root).ok()?;
+    let output = process::output(command.arg("--version"), "Agent runtime", 4096).ok()?;
+    if output.code != Some(0) || output.truncated {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.bytes).ok()?;
+    stdout
+        .lines()
+        .find_map(|line| {
+            line.split_whitespace().find(|token| {
+                token
+                    .trim_start_matches('v')
+                    .split_once('.')
+                    .is_some_and(|(major, minor)| {
+                        major.parse::<u32>().is_ok()
+                            && minor.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    })
+            })
+        })
+        .map(str::to_owned)
+}
+
+fn open_code_v2(version: &str) -> bool {
+    version
+        .trim_start_matches('v')
+        .split_once('.')
+        .is_some_and(|(major, _)| major.parse::<u32>().is_ok_and(|major| major >= 2))
+}
+
+fn package_manifest(kind: RuntimeKind) -> Value {
+    let packages = match kind {
+        RuntimeKind::Codex => json!({"@openai/codex":"latest"}),
+        RuntimeKind::Claude => {
+            json!({"@agentclientprotocol/claude-agent-acp":"latest","@anthropic-ai/claude-code":"latest"})
+        }
+        RuntimeKind::OpenCode => json!({"@opencode/cli":"^2.0.0"}),
+    };
+    json!({"name":"ela-managed-runtime","private":true,"dependencies":packages})
+}
+
+struct InstallDirectory(PathBuf);
+
+impl Drop for InstallDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

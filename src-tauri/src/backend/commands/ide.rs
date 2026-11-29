@@ -1,0 +1,357 @@
+use serde_json::Value;
+use tauri::{State, ipc::Channel};
+use uuid::Uuid;
+
+use super::{Backend, Result, run};
+use crate::backend::{
+    agents::{self, AgentEvent, CatalogModel, Decision, Prompt},
+    files::{self, FileText, Listing, SearchHit},
+    git::{self, Change, Diff, DiffKind},
+    language::{Feature, LanguageEvent, Position, ServerKind, Started},
+    sessions::{self, Message, RuntimeKind, Session, TurnStatus},
+    terminal::TerminalEvent,
+    watch::WatchEvent,
+    workspaces,
+};
+
+#[tauri::command]
+pub(super) async fn create_session(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+) -> Result<Session> {
+    run(backend, move |backend| {
+        sessions::create(&backend.store, workspace_id, runtime, title, provider_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn list_provider_models(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<Vec<CatalogModel>> {
+    run(backend, move |backend| {
+        agents::catalog(
+            &backend.store,
+            &workspaces::root(&backend.store, workspace_id)?,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn list_sessions(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    include_archived: Option<bool>,
+) -> Result<Vec<Session>> {
+    run(backend, move |backend| {
+        sessions::list(
+            &backend.store,
+            workspace_id,
+            include_archived.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn get_session_history(
+    backend: State<'_, Backend>,
+    id: Uuid,
+) -> Result<Vec<Message>> {
+    run(backend, move |backend| {
+        sessions::history(&backend.store, id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn send_agent_prompt(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    prompt: Prompt,
+    events: Channel<AgentEvent>,
+) -> Result<TurnStatus> {
+    run(backend, move |backend| {
+        backend
+            .agents
+            .send(&backend.store, &backend.providers, id, prompt, |event| {
+                events.send(event).is_ok()
+            })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn cancel_agent_turn(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| backend.agents.cancel(id)).await
+}
+
+#[tauri::command]
+pub(super) async fn answer_agent_approval(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    approval_id: Uuid,
+    decision: Decision,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend.agents.answer(id, approval_id, decision)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn list_workspace_files(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    directory: Option<String>,
+    offset: Option<usize>,
+) -> Result<Listing<String>> {
+    run(backend, move |backend| {
+        files::list(
+            &workspaces::root(&backend.store, workspace_id)?,
+            directory.as_deref(),
+            offset.unwrap_or(0),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn search_workspace(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    query: String,
+) -> Result<Listing<SearchHit>> {
+    run(backend, move |backend| {
+        files::search(&workspaces::root(&backend.store, workspace_id)?, &query)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn read_workspace_file(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    path: String,
+) -> Result<FileText> {
+    run(backend, move |backend| {
+        files::read(&workspaces::root(&backend.store, workspace_id)?, &path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn write_workspace_file(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    path: String,
+    text: String,
+    expected_revision: Option<String>,
+) -> Result<FileText> {
+    run(backend, move |backend| {
+        files::write(
+            &backend.store,
+            workspace_id,
+            &path,
+            text,
+            expected_revision.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn start_workspace_watch(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    events: Channel<WatchEvent>,
+) -> Result<Uuid> {
+    run(backend, move |backend| {
+        backend.watches.start(
+            workspaces::root(&backend.store, workspace_id)?,
+            workspace_id,
+            move |event| events.send(event).is_ok(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn stop_workspace_watch(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| {
+        backend.watches.stop(id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_status(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<Vec<Change>> {
+    run(backend, move |backend| {
+        git::status(&workspaces::root(&backend.store, workspace_id)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_diff(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    kind: DiffKind,
+    path: Option<String>,
+) -> Result<Diff> {
+    run(backend, move |backend| {
+        git::diff(
+            &workspaces::root(&backend.store, workspace_id)?,
+            kind,
+            path.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn start_terminal(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    cols: u16,
+    rows: u16,
+    events: Channel<TerminalEvent>,
+) -> Result<Uuid> {
+    run(backend, move |backend| {
+        backend.terminals.start(
+            &workspaces::root(&backend.store, workspace_id)?,
+            cols,
+            rows,
+            move |event| events.send(event).is_ok(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn write_terminal(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    data: String,
+) -> Result<()> {
+    run(backend, move |backend| backend.terminals.write(id, data)).await
+}
+
+#[tauri::command]
+pub(super) async fn resize_terminal(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend.terminals.resize(id, cols, rows)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn close_terminal(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| backend.terminals.close(id)).await
+}
+
+#[tauri::command]
+pub(super) async fn start_language_server(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    kind: ServerKind,
+    events: Channel<LanguageEvent>,
+) -> Result<Started> {
+    run(backend, move |backend| {
+        backend.language.start(
+            workspaces::root(&backend.store, workspace_id)?,
+            kind,
+            move |event| events.send(event).is_ok(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn stop_language_server(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
+    run(backend, move |backend| backend.language.stop(id)).await
+}
+
+#[tauri::command]
+pub(super) async fn open_language_document(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    path: String,
+    language_id: String,
+    text: String,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend
+            .language
+            .open_document(id, &path, &language_id, text)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn change_language_document(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    path: String,
+    text: String,
+    expected_version: i32,
+) -> Result<i32> {
+    run(backend, move |backend| {
+        backend
+            .language
+            .change_document(id, &path, text, expected_version)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn save_language_document(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    path: String,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend.language.save_document(id, &path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn close_language_document(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    path: String,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend.language.close_document(id, &path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn query_language_server(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    path: String,
+    feature: Feature,
+    position: Option<Position>,
+) -> Result<Value> {
+    run(backend, move |backend| {
+        backend.language.query(id, &path, feature, position)
+    })
+    .await
+}

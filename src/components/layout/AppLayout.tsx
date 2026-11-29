@@ -1,25 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Copy,
-  Minus,
-  PanelLeft,
-  Square,
-  X,
-} from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { Copy, Minus, Square, X } from "lucide-react";
 
+import { ChatView } from "@/components/chat/ChatView";
+import type { SettingsTabId } from "@/components/settings/SettingsNav";
+import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { ThemeMenu } from "@/components/theme/ThemeMenu";
+import { Button } from "@/components/ui/button";
 import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
+import {
+  createSession,
+  deleteSession,
+  listSessions,
+  renameSession,
+  runtimeInventory,
+  type AgentRuntime,
+  type Session,
+} from "@/lib/backend/agents";
+import {
+  archiveWorkspace,
+  listWorkspaces,
+  pickWorkspace,
+  renameWorkspace,
+  selectWorkspace,
+  type Workspace,
+} from "@/lib/backend/workspaces";
 import {
   formatShortcut,
   useDesktopWindow,
   useWebviewZoom,
 } from "@/lib/desktop";
-import { useIconPack, type RailIconKey } from "@/lib/icon-packs";
+import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
 
 const SIDEBAR_OPEN_KEY = "ela:layout-sidebar-open:v1";
@@ -29,7 +46,7 @@ const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
 const MAX_SIDEBAR_WIDTH = 340;
 
-type RailSection = RailIconKey;
+type RailSection = "workspaces" | "knowledge" | "git" | "agents" | "settings";
 
 interface RailItem {
   id: RailSection;
@@ -105,7 +122,7 @@ function RailButton({
           <span
             aria-hidden="true"
             className={cn(
-              "pointer-events-none absolute top-1 right-1 size-[5px] rounded-full bg-primary shadow-[0_0_6px_var(--primary)] transition-all duration-200 ease-out motion-reduce:transition-none",
+              "pointer-events-none absolute top-1 right-1 size-[5px] rounded-full bg-primary transition-all duration-200 ease-out motion-reduce:transition-none",
               isActive ? "scale-100 opacity-100" : "scale-0 opacity-0",
             )}
           />
@@ -119,13 +136,231 @@ function RailButton({
 
 export function AppLayout() {
   const desktop = useDesktopWindow();
-  const { zoom, hudVisible } = useWebviewZoom(desktop.platform);
+  const { zoom, hudVisible, zoomIn, zoomOut, resetZoom } = useWebviewZoom(
+    desktop.platform,
+  );
+  const { pack } = useIconPack();
+  const SidebarToggleIcon = pack.icons.sidebarToggle;
+  const WorkspaceEmptyIcon = pack.icons.workspaces;
+  const FolderPlusIcon = pack.icons.folderPlus;
+
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(loadSidebarOpen);
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSidebarWidth);
   const [isDragging, setIsDragging] = useState(false);
+  const [seamHoverY, setSeamHoverY] = useState<number | null>(null);
   const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+
+  // Workspaces & chat sessions state
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
+    null,
+  );
+  const [sessionsByWorkspace, setSessionsByWorkspace] = useState<
+    Record<string, Session[]>
+  >({});
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [defaultRuntime, setDefaultRuntime] = useState<AgentRuntime>("codex");
+  const [isImporting, setIsImporting] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
   const isMac = desktop.platform === "macos";
+
+  const activeWorkspace =
+    workspaces.find((ws) => ws.id === activeWorkspaceId) ?? null;
+  const activeSession =
+    activeWorkspaceId && activeSessionId
+      ? (sessionsByWorkspace[activeWorkspaceId]?.find(
+          (s) => s.id === activeSessionId,
+        ) ?? null)
+      : null;
+
+  const refreshSessionsFor = useCallback(async (workspaceId: string) => {
+    if (!isTauri()) return;
+    try {
+      const list = await listSessions(workspaceId);
+      setSessionsByWorkspace((prev) => ({ ...prev, [workspaceId]: list }));
+    } catch {
+      // Ignore transient session load errors.
+    }
+  }, []);
+
+  const refreshWorkspaces = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const catalog = await listWorkspaces();
+      setWorkspaces(catalog.workspaces);
+      setActiveWorkspaceId(catalog.activeWorkspaceId);
+      await Promise.all(
+        catalog.workspaces.map(async (ws) => {
+          try {
+            const list = await listSessions(ws.id);
+            setSessionsByWorkspace((prev) => ({ ...prev, [ws.id]: list }));
+          } catch {
+            // Skip failed workspace session fetch.
+          }
+        }),
+      );
+    } catch (cause) {
+      setWorkspaceError(
+        cause instanceof Error ? cause.message : "Could not load workspaces.",
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWorkspaces();
+    if (!isTauri()) return;
+    void runtimeInventory()
+      .then((list) => {
+        const available = list.find((r) => r.available);
+        if (available) setDefaultRuntime(available.kind);
+      })
+      .catch(() => {});
+  }, [refreshWorkspaces]);
+
+  const handleImportProject = useCallback(async () => {
+    if (!isTauri() || isImporting) return;
+    setWorkspaceError(null);
+    setIsImporting(true);
+    try {
+      const opened = await pickWorkspace();
+      if (opened) {
+        await refreshWorkspaces();
+        setActiveWorkspaceId(opened.id);
+        setActiveSessionId(null);
+      }
+    } catch (cause) {
+      setWorkspaceError(
+        cause instanceof Error
+          ? cause.message
+          : "Could not open the folder picker.",
+      );
+    } finally {
+      setIsImporting(false);
+    }
+  }, [isImporting, refreshWorkspaces]);
+
+  const handleSelectWorkspace = useCallback(
+    async (workspaceId: string) => {
+      setActiveWorkspaceId(workspaceId);
+      setActiveSessionId(null);
+      if (!isTauri()) return;
+      try {
+        await selectWorkspace(workspaceId);
+        await refreshSessionsFor(workspaceId);
+      } catch (cause) {
+        setWorkspaceError(
+          cause instanceof Error
+            ? cause.message
+            : "Could not switch workspace.",
+        );
+      }
+    },
+    [refreshSessionsFor],
+  );
+
+  const handleRenameWorkspace = useCallback(
+    async (workspaceId: string, name: string) => {
+      if (!isTauri()) return;
+      await renameWorkspace(workspaceId, name);
+      await refreshWorkspaces();
+    },
+    [refreshWorkspaces],
+  );
+
+  const handleArchiveWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (!isTauri()) return;
+      await archiveWorkspace(workspaceId);
+      if (activeWorkspaceId === workspaceId) {
+        setActiveSessionId(null);
+      }
+      await refreshWorkspaces();
+    },
+    [activeWorkspaceId, refreshWorkspaces],
+  );
+
+  const handleCreateChat = useCallback(
+    async (workspaceId: string, customTitle?: string): Promise<Session | null> => {
+      if (!isTauri()) return null;
+      setWorkspaceError(null);
+      try {
+        if (workspaceId !== activeWorkspaceId) {
+          await selectWorkspace(workspaceId);
+          setActiveWorkspaceId(workspaceId);
+        }
+        const existing = sessionsByWorkspace[workspaceId] ?? [];
+        const usedTitles = new Set(
+          existing.map((s) => s.title.trim().toLowerCase()),
+        );
+        let title = customTitle?.trim() ?? "";
+        if (!title) {
+          let nextNumber = 1;
+          while (usedTitles.has(`new chat ${nextNumber}`)) {
+            nextNumber += 1;
+          }
+          title = `New chat ${nextNumber}`;
+        } else if (title.length > 48) {
+          title = `${title.slice(0, 47).trimEnd()}…`;
+        }
+        const created = await createSession(
+          workspaceId,
+          defaultRuntime,
+          title,
+        );
+        await refreshSessionsFor(workspaceId);
+        setActiveSessionId(created.id);
+        return created;
+      } catch (cause) {
+        setWorkspaceError(
+          cause instanceof Error ? cause.message : "Could not create chat.",
+        );
+        return null;
+      }
+    },
+    [
+      activeWorkspaceId,
+      defaultRuntime,
+      refreshSessionsFor,
+      sessionsByWorkspace,
+    ],
+  );
+
+  const handleSelectSession = useCallback(
+    (workspaceId: string, sessionId: string) => {
+      if (workspaceId !== activeWorkspaceId) {
+        setActiveWorkspaceId(workspaceId);
+        if (isTauri()) {
+          void selectWorkspace(workspaceId);
+        }
+      }
+      setActiveSessionId(sessionId);
+    },
+    [activeWorkspaceId],
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, title: string) => {
+      if (!isTauri()) return;
+      const updated = await renameSession(sessionId, title);
+      await refreshSessionsFor(updated.workspaceId);
+    },
+    [refreshSessionsFor],
+  );
+
+  const handleDeleteSession = useCallback(
+    async (workspaceId: string, sessionId: string) => {
+      if (!isTauri()) return;
+      await deleteSession(sessionId);
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null);
+      }
+      await refreshSessionsFor(workspaceId);
+    },
+    [activeSessionId, refreshSessionsFor],
+  );
 
   useEffect(() => {
     try {
@@ -172,6 +407,13 @@ export function AppLayout() {
 
   const handleResizePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const y = Math.min(
+        rect.height - 16,
+        Math.max(16, event.clientY - rect.top),
+      );
+      setSeamHoverY(y);
+
       const start = dragStartRef.current;
       if (!start) return;
       setSidebarWidth(clampWidth(start.width + (event.clientX - start.x)));
@@ -190,6 +432,12 @@ export function AppLayout() {
     },
     [],
   );
+
+  const handleResizePointerLeave = useCallback(() => {
+    if (!isDragging) {
+      setSeamHoverY(null);
+    }
+  }, [isDragging]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -238,9 +486,9 @@ export function AppLayout() {
                   aria-pressed={sidebarOpen}
                   className="grid size-8 place-items-center rounded-md text-foreground/75 transition-colors duration-150 hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
-                  <PanelLeft
+                  <SidebarToggleIcon
                     className={cn(
-                      "size-[17px] stroke-[1.75] transition-transform duration-200 ease-out motion-reduce:transition-none",
+                      "size-[18px] stroke-[1.75] transition-transform duration-200 ease-out motion-reduce:transition-none",
                       !sidebarOpen && "scale-x-[-1]",
                     )}
                   />
@@ -340,15 +588,48 @@ export function AppLayout() {
               style={{ width: `${sidebarWidth}px` }}
               className="flex h-full flex-col overflow-hidden px-3 py-2.5"
             >
-              <div className="flex h-6 shrink-0 items-center select-none">
-                <span className="font-mono text-[10px] font-medium tracking-[0.14em] text-muted-foreground uppercase">
-                  {activeItem.label}
-                </span>
-              </div>
+              {activeSection !== "settings" && (
+                <div className="flex h-6 shrink-0 items-center select-none">
+                  <span className="text-[11px] font-semibold tracking-[0.1em] text-muted-foreground uppercase">
+                    {activeItem.label}
+                  </span>
+                </div>
+              )}
+
+              {activeSection === "workspaces" && (
+                <WorkspacesPanel
+                  workspaces={workspaces}
+                  activeWorkspaceId={activeWorkspaceId}
+                  sessionsByWorkspace={sessionsByWorkspace}
+                  activeSessionId={activeSessionId}
+                  isImporting={isImporting}
+                  onImportProject={() => void handleImportProject()}
+                  onSelectWorkspace={(id) => void handleSelectWorkspace(id)}
+                  onRenameWorkspace={handleRenameWorkspace}
+                  onArchiveWorkspace={handleArchiveWorkspace}
+                  onCreateChat={async (id) => {
+                    await handleCreateChat(id);
+                  }}
+                  onSelectSession={handleSelectSession}
+                  onRenameSession={handleRenameSession}
+                  onDeleteSession={handleDeleteSession}
+                />
+              )}
+
+              {activeSection === "settings" && (
+                <SettingsPanel
+                  activeTab={settingsTab}
+                  onSelectTab={setSettingsTab}
+                  zoom={zoom}
+                  onZoomIn={zoomIn}
+                  onZoomOut={zoomOut}
+                  onResetZoom={resetZoom}
+                />
+              )}
             </aside>
           </div>
 
-          {/* Right chatting section with invisible resize seam on its left edge */}
+          {/* Right chatting section with invisible resize seam and small cursor grip */}
           <div className="relative min-w-0 flex-1">
             {sidebarOpen && (
               <div
@@ -359,19 +640,70 @@ export function AppLayout() {
                 onPointerMove={handleResizePointerMove}
                 onPointerUp={handleResizePointerUp}
                 onPointerCancel={handleResizePointerUp}
-                className={cn(
-                  "absolute top-3 bottom-0 left-[-3px] z-20 w-1.5 cursor-col-resize transition-colors",
-                  isDragging
-                    ? "bg-primary/40"
-                    : "hover:bg-primary/25",
-                )}
-              />
+                onPointerLeave={handleResizePointerLeave}
+                className="absolute top-3 bottom-0 left-[-4px] z-20 w-2 cursor-col-resize"
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    top: seamHoverY !== null ? `${seamHoverY}px` : "50%",
+                  }}
+                  className={cn(
+                    "pointer-events-none absolute left-1/2 h-5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-[2px] transition-opacity duration-150",
+                    isDragging
+                      ? "bg-primary opacity-100"
+                      : seamHoverY !== null
+                        ? "bg-foreground/60 opacity-100"
+                        : "opacity-0",
+                  )}
+                />
+              </div>
             )}
 
             <main
               aria-label="Chat"
               className="relative flex h-full w-full flex-col overflow-hidden rounded-tl-[14px] border-t border-l border-border bg-background"
-            />
+            >
+              {!activeWorkspace ? (
+                <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                  <div className="flex max-w-sm flex-col items-center gap-4">
+                    <WorkspaceEmptyIcon className="size-9 text-foreground/75" />
+                    <div className="space-y-1.5">
+                      <h1 className="text-lg font-medium tracking-tight text-foreground">
+                        Import a project
+                      </h1>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        Open a local folder to start chatting and working with
+                        your codebase. Everything stays on this machine.
+                      </p>
+                    </div>
+                    <Button
+                      onClick={() => void handleImportProject()}
+                      disabled={isImporting}
+                      className="gap-2"
+                    >
+                      <FolderPlusIcon className="size-4" />
+                      <span>
+                        {isImporting ? "Choosing folder…" : "Import a project"}
+                      </span>
+                    </Button>
+                    {workspaceError && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {workspaceError}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <ChatView
+                  workspace={activeWorkspace}
+                  session={activeSession}
+                  onEnsureSession={(firstPrompt) =>
+                    handleCreateChat(activeWorkspace.id, firstPrompt)
+                  }
+                />
+              )}
+            </main>
           </div>
         </div>
 
@@ -380,7 +712,7 @@ export function AppLayout() {
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-md border border-border bg-popover/95 px-2.5 py-1 font-mono text-xs text-popover-foreground shadow-lg select-none"
+            className="pointer-events-none fixed right-4 bottom-4 z-50 rounded-md border border-border bg-popover/95 px-2.5 py-1 font-mono text-xs text-popover-foreground select-none"
           >
             {Math.round(zoom * 100)}%
           </div>

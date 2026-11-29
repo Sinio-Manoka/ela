@@ -1,6 +1,8 @@
 mod ide;
 mod local;
 
+use std::{collections::BTreeSet, sync::OnceLock};
+
 use tauri::{Runtime, State, ipc::Invoke};
 use uuid::Uuid;
 
@@ -70,6 +72,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         ide::save_language_document,
         ide::close_language_document,
         ide::query_language_server,
+        list_system_fonts,
     ]
 }
 
@@ -204,4 +207,29 @@ async fn set_provider_api_key(
         backend.providers.set_key(id, key.as_deref())
     })
     .await
+}
+
+#[tauri::command]
+async fn list_system_fonts() -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(|| {
+        static FONTS: OnceLock<Vec<String>> = OnceLock::new();
+        FONTS
+            .get_or_init(|| {
+                let mut db = fontdb::Database::new();
+                db.load_system_fonts();
+                let mut families = BTreeSet::new();
+                for face in db.faces() {
+                    for (name, _) in &face.families {
+                        let name = name.trim();
+                        if !name.is_empty() && !name.starts_with('@') {
+                            families.insert(name.to_owned());
+                        }
+                    }
+                }
+                families.into_iter().collect()
+            })
+            .clone()
+    })
+    .await
+    .map_err(|error| Error::Runtime(error.to_string()))
 }

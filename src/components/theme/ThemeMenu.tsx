@@ -3,7 +3,6 @@ import {
   Check,
   Copy,
   Download,
-  Palette,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -49,6 +48,7 @@ export function ThemeMenu() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const builtinIds = new Set(BUILTIN_THEMES.map((t) => t.id));
+  const ThemeIcon = pack.icons.themes;
 
   function openEditorWithCurrent() {
     const editable = {
@@ -116,7 +116,7 @@ export function ThemeMenu() {
                 aria-label="Themes"
                 className="grid size-8 place-items-center rounded-md text-foreground/75 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <Palette className="size-[17px] stroke-[1.75]" />
+                <ThemeIcon className="size-[18px] stroke-[1.75]" />
               </button>
             </DropdownMenuTrigger>
           </TooltipTrigger>

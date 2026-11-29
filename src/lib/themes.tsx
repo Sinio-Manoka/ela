@@ -7,8 +7,28 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { BUNDLED_FONTS, resolveFontStack } from "@/lib/system-fonts";
 
 export type ThemeAppearance = "dark" | "light";
+
+export type FontId = string;
+
+export interface AccentPreset {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export const ACCENT_PRESETS: readonly AccentPreset[] = [
+  { id: "nothing-red", name: "Nothing Red", color: "#d71921" },
+  { id: "acid-lime", name: "Acid Lime", color: "#c6f36a" },
+  { id: "cobalt", name: "Cobalt", color: "#4f8cff" },
+  { id: "violet", name: "Violet", color: "#a855f7" },
+  { id: "amber", name: "Amber", color: "#f59e0b" },
+  { id: "emerald", name: "Emerald", color: "#10b981" },
+  { id: "rose", name: "Rose", color: "#f43f5e" },
+  { id: "mono", name: "Pure White", color: "#e7e8ee" },
+];
 
 export interface ElaThemeColors {
   background: string;
@@ -44,12 +64,15 @@ export interface ElaTheme {
   name: string;
   author?: string;
   appearance: ThemeAppearance;
+  defaultFont?: FontId;
   radius?: string;
   colors: ElaThemeColors;
 }
 
 const ACTIVE_THEME_KEY = "ela:theme-active:v1";
 const CUSTOM_THEMES_KEY = "ela:theme-custom:v1";
+const FONT_OVERRIDE_KEY = "ela:font-override:v1";
+const ACCENT_OVERRIDE_KEY = "ela:accent-override:v1";
 
 export const BUILTIN_THEMES: readonly ElaTheme[] = [
   {
@@ -58,6 +81,7 @@ export const BUILTIN_THEMES: readonly ElaTheme[] = [
     name: "Ela Obsidian",
     author: "Ela",
     appearance: "dark",
+    defaultFont: "space-grotesk",
     radius: "0.5rem",
     colors: {
       background: "#101117",
@@ -93,6 +117,7 @@ export const BUILTIN_THEMES: readonly ElaTheme[] = [
     name: "Midnight Slate",
     author: "Ela",
     appearance: "dark",
+    defaultFont: "inter",
     radius: "0.5rem",
     colors: {
       background: "#0c0e13",
@@ -128,6 +153,7 @@ export const BUILTIN_THEMES: readonly ElaTheme[] = [
     name: "Warm Espresso",
     author: "Ela",
     appearance: "dark",
+    defaultFont: "dm-sans",
     radius: "0.5rem",
     colors: {
       background: "#131110",
@@ -163,6 +189,7 @@ export const BUILTIN_THEMES: readonly ElaTheme[] = [
     name: "Paper Light",
     author: "Ela",
     appearance: "light",
+    defaultFont: "inter",
     radius: "0.5rem",
     colors: {
       background: "#ffffff",
@@ -245,7 +272,25 @@ const REQUIRED_COLOR_KEYS: ReadonlyArray<keyof ElaThemeColors> = [
   "ring",
 ];
 
-export function applyTheme(theme: ElaTheme): void {
+function contrastForeground(hex: string): string {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return "#ffffff";
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.62 ? "#111216" : "#ffffff";
+}
+
+function getFontStack(fontId: FontId): string {
+  return resolveFontStack(fontId);
+}
+
+export function applyTheme(
+  theme: ElaTheme,
+  fontOverride: FontId | null,
+  accentOverride: string | null,
+): void {
   const root = document.documentElement;
   root.classList.toggle("dark", theme.appearance === "dark");
   root.style.colorScheme = theme.appearance;
@@ -257,18 +302,28 @@ export function applyTheme(theme: ElaTheme): void {
     }
   }
 
-  root.style.setProperty("--sidebar-primary", theme.colors.primary);
-  root.style.setProperty(
-    "--sidebar-primary-foreground",
-    theme.colors.primaryForeground,
-  );
+  const effectivePrimary = accentOverride ?? theme.colors.primary;
+  const effectivePrimaryFg = accentOverride
+    ? contrastForeground(accentOverride)
+    : theme.colors.primaryForeground;
+
+  root.style.setProperty("--primary", effectivePrimary);
+  root.style.setProperty("--primary-foreground", effectivePrimaryFg);
+  root.style.setProperty("--ring", effectivePrimary);
+  root.style.setProperty("--chart-1", effectivePrimary);
+  root.style.setProperty("--sidebar-primary", effectivePrimary);
+  root.style.setProperty("--sidebar-primary-foreground", effectivePrimaryFg);
   root.style.setProperty("--sidebar-accent", theme.colors.accent);
   root.style.setProperty(
     "--sidebar-accent-foreground",
     theme.colors.accentForeground,
   );
   root.style.setProperty("--sidebar-border", theme.colors.border);
-  root.style.setProperty("--sidebar-ring", theme.colors.ring);
+  root.style.setProperty("--sidebar-ring", effectivePrimary);
+
+  const effectiveFont: FontId =
+    fontOverride ?? theme.defaultFont ?? "space-grotesk";
+  root.style.setProperty("--ela-font-sans", getFontStack(effectiveFont));
 
   if (theme.radius) {
     root.style.setProperty("--radius", theme.radius);
@@ -333,6 +388,11 @@ export function parseThemeJson(raw: string): ElaTheme {
     }
   }
 
+  const defaultFont =
+    typeof record.defaultFont === "string" && record.defaultFont.trim()
+      ? record.defaultFont.trim()
+      : undefined;
+
   return {
     schemaVersion: 1,
     id,
@@ -342,6 +402,7 @@ export function parseThemeJson(raw: string): ElaTheme {
         ? record.author.trim()
         : undefined,
     appearance: record.appearance,
+    defaultFont,
     radius:
       typeof record.radius === "string" && record.radius.trim()
         ? record.radius.trim()
@@ -378,13 +439,46 @@ function loadActiveThemeId(): string {
   }
 }
 
+function loadFontOverride(): FontId | null {
+  try {
+    const raw = localStorage.getItem(FONT_OVERRIDE_KEY);
+    if (
+      raw &&
+      (BUNDLED_FONTS.some((f) => f.id === raw) || raw.startsWith("sys:"))
+    ) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null;
+}
+
+function loadAccentOverride(): string | null {
+  try {
+    const raw = localStorage.getItem(ACCENT_OVERRIDE_KEY);
+    if (raw && /^#[0-9a-fA-F]{6}$/.test(raw)) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null;
+}
+
 interface ThemeContextValue {
   theme: ElaTheme;
   themes: ElaTheme[];
   customThemes: ElaTheme[];
+  fontOverride: FontId | null;
+  effectiveFont: FontId;
+  accentOverride: string | null;
+  effectiveAccent: string;
   selectTheme: (id: string) => void;
   importTheme: (json: string) => ElaTheme;
   removeCustomTheme: (id: string) => void;
+  setFontOverride: (font: FontId | null) => void;
+  setAccentOverride: (hex: string | null) => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -392,6 +486,12 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [customThemes, setCustomThemes] = useState<ElaTheme[]>(loadCustomThemes);
   const [activeId, setActiveId] = useState<string>(loadActiveThemeId);
+  const [fontOverride, setFontOverrideState] = useState<FontId | null>(
+    loadFontOverride,
+  );
+  const [accentOverride, setAccentOverrideState] = useState<string | null>(
+    loadAccentOverride,
+  );
 
   const themes = useMemo(() => {
     const byId = new Map<string, ElaTheme>();
@@ -405,17 +505,49 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     [themes, activeId],
   );
 
+  const effectiveFont: FontId =
+    fontOverride ?? theme.defaultFont ?? "space-grotesk";
+  const effectiveAccent = accentOverride ?? theme.colors.primary;
+
   useEffect(() => {
-    applyTheme(theme);
+    applyTheme(theme, fontOverride, accentOverride);
     try {
       localStorage.setItem(ACTIVE_THEME_KEY, theme.id);
     } catch {
       // Ignore storage errors.
     }
-  }, [theme]);
+  }, [theme, fontOverride, accentOverride]);
 
   const selectTheme = useCallback((id: string) => {
     setActiveId(id);
+  }, []);
+
+  const setFontOverride = useCallback((font: FontId | null) => {
+    setFontOverrideState(font);
+    try {
+      if (font === null) {
+        localStorage.removeItem(FONT_OVERRIDE_KEY);
+      } else {
+        localStorage.setItem(FONT_OVERRIDE_KEY, font);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
+
+  const setAccentOverride = useCallback((hex: string | null) => {
+    const normalized =
+      hex && /^#[0-9a-fA-F]{6}$/.test(hex.trim()) ? hex.trim() : null;
+    setAccentOverrideState(normalized);
+    try {
+      if (normalized === null) {
+        localStorage.removeItem(ACCENT_OVERRIDE_KEY);
+      } else {
+        localStorage.setItem(ACCENT_OVERRIDE_KEY, normalized);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
   }, []);
 
   const importTheme = useCallback((json: string): ElaTheme => {
@@ -456,11 +588,30 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       theme,
       themes,
       customThemes,
+      fontOverride,
+      effectiveFont,
+      accentOverride,
+      effectiveAccent,
       selectTheme,
       importTheme,
       removeCustomTheme,
+      setFontOverride,
+      setAccentOverride,
     }),
-    [theme, themes, customThemes, selectTheme, importTheme, removeCustomTheme],
+    [
+      theme,
+      themes,
+      customThemes,
+      fontOverride,
+      effectiveFont,
+      accentOverride,
+      effectiveAccent,
+      selectTheme,
+      importTheme,
+      removeCustomTheme,
+      setFontOverride,
+      setAccentOverride,
+    ],
   );
 
   return (

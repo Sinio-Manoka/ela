@@ -43,6 +43,8 @@
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: var(--ela-font-sans);
+  --font-mono: var(--ela-font-mono);
 }
 
 :root {
@@ -78,8 +80,8 @@
   --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
   --radius: 0.5rem;
-  --font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "DM Mono", "Cascadia Code", Consolas, monospace;
+  --ela-font-sans: "Space Grotesk Variable", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --ela-font-mono: "JetBrains Mono Variable", Consolas, monospace;
   color-scheme: dark;
   accent-color: var(--primary);
 }
@@ -97,7 +99,7 @@
     margin: 0;
     background: var(--background);
     color: var(--foreground);
-    font-family: var(--font-sans);
+    font-family: var(--ela-font-sans);
     font-synthesis: none;
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
@@ -124,4 +126,23 @@
   *::-webkit-scrollbar {
     display: none;
   }
+}
+
+.font-list-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklch, var(--muted-foreground) 45%, transparent) transparent;
+}
+
+.font-list-scroll::-webkit-scrollbar {
+  display: block;
+  width: 5px;
+}
+
+.font-list-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--muted-foreground) 45%, transparent);
+}
+
+.font-list-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }

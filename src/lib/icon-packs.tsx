@@ -15,6 +15,7 @@ import {
   Compass,
   Cpu,
   Folder,
+  FolderClosed,
   FolderKanban,
   FolderOpen,
   FolderPlus,
@@ -23,12 +24,13 @@ import {
   GitFork,
   GitPullRequest,
   Layers,
+  MessageCircle,
   MessageSquare,
-  MessageSquarePlus,
   Orbit,
   Palette,
   PanelLeft,
   Pencil,
+  Plus,
   Settings,
   Settings2,
   Share2,
@@ -313,71 +315,54 @@ function DotFolderPlus({ className }: RailIconProps) {
 }
 
 function DotChat({ className }: RailIconProps) {
+  // Clean minimal dot-matrix message bubble
   const dots: ReadonlyArray<[number, number]> = [
-    // Top edge
-    [5, 5.5],
-    [8.5, 5.5],
-    [12, 5.5],
-    [15.5, 5.5],
-    [19, 5.5],
-    // Sides
-    [5, 9],
-    [19, 9],
-    [5, 12.5],
-    [19, 12.5],
-    [5, 16],
-    [19, 16],
-    // Bottom edge + tail
-    [9.5, 16],
-    [12.5, 16],
-    [15.5, 16],
-    [5, 19.5],
-    [7.5, 17.8],
+    // Top row
+    [6, 6],
+    [10, 6],
+    [14, 6],
+    [18, 6],
+    // Middle sides
+    [4.5, 10],
+    [19.5, 10],
+    [4.5, 14],
+    [19.5, 14],
+    // Bottom row
+    [6, 17.5],
+    [10, 17.5],
+    [14, 17.5],
+    [18, 17.5],
+    // Center subtle message dots
+    [9, 12],
+    [12, 12],
+    [15, 12],
   ];
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
       {dots.map(([cx, cy], idx) => (
-        <circle key={idx} cx={cx} cy={cy} r={1.15} />
+        <circle key={idx} cx={cx} cy={cy} r={1.1} />
       ))}
     </svg>
   );
 }
 
 function DotChatPlus({ className }: RailIconProps) {
-  // Clean dot-matrix chat bubble with open top-right plus badge
-  const bubble: ReadonlyArray<[number, number]> = [
-    // Top edge (leaves top-right open for plus)
-    [4.5, 6],
-    [8, 6],
-    [11.5, 6],
-    // Left edge
-    [4.5, 9.5],
-    [4.5, 13],
-    [4.5, 16.5],
-    // Right edge (below plus)
-    [18.5, 13],
-    [18.5, 16.5],
-    // Bottom edge + tail
-    [9, 16.5],
-    [12, 16.5],
-    [15.2, 16.5],
-    [4.5, 20],
-    [7, 18.2],
-  ];
-  const plus: ReadonlyArray<[number, number]> = [
-    [17.5, 4],
-    [17.5, 7],
-    [17.5, 10],
-    [14.5, 7],
-    [20.5, 7],
+  // Crisp Nothing OS dot-matrix plus sign
+  const dots: ReadonlyArray<[number, number]> = [
+    [12, 5],
+    [12, 8.5],
+    [12, 12],
+    [12, 15.5],
+    [12, 19],
+    [5, 12],
+    [8.5, 12],
+    [15.5, 12],
+    [19, 12],
   ];
   return (
     <svg viewBox="0 0 24 24" fill="currentColor" className={className}>
-      {bubble.map(([cx, cy], idx) => (
-        <circle key={`b-${idx}`} cx={cx} cy={cy} r={1.1} />
-      ))}
-      {plus.map(([cx, cy], idx) => (
-        <circle key={`p-${idx}`} cx={cx} cy={cy} r={1.05} />
+      {dots.map(([cx, cy], idx) => (
+        <circle key={idx} cx={cx} cy={cy} r={1.25} />
       ))}
     </svg>
   );
@@ -547,10 +532,10 @@ export const ICON_PACKS: readonly IconPack[] = [
       settings: SlidersHorizontal,
       sidebarToggle: PanelLeft,
       themes: Palette,
-      folder: Folder,
+      folder: FolderClosed,
       folderPlus: FolderPlus,
-      chat: MessageSquare,
-      chatPlus: MessageSquarePlus,
+      chat: MessageCircle,
+      chatPlus: Plus,
       trash: Trash2,
       pencil: Pencil,
       archive: Archive,
@@ -568,10 +553,10 @@ export const ICON_PACKS: readonly IconPack[] = [
       settings: duotone(Settings),
       sidebarToggle: duotone(PanelLeft),
       themes: duotone(Palette),
-      folder: duotone(Folder),
+      folder: duotone(FolderClosed),
       folderPlus: duotone(FolderPlus),
-      chat: duotone(MessageSquare),
-      chatPlus: duotone(MessageSquarePlus),
+      chat: duotone(MessageCircle),
+      chatPlus: Plus,
       trash: duotone(Trash2),
       pencil: duotone(Pencil),
       archive: duotone(Archive),
@@ -589,10 +574,10 @@ export const ICON_PACKS: readonly IconPack[] = [
       settings: bold(Cog),
       sidebarToggle: bold(PanelLeft),
       themes: bold(Palette),
-      folder: bold(Folder),
+      folder: bold(FolderClosed),
       folderPlus: bold(FolderPlus),
-      chat: bold(MessageSquare),
-      chatPlus: bold(MessageSquarePlus),
+      chat: bold(MessageCircle),
+      chatPlus: bold(Plus),
       trash: bold(Trash2),
       pencil: bold(Pencil),
       archive: bold(Archive),
@@ -610,10 +595,10 @@ export const ICON_PACKS: readonly IconPack[] = [
       settings: solid(Settings2),
       sidebarToggle: solid(PanelLeft),
       themes: solid(Palette),
-      folder: solid(Folder),
+      folder: solid(FolderClosed),
       folderPlus: solid(FolderPlus),
-      chat: solid(MessageSquare),
-      chatPlus: solid(MessageSquarePlus),
+      chat: solid(MessageCircle),
+      chatPlus: bold(Plus),
       trash: solid(Trash2),
       pencil: solid(Pencil),
       archive: solid(Archive),
@@ -634,7 +619,7 @@ export const ICON_PACKS: readonly IconPack[] = [
       folder: FolderOpen,
       folderPlus: FolderPlus,
       chat: MessageSquare,
-      chatPlus: MessageSquarePlus,
+      chatPlus: Plus,
       trash: Trash2,
       pencil: Pencil,
       archive: Archive,

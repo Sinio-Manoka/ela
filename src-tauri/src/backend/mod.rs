@@ -1,4 +1,5 @@
 mod agents;
+mod checkpoints;
 mod commands;
 mod credentials;
 mod error;
@@ -6,6 +7,7 @@ mod files;
 mod git;
 mod language;
 mod memory;
+mod permissions;
 mod process;
 mod providers;
 mod rpc;

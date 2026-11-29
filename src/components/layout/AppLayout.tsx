@@ -701,6 +701,18 @@ export function AppLayout() {
                   onEnsureSession={(firstPrompt) =>
                     handleCreateChat(activeWorkspace.id, firstPrompt)
                   }
+                  onSessionTitleUpdated={(workspaceId, sessionId, title) => {
+                    setSessionsByWorkspace((prev) => {
+                      const list = prev[workspaceId];
+                      if (!list) return prev;
+                      return {
+                        ...prev,
+                        [workspaceId]: list.map((s) =>
+                          s.id === sessionId ? { ...s, title } : s,
+                        ),
+                      };
+                    });
+                  }}
                 />
               )}
             </main>

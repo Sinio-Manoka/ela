@@ -33,12 +33,32 @@ export interface Session {
   runtimeSessionId?: string;
 }
 
+export type MessageTraceEntry =
+  | { type: "text"; text: string }
+  | {
+      type: "tool";
+      id: string;
+      tool: string;
+      running: string;
+      done: string;
+      detail?: string;
+      state:
+        | "input-streaming"
+        | "input-available"
+        | "approval-requested"
+        | "approval-responded"
+        | "output-available"
+        | "output-error"
+        | "output-denied";
+    };
+
 export interface Message {
   turnId: string;
   role: "user" | "assistant";
   text: string;
   at: number;
   status: TurnStatus | null;
+  trace?: MessageTraceEntry[];
 }
 
 export interface SessionSearchResults {
@@ -64,6 +84,7 @@ export type AgentEvent = { turnId: string } & (
   | { type: "update"; method: string; data: unknown }
   | { type: "approval"; approvalId: string; method: string; details: unknown; canAllow: boolean }
   | { type: "approvalClosed"; approvalId: string }
+  | { type: "titleUpdated"; title: string }
   | { type: "finished"; status: TurnStatus }
 );
 
@@ -119,6 +140,15 @@ export function cancelAgentTurn(id: string) {
   return invoke<void>("cancel_agent_turn", { id });
 }
 
+export interface RevertResult {
+  messages: Message[];
+  restoredFiles: boolean;
+}
+
 export function answerAgentApproval(id: string, approvalId: string, decision: ApprovalDecision) {
   return invoke<void>("answer_agent_approval", { id, approvalId, decision });
+}
+
+export function revertSessionTurn(sessionId: string, turnId: string, restoreFiles = true) {
+  return invoke<RevertResult>("revert_session_turn", { sessionId, turnId, restoreFiles });
 }

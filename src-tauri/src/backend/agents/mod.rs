@@ -18,11 +18,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
+    checkpoints,
     error::{Error, Result},
     memory,
+    permissions::{self, Verdict},
     providers::ProviderService,
     runtimes,
-    sessions::{self, Journal, Message, MessageRole, RuntimeKind, TurnStatus},
+    sessions::{self, Journal, Message, MessageRole, RuntimeKind, TraceEntry, TurnStatus},
     store::Store,
     workspaces,
 };
@@ -99,6 +101,10 @@ pub(super) enum AgentEvent {
         turn_id: Uuid,
         approval_id: Uuid,
     },
+    TitleUpdated {
+        turn_id: Uuid,
+        title: String,
+    },
     Finished {
         turn_id: Uuid,
         status: TurnStatus,
@@ -174,8 +180,15 @@ impl Agents {
         let root = workspaces::root(store, session.workspace_id)?;
         let input = with_context(store, session.workspace_id, &prompt)?;
         let turn_id = Uuid::new_v4();
+        let _ = checkpoints::capture(store, &root, id, turn_id);
         if !emit(AgentEvent::Started { turn_id }) {
             return Ok(TurnStatus::Cancelled);
+        }
+        if let Ok(Some(new_title)) = sessions::auto_rename_if_default(store, id, &prompt.text) {
+            let _ = emit(AgentEvent::TitleUpdated {
+                turn_id,
+                title: new_title,
+            });
         }
         journal.append(Message {
             turn_id,
@@ -183,11 +196,14 @@ impl Agents {
             text: prompt.text,
             at: sessions::now(),
             status: None,
+            trace: Vec::new(),
         })?;
 
         let mut output = TurnOutput {
             turn_id,
             text: String::new(),
+            trace: Vec::new(),
+            needs_separator: false,
             emit: &emit,
         };
         let result = (|| {
@@ -198,19 +214,30 @@ impl Agents {
                 return Ok(TurnStatus::Cancelled);
             }
             let turn = driver.prompt(remote_id, input)?;
-            drive(&driver, &turn, &root, &active.control, &mut output)
+            drive(
+                store,
+                session.workspace_id,
+                id,
+                &driver,
+                &turn,
+                &root,
+                &active.control,
+                &mut output,
+            )
         })();
         let status = match &result {
             Ok(status) => *status,
             Err(_) if active.control.cancelled.load(Ordering::Relaxed) => TurnStatus::Cancelled,
             Err(_) => TurnStatus::Failed,
         };
+        output.finalize_tools(status);
         journal.append(Message {
             turn_id,
             role: MessageRole::Assistant,
             text: output.text,
             at: sessions::now(),
             status: Some(status),
+            trace: output.trace,
         })?;
         emit(AgentEvent::Finished { turn_id, status });
         if status == TurnStatus::Cancelled {
@@ -302,17 +329,97 @@ fn with_context(store: &Store, workspace_id: Uuid, prompt: &Prompt) -> Result<St
 struct TurnOutput<'a> {
     turn_id: Uuid,
     text: String,
+    trace: Vec<TraceEntry>,
+    needs_separator: bool,
     emit: &'a dyn Fn(AgentEvent) -> bool,
 }
 
 impl TurnOutput<'_> {
+    fn mark_tool_boundary(&mut self) {
+        if !self.text.is_empty() {
+            self.needs_separator = true;
+        }
+    }
+
+    fn record_tool_update(&mut self, method: &str, params: &Value) {
+        let Some(entry) = parse_tool_trace(method, params) else {
+            return;
+        };
+        if let TraceEntry::Tool {
+            ref id,
+            ref running,
+            ref done,
+            ref detail,
+            ref state,
+            ..
+        } = entry
+        {
+            for existing in &mut self.trace {
+                if let TraceEntry::Tool {
+                    id: existing_id,
+                    running: existing_running,
+                    done: existing_done,
+                    detail: existing_detail,
+                    state: existing_state,
+                    ..
+                } = existing
+                {
+                    if existing_id == id {
+                        *existing_running = running.clone();
+                        *existing_done = done.clone();
+                        if detail.is_some() {
+                            *existing_detail = detail.clone();
+                        }
+                        *existing_state = state.clone();
+                        return;
+                    }
+                }
+            }
+        }
+        self.trace.push(entry);
+    }
+
+    fn finalize_tools(&mut self, status: TurnStatus) {
+        let fallback = match status {
+            TurnStatus::Completed => "output-available",
+            TurnStatus::Cancelled | TurnStatus::Failed => "output-error",
+        };
+        for entry in &mut self.trace {
+            if let TraceEntry::Tool { state, .. } = entry {
+                if state == "input-available" || state == "input-streaming" {
+                    *state = fallback.into();
+                }
+            }
+        }
+    }
+
     fn delta(&mut self, text: &str) -> Result<bool> {
-        if self.text.len() + text.len() > MAX_REPLY {
+        let separator = if self.needs_separator && !text.is_empty() {
+            self.needs_separator = false;
+            if !self.text.ends_with('\n') && !text.starts_with('\n') {
+                "\n\n"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
+        if self.text.len() + separator.len() + text.len() > MAX_REPLY {
             return Err(Error::Runtime(
                 "The agent response exceeded the local history limit.".into(),
             ));
         }
+        self.text.push_str(separator);
         self.text.push_str(text);
+        if !text.is_empty() {
+            if let Some(TraceEntry::Text { text: last }) = self.trace.last_mut() {
+                last.push_str(text);
+            } else {
+                self.trace.push(TraceEntry::Text {
+                    text: text.to_owned(),
+                });
+            }
+        }
         Ok((self.emit)(AgentEvent::Text {
             turn_id: self.turn_id,
             delta: text.into(),
@@ -320,7 +427,128 @@ impl TurnOutput<'_> {
     }
 }
 
+fn parse_tool_trace(method: &str, params: &Value) -> Option<TraceEntry> {
+    if method == "item/started" || method == "item/completed" {
+        let item = params["item"].as_object()?;
+        let item_type = item.get("type").and_then(Value::as_str)?;
+        if !matches!(
+            item_type,
+            "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch"
+        ) {
+            return None;
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_owned();
+        let (tool, running, done) = match item_type {
+            "commandExecution" => ("command", "Running command", "Ran command"),
+            "fileChange" => ("edit_file", "Editing files", "Edited files"),
+            "webSearch" => ("web_search", "Searching the web", "Searched the web"),
+            _ => ("tool", "Calling tool", "Called tool"),
+        };
+        let detail = extract_trace_detail(&params["item"]);
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        let state = if method == "item/completed" {
+            if status == "failed" || status == "error" {
+                "output-error"
+            } else {
+                "output-available"
+            }
+        } else {
+            "input-available"
+        };
+        return Some(TraceEntry::Tool {
+            id,
+            tool: tool.into(),
+            running: running.into(),
+            done: done.into(),
+            detail,
+            state: state.into(),
+        });
+    }
+
+    if method == "session/update" {
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str()?;
+        if kind != "tool_call" && kind != "tool_call_update" {
+            return None;
+        }
+        let id = update["toolCallId"]
+            .as_str()
+            .unwrap_or("tool")
+            .to_owned();
+        let title = update["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Tool call")
+            .trim()
+            .to_owned();
+        let tool_kind = update["kind"].as_str().unwrap_or(&title);
+        let detail = extract_trace_detail(update);
+        let status = update["status"].as_str().unwrap_or("in_progress");
+        let state = match status {
+            "completed" => "output-available",
+            "failed" => "output-error",
+            _ => "input-available",
+        };
+        return Some(TraceEntry::Tool {
+            id,
+            tool: format!("{tool_kind} {title}").to_lowercase(),
+            running: title.clone(),
+            done: title,
+            detail,
+            state: state.into(),
+        });
+    }
+
+    None
+}
+
+fn extract_trace_detail(value: &Value) -> Option<String> {
+    if let Some(cmd) = value["command"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(cmd.trim().to_owned());
+    }
+    if let Some(arr) = value["command"].as_array() {
+        let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            return Some(joined.join(" "));
+        }
+    }
+    for key in ["path", "file_path", "filePath", "query", "pattern", "url"] {
+        if let Some(s) = value[key].as_str().filter(|s| !s.trim().is_empty()) {
+            return Some(s.trim().to_owned());
+        }
+    }
+    if let Some(first) = value["changes"].as_array().and_then(|a| a.first()) {
+        if let Some(path) = first["path"].as_str() {
+            let count = value["changes"].as_array().map(|a| a.len()).unwrap_or(1);
+            return Some(if count > 1 {
+                format!("{path} (+{})", count - 1)
+            } else {
+                path.to_owned()
+            });
+        }
+    }
+    if let Some(first) = value["locations"].as_array().and_then(|a| a.first()) {
+        if let Some(path) = first["path"].as_str() {
+            return Some(path.to_owned());
+        }
+    }
+    if value["rawInput"].is_object() {
+        return extract_trace_detail(&value["rawInput"]);
+    }
+    value["toolName"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_owned())
+}
+
 fn drive(
+    store: &Store,
+    workspace_id: Uuid,
+    session_id: Uuid,
     driver: &Driver,
     turn: &LiveTurn,
     root: &Path,
@@ -374,25 +602,42 @@ fn drive(
             match Approval::from_request(&message, root) {
                 Some(approval) if interrupt.is_some() => approval.reply(&driver.rpc, None)?,
                 Some(approval) => {
-                    let id = approval.public_id;
-                    let can_allow = approval.can_allow();
-                    control.approvals.lock().unwrap().insert(
-                        id,
-                        ApprovalReply {
-                            can_allow,
-                            decision: None,
-                        },
-                    );
-                    let shown = (output.emit)(AgentEvent::Approval {
-                        turn_id: output.turn_id,
-                        approval_id: id,
-                        method: approval.method.clone(),
-                        details: approval.details.clone(),
-                        can_allow,
-                    });
-                    approvals.insert(id, approval);
-                    if !shown {
-                        control.cancelled.store(true, Ordering::Relaxed);
+                    let verdict = permissions::evaluate(
+                        store,
+                        workspace_id,
+                        session_id,
+                        &approval.permission_request(),
+                    )
+                    .unwrap_or(Verdict::Ask);
+                    match verdict {
+                        Verdict::Allow => {
+                            approval.reply(&driver.rpc, Some(Decision::AllowOnce))?;
+                        }
+                        Verdict::Deny => {
+                            approval.reply(&driver.rpc, Some(Decision::Deny))?;
+                        }
+                        Verdict::Ask => {
+                            let id = approval.public_id;
+                            let can_allow = approval.can_allow();
+                            control.approvals.lock().unwrap().insert(
+                                id,
+                                ApprovalReply {
+                                    can_allow,
+                                    decision: None,
+                                },
+                            );
+                            let shown = (output.emit)(AgentEvent::Approval {
+                                turn_id: output.turn_id,
+                                approval_id: id,
+                                method: approval.method.clone(),
+                                details: approval.details.clone(),
+                                can_allow,
+                            });
+                            approvals.insert(id, approval);
+                            if !shown {
+                                control.cancelled.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
                 None => driver.rpc.unsupported(id.clone())?,
@@ -423,14 +668,18 @@ fn drive(
             if !output.delta(text)? {
                 control.cancelled.store(true, Ordering::Relaxed);
             }
-        } else if reviewable_update(method, params)
-            && !(output.emit)(AgentEvent::Update {
+        } else if reviewable_update(method, params) {
+            if is_tool_update(method, params) {
+                output.mark_tool_boundary();
+                output.record_tool_update(method, params);
+            }
+            if !(output.emit)(AgentEvent::Update {
                 turn_id: output.turn_id,
                 method: method.to_owned(),
                 data: params.clone(),
-            })
-        {
-            control.cancelled.store(true, Ordering::Relaxed);
+            }) {
+                control.cancelled.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -445,6 +694,20 @@ fn text_delta<'a>(method: &str, params: &'a Value) -> Option<&'a str> {
             params["update"]["content"]["text"].as_str()
         }
         _ => None,
+    }
+}
+
+fn is_tool_update(method: &str, params: &Value) -> bool {
+    match method {
+        "item/started" | "item/completed" => matches!(
+            params["item"]["type"].as_str(),
+            Some("commandExecution" | "fileChange" | "mcpToolCall")
+        ),
+        "session/update" => matches!(
+            params["update"]["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ),
+        _ => false,
     }
 }
 

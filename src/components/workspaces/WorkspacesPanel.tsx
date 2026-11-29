@@ -342,42 +342,34 @@ export function WorkspacesPanel({
                                       <span className="truncate text-xs">
                                         {session.title}
                                       </span>
+                                      {isSelected && (
+                                        <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                                      )}
                                     </button>
 
-                                    <div className="flex shrink-0 items-center gap-1">
-                                      <Tooltip>
-                                        <TooltipTrigger asChild>
-                                          <button
-                                            type="button"
-                                            onClick={(event) => {
-                                              event.stopPropagation();
-                                              setDeleteTarget({
-                                                kind: "session",
-                                                workspaceId: ws.id,
-                                                id: session.id,
-                                                title: session.title,
-                                              });
-                                            }}
-                                            aria-label={`Delete ${session.title}`}
-                                            className="grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-all group-hover/chat:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100"
-                                          >
-                                            <TrashIcon className="size-3.5" />
-                                          </button>
-                                        </TooltipTrigger>
-                                        <TooltipContent side="right">
-                                          Delete chat
-                                        </TooltipContent>
-                                      </Tooltip>
-
-                                      <span
-                                        className={cn(
-                                          "size-1.5 shrink-0 rounded-full bg-primary transition-all duration-150",
-                                          isSelected
-                                            ? "scale-100 opacity-100"
-                                            : "scale-0 opacity-0",
-                                        )}
-                                      />
-                                    </div>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <button
+                                          type="button"
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            setDeleteTarget({
+                                              kind: "session",
+                                              workspaceId: ws.id,
+                                              id: session.id,
+                                              title: session.title,
+                                            });
+                                          }}
+                                          aria-label={`Delete ${session.title}`}
+                                          className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-all group-hover/chat:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100"
+                                        >
+                                          <TrashIcon className="size-3.5" />
+                                        </button>
+                                      </TooltipTrigger>
+                                      <TooltipContent side="right">
+                                        Delete chat
+                                      </TooltipContent>
+                                    </Tooltip>
                                   </div>
                                 </ContextMenuTrigger>
 

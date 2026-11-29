@@ -22,6 +22,7 @@ import {
 import { ACCENT_PRESETS, useTheme } from "@/lib/themes";
 import { cn } from "@/lib/utils";
 import { SETTINGS_TABS, type SettingsTabId } from "./SettingsNav";
+import { PermissionsSettings } from "./PermissionsSettings";
 
 interface SettingsPanelProps {
   activeTab: SettingsTabId | null;
@@ -390,6 +391,17 @@ export function SettingsPanel({
                   </button>
                 </div>
               </section>
+            </motion.div>
+          ) : currentTab.id === "permissions" ? (
+            <motion.div
+              key="settings-permissions"
+              initial={{ opacity: 0, x: slideOffset }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: slideOffset }}
+              transition={{ duration: 0.16, ease: SLIDE_EASE }}
+              className="flex h-full flex-col overflow-y-auto pt-3"
+            >
+              <PermissionsSettings />
             </motion.div>
           ) : (
             <motion.div

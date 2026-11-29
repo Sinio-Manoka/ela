@@ -12,14 +12,19 @@
 
 import {
   AlignLeft,
+  ArrowDown,
   ArrowUp,
   Bot,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Code2,
+  CornerDownLeft,
   FileText,
   Languages,
   Lightbulb,
+  Paperclip,
   Plus,
   Slash,
   X,
@@ -28,22 +33,39 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
 import { cn } from "@/lib/utils";
+
+export interface PromptSubOption {
+  id: string;
+  label: string;
+  icon?: ReactNode;
+  active?: boolean;
+  onSelect: () => void;
+}
 
 export interface PromptCommand {
   id: string;
   label: string;
   description?: string;
   icon?: ReactNode;
+  /** Optional inline drill-down options (e.g. /permissions modes). */
+  subOptions?: PromptSubOption[];
 }
 
 export interface PromptAttachment {
@@ -62,6 +84,13 @@ export interface PromptModel {
   efforts?: string[];
   /** Effort to start on when the model is picked fresh. */
   defaultEffort?: string;
+}
+
+export interface PromptToggleOption {
+  id: string;
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
 }
 
 interface AIPromptProps {
@@ -91,12 +120,20 @@ interface AIPromptProps {
       command: PromptCommand | null;
     }
   ) => unknown;
-  /** Shown when the message starts with "/". Pass [] to turn the menu off. */
+  /** Tools/commands shown in the + menu (and optionally when typing "/"). */
   commands?: PromptCommand[];
+  /** Enable the "/" typing pop-up menu. Defaults to false (use the + menu instead). */
+  slashMenu?: boolean;
+  /** Optional toggles (e.g. Global / Workspace memory) shown in the + menu. */
+  toggles?: PromptToggleOption[];
   /** Called when the user presses Stop while a reply is in progress. */
   onStop?: () => void;
   /** Called with the files picked, dropped or pasted into the prompt. */
   onAttach?: (files: FileList | File[]) => void;
+  /** External responding flag (e.g. when Retry starts a turn outside the composer). */
+  responding?: boolean;
+  /** Optional external draft injected into the textarea (e.g. when reverting a message). */
+  draft?: { text: string; key: number } | null;
   className?: string;
 }
 
@@ -271,7 +308,7 @@ function AttachmentChip({
   return (
     <motion.li
       animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-      className="flex h-11 max-w-52 items-center gap-2 rounded-xl bg-black/[0.03] py-1 pr-1.5 pl-1 ring-1 ring-black/5 dark:bg-white/5 dark:ring-white/10"
+      className="flex h-10 max-w-52 items-center gap-2 rounded-md border border-border bg-background/60 py-1 pr-1.5 pl-1"
       exit={{
         opacity: 0,
         filter: "blur(2px)",
@@ -281,31 +318,31 @@ function AttachmentChip({
       layout="position"
       transition={{ duration: 0.2, ease: EASE_OUT }}
     >
-      <span className="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-md bg-black/5 text-black/50 dark:bg-white/10 dark:text-white/60">
+      <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded bg-accent/60 text-muted-foreground">
         {previewUrl ? (
           // biome-ignore lint/performance/noImgElement: object URL preview, nothing to optimise
           <img
             alt=""
             className="size-full object-cover"
-            height={36}
+            height={32}
             src={previewUrl}
-            width={36}
+            width={32}
           />
         ) : (
           <FileText aria-hidden="true" className="size-4" />
         )}
       </span>
       <span className="min-w-0 flex-1 leading-tight">
-        <span className="block truncate text-black text-xs dark:text-white">
+        <span className="block truncate text-xs text-foreground">
           {file.name}
         </span>
-        <span className="block text-[10px] text-black/50 tabular-nums dark:text-white/50">
+        <span className="block text-[10px] text-muted-foreground tabular-nums">
           {formatSize(file.size)}
         </span>
       </span>
       <button
         aria-label={`Remove ${file.name}`}
-        className="flex size-6 shrink-0 items-center justify-center rounded-full text-black/40 transition-colors duration-150 hover:bg-black/5 hover:text-black focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-blue-500 dark:text-white/40 dark:hover:bg-white/10 dark:hover:text-white"
+        className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
         onClick={onRemove}
         type="button"
       >
@@ -325,7 +362,7 @@ function MatchedLabel({ label, query }: { label: string; query: string }) {
   return (
     <>
       {label.slice(0, start)}
-      <span className="font-medium text-black dark:text-white">
+      <span className="font-semibold text-foreground">
         {label.slice(start, end)}
       </span>
       {label.slice(end)}
@@ -333,85 +370,160 @@ function MatchedLabel({ label, query }: { label: string; query: string }) {
   );
 }
 
-function Kbd({ children }: { children: ReactNode }) {
-  return (
-    <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded bg-black/5 px-1 font-sans text-[10px] text-black/60 dark:bg-white/10 dark:text-white/60">
-      {children}
-    </kbd>
-  );
-}
-
 function CommandMenu({
   id,
   commands,
+  activeSubCommand,
   query,
   activeIndex,
+  shouldReduceMotion,
   onHover,
   onSelect,
+  onSelectSubOption,
+  onBack,
 }: {
   id: string;
   commands: PromptCommand[];
+  activeSubCommand: PromptCommand | null;
   query: string | null;
   activeIndex: number;
+  shouldReduceMotion: boolean | null;
   onHover: (index: number) => void;
   onSelect: (command: PromptCommand) => void;
+  onSelectSubOption: (option: PromptSubOption) => void;
+  onBack: () => void;
 }) {
-  // Opened by typing, so it only fades: nothing travels between the
-  // keystroke and the list.
+  const subOptions = activeSubCommand?.subOptions ?? [];
+
   return (
     <motion.div
-      animate={{ opacity: 1 }}
-      className="absolute inset-x-0 bottom-full z-10 mb-2 rounded-xl border border-border bg-popover p-1"
-      exit={{ opacity: 0, transition: { duration: 0.08 } }}
-      initial={{ opacity: 0 }}
-      transition={{ duration: 0.12, ease: EASE_OUT }}
+      animate={{ height: "auto", opacity: 1 }}
+      className="overflow-hidden"
+      exit={{
+        height: 0,
+        opacity: 0,
+        transition: {
+          duration: shouldReduceMotion ? 0 : 0.14,
+          ease: EASE_OUT,
+        },
+      }}
+      initial={{ height: 0, opacity: 0 }}
+      transition={{
+        duration: shouldReduceMotion ? 0 : 0.18,
+        ease: EASE_OUT,
+      }}
     >
-      {/* The highlight follows the keyboard instantly, without a transition. */}
-      <div aria-label="Commands" id={id} role="listbox">
-        {commands.map((command, i) => (
-          // biome-ignore lint/a11y/useKeyWithClickEvents: options are driven from the textarea with the arrow keys
-          <div
-            aria-selected={i === activeIndex}
-            className={cn(
-              "flex h-9 cursor-pointer items-center gap-2 rounded-lg px-2",
-              i === activeIndex && "bg-black/5 dark:bg-white/10"
-            )}
-            id={`${id}-${command.id}`}
-            key={command.id}
-            onClick={() => onSelect(command)}
-            onMouseDown={(e) => e.preventDefault()}
-            onPointerMove={() => onHover(i)}
-            role="option"
-            tabIndex={-1}
-          >
-            <span className="flex size-6 shrink-0 items-center justify-center text-black/50 dark:text-white/60 [&_svg]:size-4">
-              {command.icon ?? <Slash />}
+      <div className="px-1 pt-1 pb-1.5">
+        <div className="mb-1 flex items-center justify-between gap-2 px-2 py-0.5">
+          {activeSubCommand ? (
+            <button
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              onClick={onBack}
+              onMouseDown={(e) => e.preventDefault()}
+              type="button"
+            >
+              <ChevronLeft aria-hidden="true" className="-ml-1 size-3.5" />
+              <span>{activeSubCommand.label}</span>
+            </button>
+          ) : (
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Commands
             </span>
-            <span className="shrink-0 text-black/80 text-sm dark:text-white/80">
-              <MatchedLabel label={command.label} query={query ?? ""} />
-            </span>
-            {command.description && (
-              <span className="min-w-0 truncate text-black/40 text-xs dark:text-white/40">
-                {command.description}
+          )}
+          <div className="flex items-center gap-3 text-[10px] text-muted-foreground/75">
+            <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-0.5 text-muted-foreground">
+                <ArrowUp aria-hidden="true" className="size-3" />
+                <ArrowDown aria-hidden="true" className="size-3" />
               </span>
-            )}
+              move
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <CornerDownLeft
+                aria-hidden="true"
+                className="size-3 text-muted-foreground"
+              />
+              pick
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <X aria-hidden="true" className="size-3 text-muted-foreground" />
+              close
+            </span>
           </div>
-        ))}
-      </div>
-      <div className="mt-1 flex items-center gap-3 border-black/5 border-t px-2 pt-1.5 pb-1 text-[11px] text-black/40 dark:border-white/5 dark:text-white/40">
-        <span className="flex items-center gap-1">
-          <Kbd>↑</Kbd>
-          <Kbd>↓</Kbd>
-          to move
-        </span>
-        <span className="flex items-center gap-1">
-          <Kbd>↵</Kbd>
-          to pick
-        </span>
-        <span className="flex items-center gap-1">
-          <Kbd>esc</Kbd>
-          to close
-        </span>
+        </div>
+        {/* The highlight follows the keyboard instantly, without a transition. */}
+        <div
+          aria-label={activeSubCommand ? activeSubCommand.label : "Commands"}
+          className="flex flex-col gap-0.5"
+          id={id}
+          role="listbox"
+        >
+          {activeSubCommand
+            ? subOptions.map((option, i) => (
+                // biome-ignore lint/a11y/useKeyWithClickEvents: options are driven from the textarea with the arrow keys
+                <div
+                  aria-selected={i === activeIndex}
+                  className={cn(
+                    "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2",
+                    i === activeIndex && "bg-accent text-accent-foreground"
+                  )}
+                  id={`${id}-${option.id}`}
+                  key={option.id}
+                  onClick={() => onSelectSubOption(option)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onPointerMove={() => onHover(i)}
+                  role="option"
+                  tabIndex={-1}
+                >
+                  {option.icon && (
+                    <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
+                      {option.icon}
+                    </span>
+                  )}
+                  <span className="flex-1 text-xs text-foreground">
+                    {option.label}
+                  </span>
+                  {option.active && (
+                    <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                  )}
+                </div>
+              ))
+            : commands.map((command, i) => (
+                // biome-ignore lint/a11y/useKeyWithClickEvents: options are driven from the textarea with the arrow keys
+                <div
+                  aria-selected={i === activeIndex}
+                  className={cn(
+                    "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2",
+                    i === activeIndex && "bg-accent text-accent-foreground"
+                  )}
+                  id={`${id}-${command.id}`}
+                  key={command.id}
+                  onClick={() => onSelect(command)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onPointerMove={() => onHover(i)}
+                  role="option"
+                  tabIndex={-1}
+                >
+                  <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
+                    {command.icon ?? <Slash />}
+                  </span>
+                  <span className="shrink-0 text-xs text-foreground">
+                    <MatchedLabel label={command.label} query={query ?? ""} />
+                  </span>
+                  {command.description && (
+                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                      {command.description}
+                    </span>
+                  )}
+                  {command.subOptions?.length ? (
+                    <ChevronRight
+                      aria-hidden="true"
+                      className="ml-auto size-3.5 shrink-0 text-muted-foreground/70"
+                    />
+                  ) : null}
+                </div>
+              ))}
+        </div>
       </div>
     </motion.div>
   );
@@ -427,7 +539,7 @@ function CommandPill({
   return (
     <motion.li
       animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-      className="flex h-11 items-center gap-1.5 rounded-xl bg-blue-500/10 pr-1.5 pl-2.5 text-blue-600 text-sm dark:text-blue-400"
+      className="flex h-8 items-center gap-1.5 rounded-md border border-border bg-accent/70 pr-1 pl-2 text-xs text-foreground"
       exit={{
         opacity: 0,
         filter: "blur(2px)",
@@ -437,17 +549,17 @@ function CommandPill({
       layout="position"
       transition={{ duration: 0.2, ease: EASE_OUT }}
     >
-      <span aria-hidden="true" className="opacity-60">
+      <span aria-hidden="true" className="text-primary">
         /
       </span>
       {command.label}
       <button
         aria-label={`Remove ${command.label} command`}
-        className="flex size-6 items-center justify-center rounded-full transition-colors duration-150 hover:bg-blue-500/10 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-blue-500"
+        className="flex size-5 items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
         onClick={onRemove}
         type="button"
       >
-        <X aria-hidden="true" className="size-3.5" />
+        <X aria-hidden="true" className="size-3" />
       </button>
     </motion.li>
   );
@@ -472,8 +584,8 @@ function SendButton({
     <button
       aria-label={responding ? "Stop response" : "Send message"}
       className={cn(
-        "relative size-8 shrink-0 rounded-full",
-        "focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/60",
+        "relative size-8 shrink-0 rounded-md",
+        "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
         "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]",
         // Fills in once there is something to send, so the button says
         // "ready" before it is pressed. Stop keeps the same fill.
@@ -585,15 +697,14 @@ function EffortBars({ count, level }: { count: number; level: number }) {
 }
 
 const ghostButton = cn(
-  "flex h-8 items-center gap-1.5 rounded-full px-2.5 text-black/70 text-xs dark:text-white/70",
-  "hover:bg-black/5 hover:text-black data-[state=open]:bg-black/5 data-[state=open]:text-black",
-  "dark:data-[state=open]:bg-white/10 dark:data-[state=open]:text-white dark:hover:bg-white/10 dark:hover:text-white",
+  "flex h-8 items-center gap-1.5 rounded-md px-2 text-xs text-foreground/75",
+  "hover:bg-accent/60 hover:text-foreground data-[state=open]:bg-accent/70 data-[state=open]:text-foreground",
   "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]",
-  "focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-500/60"
+  "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
 );
 
 const menuPanel =
-  "origin-(--radix-dropdown-menu-content-transform-origin) rounded-xl border border-border bg-popover p-1";
+  "origin-(--radix-dropdown-menu-content-transform-origin) rounded-lg border border-border bg-popover p-1";
 
 function ModelMenu({
   models,
@@ -640,12 +751,12 @@ function ModelMenu({
         side="top"
         sideOffset={8}
       >
-        <DropdownMenuLabel className="px-2 pt-1.5 pb-1 font-normal text-[11px] text-black/40 dark:text-white/40">
+        <DropdownMenuLabel className="px-2 pt-1.5 pb-1 font-normal text-[11px] text-muted-foreground">
           Model
         </DropdownMenuLabel>
         {models.map((model) => (
           <DropdownMenuItem
-            className="flex items-center gap-2.5 rounded-lg px-2 py-1.5"
+            className="flex items-center gap-2.5 rounded-md px-2 py-1.5"
             key={model.name}
             onSelect={() => onSelect(model)}
           >
@@ -653,11 +764,11 @@ function ModelMenu({
               {getModelIcon(model.name)}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-black text-xs dark:text-white">
+              <span className="block text-xs text-foreground">
                 {model.name}
               </span>
               {model.description && (
-                <span className="block truncate text-[11px] text-black/45 dark:text-white/45">
+                <span className="block truncate text-[11px] text-muted-foreground">
                   {model.description}
                 </span>
               )}
@@ -665,7 +776,7 @@ function ModelMenu({
             <Check
               aria-hidden="true"
               className={cn(
-                "size-3.5 shrink-0 text-black dark:text-white",
+                "size-3.5 shrink-0 text-primary",
                 model.name !== selected && "invisible"
               )}
             />
@@ -708,7 +819,7 @@ function EffortMenu({
         side="top"
         sideOffset={8}
       >
-        <DropdownMenuLabel className="px-2 pt-1.5 pb-1 font-normal text-[11px] text-black/40 dark:text-white/40">
+        <DropdownMenuLabel className="px-2 pt-1.5 pb-1 font-normal text-[11px] text-muted-foreground">
           Effort
         </DropdownMenuLabel>
         {/* Highest first, so the list reads like the bars: up is more. */}
@@ -717,17 +828,17 @@ function EffortMenu({
             const index = efforts.indexOf(effort);
             return (
               <DropdownMenuRadioItem
-                className="flex items-center gap-2.5 rounded-lg py-1.5 pr-2 pl-2 [&>span:first-child]:hidden"
+                className="flex items-center gap-2.5 rounded-md py-1.5 pr-2 pl-2 [&>span:first-child]:hidden"
                 key={effort}
                 value={effort}
               >
                 <EffortBars count={efforts.length} level={index} />
                 <span className="min-w-0 flex-1">
-                  <span className="block text-black text-xs dark:text-white">
+                  <span className="block text-xs text-foreground">
                     {effort}
                   </span>
                   {EFFORT_HINTS[effort] && (
-                    <span className="block truncate text-[11px] text-black/45 dark:text-white/45">
+                    <span className="block truncate text-[11px] text-muted-foreground">
                       {EFFORT_HINTS[effort]}
                     </span>
                   )}
@@ -735,7 +846,7 @@ function EffortMenu({
                 <Check
                   aria-hidden="true"
                   className={cn(
-                    "size-3.5 shrink-0 text-black dark:text-white",
+                    "size-3.5 shrink-0 text-primary",
                     effort !== value && "invisible"
                   )}
                 />
@@ -751,7 +862,7 @@ function EffortMenu({
 export default function AI_Prompt({
   models = DEFAULT_MODELS,
   defaultModel = "Claude Opus 5.5",
-  placeholder = "Ask anything. Type / for commands",
+  placeholder = "Ask anything…",
   headerText = "Claude Fable 5.1 is free this weekend",
   headerAction = "Try it",
   promotedModel = "Claude Fable 5.1",
@@ -759,18 +870,28 @@ export default function AI_Prompt({
   onStop,
   onAttach,
   commands = DEFAULT_COMMANDS,
+  slashMenu = false,
+  toggles = [],
+  responding: respondingProp,
+  draft,
   className,
 }: AIPromptProps) {
   const [value, setValue] = useState("");
   const [command, setCommand] = useState<PromptCommand | null>(null);
+  const [activeSubCommandId, setActiveSubCommandId] = useState<string | null>(
+    null
+  );
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const menuId = useId();
   const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
-  const [responding, setResponding] = useState(false);
+  const [internalResponding, setInternalResponding] = useState(false);
+  const responding = Boolean(respondingProp || internalResponding);
   const [isDragging, setIsDragging] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const nextIdRef = useRef(0);
+  const lastDraftKeyRef = useRef<number | null>(null);
   // The last message sent, for ↑ in an empty prompt (as in a terminal).
   const lastSentRef = useRef("");
   const { textareaRef, adjustHeight } = useAutoResizeTextarea({
@@ -789,6 +910,23 @@ export default function AI_Prompt({
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!draft || draft.key === lastDraftKeyRef.current) {
+      return;
+    }
+    lastDraftKeyRef.current = draft.key;
+    setValue(draft.text);
+    setCommand(null);
+    setActiveSubCommandId(null);
+    setMenuDismissed(true);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      adjustHeight();
+      el?.focus();
+      el?.setSelectionRange(draft.text.length, draft.text.length);
+    });
+  }, [draft, adjustHeight, textareaRef]);
 
   const pickModel = (next: PromptModel) => {
     setEffort(carryEffort(currentModel, next, effort));
@@ -815,22 +953,52 @@ export default function AI_Prompt({
     textareaRef.current?.focus();
   };
 
-  // "/" at the very start opens the menu; the text after it filters it.
+  // "/" at the very start opens the menu only when slashMenu is enabled.
   const slashQuery =
-    !command && value.startsWith("/") && !WHITESPACE.test(value)
+    slashMenu && !command && value.startsWith("/") && !WHITESPACE.test(value)
       ? value.slice(1).toLowerCase()
       : null;
+  const activeSubCommand = activeSubCommandId
+    ? (commands.find((c) => c.id === activeSubCommandId) ?? null)
+    : null;
   const matches =
     slashQuery === null
       ? []
       : commands.filter((c) => c.label.toLowerCase().includes(slashQuery));
-  const menuOpen = matches.length > 0 && !menuDismissed;
-  const activeIndex = Math.min(menuIndex, matches.length - 1);
+  const subOptions = activeSubCommand?.subOptions ?? [];
+  const menuItemCount = activeSubCommand ? subOptions.length : matches.length;
+  const menuOpen =
+    (activeSubCommand !== null ? subOptions.length > 0 : matches.length > 0) &&
+    !menuDismissed;
+  const activeIndex = Math.max(0, Math.min(menuIndex, menuItemCount - 1));
 
   const pickCommand = (picked: PromptCommand) => {
+    if (picked.subOptions?.length) {
+      setActiveSubCommandId(picked.id);
+      setMenuDismissed(false);
+      setMenuIndex(
+        Math.max(
+          0,
+          picked.subOptions.findIndex((o) => o.active)
+        )
+      );
+      textareaRef.current?.focus();
+      return;
+    }
     setCommand(picked);
+    setActiveSubCommandId(null);
     setValue("");
     setMenuIndex(0);
+    adjustHeight(true);
+    textareaRef.current?.focus();
+  };
+
+  const pickSubOption = (option: PromptSubOption) => {
+    option.onSelect();
+    setActiveSubCommandId(null);
+    setValue("");
+    setMenuIndex(0);
+    setMenuDismissed(false);
     adjustHeight(true);
     textareaRef.current?.focus();
   };
@@ -851,8 +1019,9 @@ export default function AI_Prompt({
     setValue("");
     setAttachments([]);
     setCommand(null);
+    setActiveSubCommandId(null);
     adjustHeight(true);
-    setResponding(true);
+    setInternalResponding(true);
     try {
       await (onSubmit
         ? onSubmit(value, selectedModel, {
@@ -865,7 +1034,7 @@ export default function AI_Prompt({
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
-        setResponding(false);
+        setInternalResponding(false);
       }
     }
   };
@@ -873,26 +1042,37 @@ export default function AI_Prompt({
   const stop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setResponding(false);
+    setInternalResponding(false);
     onStop?.();
     textareaRef.current?.focus();
   };
 
   const handleMenuKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-    if (step) {
+    if (step && menuItemCount > 0) {
       e.preventDefault();
-      setMenuIndex((activeIndex + step + matches.length) % matches.length);
+      setMenuIndex((activeIndex + step + menuItemCount) % menuItemCount);
       return true;
     }
     if (e.key === "Enter" || e.key === "Tab") {
       e.preventDefault();
-      pickCommand(matches[activeIndex]);
+      if (activeSubCommand) {
+        const chosen = subOptions[activeIndex];
+        if (chosen) pickSubOption(chosen);
+      } else {
+        const chosen = matches[activeIndex];
+        if (chosen) pickCommand(chosen);
+      }
       return true;
     }
     if (e.key === "Escape") {
       e.preventDefault();
-      setMenuDismissed(true);
+      if (activeSubCommand) {
+        setActiveSubCommandId(null);
+        setMenuIndex(0);
+      } else {
+        setMenuDismissed(true);
+      }
       return true;
     }
     return false;
@@ -952,7 +1132,7 @@ export default function AI_Prompt({
 
   return (
     <div className={cn("w-full max-w-lg py-4", className)}>
-      <div>
+      <div className="rounded-[14px] border border-border/80 bg-sidebar p-1">
         {headerText && (
           <PromoHeader
             action={headerAction}
@@ -969,10 +1149,30 @@ export default function AI_Prompt({
             text={headerText}
           />
         )}
+        <AnimatePresence initial={false}>
+          {menuOpen && (
+            <CommandMenu
+              activeIndex={activeIndex}
+              activeSubCommand={activeSubCommand}
+              commands={matches}
+              id={menuId}
+              onBack={() => {
+                setActiveSubCommandId(null);
+                setMenuIndex(0);
+                textareaRef.current?.focus();
+              }}
+              onHover={setMenuIndex}
+              onSelect={pickCommand}
+              onSelectSubOption={pickSubOption}
+              query={slashQuery}
+              shouldReduceMotion={shouldReduceMotion}
+            />
+          )}
+        </AnimatePresence>
         {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/noNoninteractiveElementInteractions: drop target for files; keyboard users have the attach button */}
         <div
           className={cn(
-            "relative flex flex-col rounded-[18px] bg-card ring-1 ring-border",
+            "relative flex flex-col rounded-[10px] bg-card ring-1 ring-border",
             "transition-colors duration-150 has-[textarea:focus-visible]:ring-input",
             isDragging && "ring-primary/70"
           )}
@@ -1038,21 +1238,15 @@ export default function AI_Prompt({
           <label className="sr-only" htmlFor={textareaId}>
             Message
           </label>
-          <AnimatePresence>
-            {menuOpen && (
-              <CommandMenu
-                activeIndex={activeIndex}
-                commands={matches}
-                id={menuId}
-                onHover={setMenuIndex}
-                onSelect={pickCommand}
-                query={slashQuery}
-              />
-            )}
-          </AnimatePresence>
           <Textarea
             aria-activedescendant={
-              menuOpen ? `${menuId}-${matches[activeIndex].id}` : undefined
+              menuOpen
+                ? `${menuId}-${
+                    activeSubCommand
+                      ? subOptions[activeIndex]?.id
+                      : matches[activeIndex]?.id
+                  }`
+                : undefined
             }
             aria-autocomplete="list"
             // No aria-expanded: a textbox does not support it. The menu is
@@ -1063,9 +1257,13 @@ export default function AI_Prompt({
             // iOS does not zoom into the field on focus.
             className="min-h-[56px] w-full resize-none rounded-none border-none bg-transparent px-4 pt-3.5 pb-1 text-[15px] text-foreground leading-relaxed caret-primary shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0 focus-visible:ring-offset-0 md:text-[15px] dark:bg-transparent [@media(pointer:coarse)]:text-base"
             id={textareaId}
-            onBlur={() => setMenuDismissed(true)}
+            onBlur={() => {
+              setMenuDismissed(true);
+              setActiveSubCommandId(null);
+            }}
             onChange={(e) => {
               setValue(e.target.value);
+              setActiveSubCommandId(null);
               setMenuDismissed(false);
               setMenuIndex(0);
               adjustHeight();
@@ -1086,30 +1284,107 @@ export default function AI_Prompt({
           />
 
           <div className="flex items-center gap-1 px-2.5 pt-1 pb-2.5">
-            <label
-              className={cn(
-                "flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full ring-1 ring-black/10 dark:ring-white/15",
-                "text-black/60 hover:bg-black/5 hover:text-black dark:text-white/60 dark:hover:bg-white/10 dark:hover:text-white",
-                "has-focus-visible:ring-2 has-focus-visible:ring-blue-500/60",
-                "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
-              )}
-              title="Attach files, or drop or paste them"
-            >
-              <input
-                aria-label="Attach files"
-                className="sr-only"
-                multiple
-                onChange={(e) => {
-                  if (e.target.files?.length) {
-                    addFiles(e.target.files);
-                  }
-                  // Cleared so picking the same file again still fires.
-                  e.target.value = "";
-                }}
-                type="file"
-              />
-              <Plus aria-hidden="true" className="size-4" />
-            </label>
+            <input
+              ref={fileInputRef}
+              aria-label="Attach files"
+              className="sr-only"
+              multiple
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  addFiles(e.target.files);
+                }
+                e.target.value = "";
+              }}
+              type="file"
+            />
+            <DropdownMenu>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      aria-label="Tools and attachments"
+                      className={cn(
+                        "mr-2 flex size-8 shrink-0 items-center justify-center rounded-md border border-border",
+                        "text-foreground/75 hover:bg-accent/60 hover:text-foreground data-[state=open]:bg-accent/70 data-[state=open]:text-foreground",
+                        "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
+                        "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                      )}
+                      type="button"
+                    >
+                      <Plus aria-hidden="true" className="size-4" />
+                    </button>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  Tools, context & attachments
+                </TooltipContent>
+              </Tooltip>
+              <DropdownMenuContent
+                align="start"
+                className={cn(menuPanel, "w-60")}
+                side="top"
+                sideOffset={8}
+              >
+                <DropdownMenuItem
+                  className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs"
+                  onSelect={() => fileInputRef.current?.click()}
+                >
+                  <Paperclip className="size-3.5 text-muted-foreground" />
+                  <span>Attach files…</span>
+                </DropdownMenuItem>
+
+                {commands.length > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="px-2 pt-1 pb-1 font-normal text-[11px] text-muted-foreground">
+                      Tools
+                    </DropdownMenuLabel>
+                    {commands.map((item) => (
+                      <DropdownMenuItem
+                        className="flex items-center gap-2 rounded-md px-2 py-1.5"
+                        key={item.id}
+                        onSelect={() => pickCommand(item)}
+                      >
+                        <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
+                          {item.icon ?? <Slash />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs text-foreground">
+                            {item.label}
+                          </span>
+                          {item.description && (
+                            <span className="block truncate text-[11px] text-muted-foreground">
+                              {item.description}
+                            </span>
+                          )}
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
+                  </>
+                )}
+
+                {toggles.length > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="px-2 pt-1 pb-1 font-normal text-[11px] text-muted-foreground">
+                      Context
+                    </DropdownMenuLabel>
+                    {toggles.map((toggle) => (
+                      <DropdownMenuCheckboxItem
+                        checked={toggle.checked}
+                        className="rounded-md text-xs"
+                        key={toggle.id}
+                        onCheckedChange={(checked) =>
+                          toggle.onChange(Boolean(checked))
+                        }
+                      >
+                        {toggle.label}
+                      </DropdownMenuCheckboxItem>
+                    ))}
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
             <ModelMenu
               models={models}
               onSelect={pickModel}
@@ -1135,7 +1410,7 @@ export default function AI_Prompt({
           <div
             aria-hidden="true"
             className={cn(
-              "pointer-events-none absolute inset-0 flex items-center justify-center rounded-[18px] border border-blue-500/50 border-dashed bg-white/85 text-blue-600 text-xs transition-opacity duration-150 dark:bg-zinc-900/85 dark:text-blue-400",
+              "pointer-events-none absolute inset-0 flex items-center justify-center rounded-[10px] border border-dashed border-primary/60 bg-card/90 text-xs text-foreground transition-opacity duration-150",
               isDragging ? "opacity-100" : "opacity-0"
             )}
           >

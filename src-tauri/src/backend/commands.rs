@@ -10,7 +10,9 @@ use super::{
     Backend,
     error::{Error, Result},
     memory::{self, Edit, Graph, Graphs, Scope},
+    permissions::{self, PermissionMode, PermissionScope, PermissionView, RuleAction, ToolCategory},
     providers::{Provider, ProviderSettings, ProviderState},
+    sessions::{self, RevertResult},
     workspaces::{self, Workspace, WorkspaceCatalog},
 };
 
@@ -73,6 +75,11 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         ide::close_language_document,
         ide::query_language_server,
         list_system_fonts,
+        get_permissions,
+        set_permission_mode,
+        add_permission_rule,
+        remove_permission_rule,
+        revert_session_turn,
     ]
 }
 
@@ -205,6 +212,69 @@ async fn set_provider_api_key(
 ) -> Result<()> {
     run(backend, move |backend| {
         backend.providers.set_key(id, key.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn get_permissions(
+    backend: State<'_, Backend>,
+    scope: PermissionScope,
+) -> Result<PermissionView> {
+    run(backend, move |backend| {
+        permissions::get(&backend.store, scope)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_permission_mode(
+    backend: State<'_, Backend>,
+    scope: PermissionScope,
+    mode: Option<PermissionMode>,
+) -> Result<PermissionView> {
+    run(backend, move |backend| {
+        permissions::set_mode(&backend.store, scope, mode)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_permission_rule(
+    backend: State<'_, Backend>,
+    scope: PermissionScope,
+    action: RuleAction,
+    tool: ToolCategory,
+    pattern: Option<String>,
+    note: Option<String>,
+) -> Result<PermissionView> {
+    run(backend, move |backend| {
+        permissions::add_rule(&backend.store, scope, action, tool, pattern, note)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_permission_rule(
+    backend: State<'_, Backend>,
+    scope: PermissionScope,
+    rule_id: Uuid,
+) -> Result<PermissionView> {
+    run(backend, move |backend| {
+        permissions::remove_rule(&backend.store, scope, rule_id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn revert_session_turn(
+    backend: State<'_, Backend>,
+    session_id: Uuid,
+    turn_id: Uuid,
+    restore_files: bool,
+) -> Result<RevertResult> {
+    run(backend, move |backend| {
+        sessions::revert_turn(&backend.store, session_id, turn_id, restore_files)
     })
     .await
 }

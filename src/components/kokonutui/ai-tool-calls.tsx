@@ -13,8 +13,10 @@
 import {
   CalendarCheck,
   ChevronRight,
+  FileCode2,
   FileText,
   Search,
+  Terminal,
   Wrench,
 } from "lucide-react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
@@ -60,11 +62,17 @@ export interface ToolCallItem {
   icon?: ReactNode;
 }
 
+export type ToolTraceItem =
+  | { id: string; type: "text"; text: string }
+  | { id: string; type: "tool"; call: ToolCallItem };
+
 export interface AIToolCallsProps {
   /** The user's message, drawn as a bubble. Only the demo draws one by default. */
   prompt?: string;
   /** The calls in this reply, oldest first. Demo calls when omitted. */
   calls?: ToolCallItem[];
+  /** Optional full chronological trace (intermediate narration + tool calls) shown when expanded. */
+  trace?: ToolTraceItem[];
   /** The reply under the calls, shown once every call has ended. */
   answer?: ReactNode;
   className?: string;
@@ -73,9 +81,11 @@ export interface AIToolCallsProps {
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 const FOLD_DELAY = 650;
 const DEMO_DURATION = 1000;
-const SEARCH_TOOL = /search/;
-const READ_TOOL = /read|fetch|page|file/;
-const BOOK_TOOL = /calendar|availab|book/;
+const SEARCH_TOOL = /search|grep|glob|find/i;
+const READ_TOOL = /read|fetch|page|open|cat|view/i;
+const EDIT_TOOL = /edit|write|patch|file|diff|create/i;
+const SHELL_TOOL = /bash|shell|command|exec|run|terminal/i;
+const BOOK_TOOL = /calendar|availab|book/i;
 const SEPARATORS = /[_-]+/g;
 
 const DEMO_PROMPT = "Find me a quiet hotel in Alfama for Nov 14–16, under €200";
@@ -117,6 +127,12 @@ const iconFor = (tool: string) => {
   if (SEARCH_TOOL.test(tool)) {
     return Search;
   }
+  if (SHELL_TOOL.test(tool)) {
+    return Terminal;
+  }
+  if (EDIT_TOOL.test(tool)) {
+    return FileCode2;
+  }
   if (READ_TOOL.test(tool)) {
     return FileText;
   }
@@ -126,33 +142,12 @@ const iconFor = (tool: string) => {
   return Wrench;
 };
 
-/** A tint per kind of tool, so the folded stack reads at a glance. */
-const tintFor = (tool: string) => {
-  if (SEARCH_TOOL.test(tool)) {
-    return "bg-sky-50 text-sky-600 ring-sky-600/15 dark:bg-sky-950 dark:text-sky-300 dark:ring-sky-400/20";
-  }
-  if (READ_TOOL.test(tool)) {
-    return "bg-violet-50 text-violet-600 ring-violet-600/15 dark:bg-violet-950 dark:text-violet-300 dark:ring-violet-400/20";
-  }
-  if (BOOK_TOOL.test(tool)) {
-    return "bg-orange-50 text-orange-600 ring-orange-600/15 dark:bg-orange-950 dark:text-orange-300 dark:ring-orange-400/20";
-  }
-  return "bg-white text-zinc-500 ring-black/[0.08] dark:bg-zinc-900 dark:text-zinc-400 dark:ring-white/10";
-};
+/** Accent-tinted badge for the folded icon stack. */
+const tintFor = (_tool: string) =>
+  "bg-primary/12 text-primary ring-primary/25";
 
-/** The same tints as text only, for the icons in the open list. */
-const inkFor = (tool: string) => {
-  if (SEARCH_TOOL.test(tool)) {
-    return "text-sky-600 dark:text-sky-400";
-  }
-  if (READ_TOOL.test(tool)) {
-    return "text-violet-600 dark:text-violet-400";
-  }
-  if (BOOK_TOOL.test(tool)) {
-    return "text-orange-600 dark:text-orange-400";
-  }
-  return "text-zinc-400 dark:text-zinc-500";
-};
+/** Accent tint for tool icons in the open list. */
+const inkFor = (_tool: string) => "text-primary";
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
@@ -300,6 +295,7 @@ function useFold(finished: boolean) {
 export default function AIToolCalls({
   prompt,
   calls: callsProp,
+  trace,
   answer,
   className,
 }: AIToolCallsProps) {
@@ -330,7 +326,7 @@ export default function AIToolCalls({
           <button
             aria-controls={listId}
             aria-expanded={open}
-            className="group flex h-7 items-center gap-2 rounded-md text-[13px] outline-hidden focus-visible:ring-2 focus-visible:ring-zinc-400/50"
+            className="group flex h-7 items-center gap-2 rounded-md text-[13px] outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
             disabled={!finished}
             onClick={() => setOpen((o) => !o)}
             type="button"
@@ -362,8 +358,8 @@ export default function AIToolCalls({
                 className={cn(
                   "font-medium transition-colors duration-150",
                   finished
-                    ? "text-zinc-600 group-hover:text-zinc-900 dark:text-zinc-400 dark:group-hover:text-zinc-100"
-                    : "text-zinc-900 dark:text-zinc-100"
+                    ? "text-muted-foreground group-hover:text-foreground"
+                    : "text-foreground"
                 )}
                 exit={{ opacity: 0, y: -4, filter: "blur(2px)" }}
                 initial={{ opacity: 0, y: 4, filter: "blur(2px)" }}
@@ -374,7 +370,7 @@ export default function AIToolCalls({
               </motion.span>
             </AnimatePresence>
             {total === undefined ? null : (
-              <span className="font-mono text-[11.5px] text-zinc-400 tabular-nums dark:text-zinc-500">
+              <span className="font-mono text-[11.5px] text-muted-foreground/75 tabular-nums">
                 {seconds(total)}
               </span>
             )}
@@ -382,7 +378,7 @@ export default function AIToolCalls({
               <ChevronRight
                 aria-hidden="true"
                 className={cn(
-                  "size-3.5 text-zinc-400 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] dark:text-zinc-500",
+                  "size-3.5 text-muted-foreground/75 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]",
                   open && "rotate-90"
                 )}
               />
@@ -399,15 +395,35 @@ export default function AIToolCalls({
                 initial={{ height: 0, opacity: 0 }}
                 transition={{ duration: 0.3, ease: EASE_OUT }}
               >
-                <ol className="ml-[9.5px] border-zinc-200 border-l pt-1 pl-[18px] dark:border-zinc-700/80">
+                <ol className="ml-[9.5px] border-l border-border pt-1 pl-[18px]">
                   <AnimatePresence initial={false}>
-                    {calls.map((call) => (
-                      <CallRow
-                        call={call}
-                        elapsed={elapsed(call.id)}
-                        key={call.id}
-                      />
-                    ))}
+                    {trace && trace.length > 0
+                      ? trace.map((entry) =>
+                          entry.type === "tool" ? (
+                            <CallRow
+                              call={entry.call}
+                              elapsed={elapsed(entry.call.id)}
+                              key={entry.id}
+                            />
+                          ) : (
+                            <motion.li
+                              animate={{ height: "auto", opacity: 1 }}
+                              className="list-none py-1 text-[12.5px] leading-relaxed whitespace-pre-wrap text-muted-foreground"
+                              initial={{ height: 0, opacity: 0 }}
+                              key={entry.id}
+                              transition={{ duration: 0.2, ease: EASE_OUT }}
+                            >
+                              {entry.text}
+                            </motion.li>
+                          )
+                        )
+                      : calls.map((call) => (
+                          <CallRow
+                            call={call}
+                            elapsed={elapsed(call.id)}
+                            key={call.id}
+                          />
+                        ))}
                   </AnimatePresence>
                 </ol>
               </motion.div>
@@ -452,7 +468,7 @@ function IconStack({
         className={cn(
           "-ml-1.5 flex size-5 items-center justify-center rounded-full ring-1 first:ml-0",
           failed(call.state)
-            ? "bg-rose-50 text-rose-500 ring-rose-500/30 dark:bg-rose-950"
+            ? "bg-destructive/15 text-destructive ring-destructive/30"
             : tintFor(call.tool)
         )}
         initial={still ? false : { x: -6 * i, opacity: 0 }}
@@ -490,21 +506,19 @@ function CallRow({ call, elapsed }: { call: ToolCallItem; elapsed?: number }) {
           aria-hidden="true"
           className={cn(
             "size-3.5 shrink-0",
-            error ? "text-rose-500" : inkFor(call.tool)
+            error ? "text-destructive" : inkFor(call.tool)
           )}
         />
         <span
           className={cn(
             "shrink-0",
-            running
-              ? "text-zinc-900 dark:text-zinc-100"
-              : "text-zinc-600 dark:text-zinc-400"
+            running ? "text-foreground" : "text-muted-foreground"
           )}
         >
           {running ? runningLabel(call) : (call.done ?? runningLabel(call))}
         </span>
         {call.detail ? (
-          <span className="min-w-0 truncate font-mono text-[11.5px] text-zinc-400 dark:text-zinc-500">
+          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground/75">
             {call.detail}
           </span>
         ) : null}
@@ -514,10 +528,9 @@ function CallRow({ call, elapsed }: { call: ToolCallItem; elapsed?: number }) {
               animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
               className={cn(
                 "block",
-                running &&
-                  "font-mono text-[11.5px] text-zinc-400 dark:text-zinc-500",
-                !running && error && "text-rose-600 dark:text-rose-400",
-                !(running || error) && "text-zinc-600 dark:text-zinc-300"
+                running && "font-mono text-[11.5px] text-muted-foreground/75",
+                !running && error && "text-destructive",
+                !(running || error) && "text-muted-foreground"
               )}
               exit={{ opacity: 0, y: -4, filter: "blur(2px)" }}
               initial={{ opacity: 0, y: 4, filter: "blur(2px)" }}
@@ -538,7 +551,7 @@ function Spinner() {
     <motion.svg
       animate={{ rotate: 360 }}
       aria-hidden="true"
-      className="size-3.5 text-zinc-900 dark:text-zinc-100"
+      className="size-3.5 text-primary"
       fill="none"
       transition={{
         duration: 0.6,

@@ -1,0 +1,531 @@
+use std::collections::HashMap;
+
+use globset::GlobBuilder;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    error::{Error, Result},
+    store::Store,
+};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum PermissionMode {
+    /// Let the AI runtime decide when to ask; saved allow/deny rules still apply.
+    Auto,
+    /// Ask for review on every tool call unless matched by a saved always-allow rule.
+    #[default]
+    Ask,
+    /// Allow all workspace-scoped tool calls unless blocked by a deny rule.
+    AllowAll,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ToolCategory {
+    #[default]
+    Any,
+    Command,
+    FileWrite,
+    FileRead,
+    Mcp,
+    Web,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum RuleAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PermissionRule {
+    pub id: Uuid,
+    pub tool: ToolCategory,
+    /// Optional glob pattern matched against command string, file path, or tool name.
+    /// When omitted or "*", matches every call in `tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PolicyLevel {
+    /// `None` means inherit from parent scope (Global defaults to `Auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub allow: Vec<PermissionRule>,
+    #[serde(default)]
+    pub deny: Vec<PermissionRule>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PermissionState {
+    #[serde(default = "default_global_policy")]
+    pub global: PolicyLevel,
+    #[serde(default)]
+    pub workspaces: HashMap<Uuid, PolicyLevel>,
+    #[serde(default)]
+    pub sessions: HashMap<Uuid, PolicyLevel>,
+}
+
+fn default_global_policy() -> PolicyLevel {
+    PolicyLevel {
+        mode: Some(PermissionMode::Ask),
+        allow: Vec::new(),
+        deny: Vec::new(),
+    }
+}
+
+impl Default for PermissionState {
+    fn default() -> Self {
+        Self {
+            global: default_global_policy(),
+            workspaces: HashMap::new(),
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "scope",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum PermissionScope {
+    Global,
+    Workspace { workspace_id: Uuid },
+    Session { session_id: Uuid },
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PermissionView {
+    pub scope: PermissionScope,
+    pub policy: PolicyLevel,
+    pub effective_mode: PermissionMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PermissionRequest {
+    pub tool: ToolCategory,
+    pub target: Option<String>,
+    pub can_allow: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Allow,
+    Ask,
+    Deny,
+}
+
+pub(super) fn get(store: &Store, scope: PermissionScope) -> Result<PermissionView> {
+    store.read(|data| {
+        let (policy, effective_mode) = match scope {
+            PermissionScope::Global => {
+                let policy = data.permissions.global.clone();
+                let mode = policy.mode.unwrap_or(PermissionMode::Ask);
+                (policy, mode)
+            }
+            PermissionScope::Workspace { workspace_id } => {
+                data.workspaces.get(workspace_id)?;
+                let policy = data
+                    .permissions
+                    .workspaces
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mode = policy
+                    .mode
+                    .or(data.permissions.global.mode)
+                    .unwrap_or(PermissionMode::Ask);
+                (policy, mode)
+            }
+            PermissionScope::Session { session_id } => {
+                let session = data
+                    .sessions
+                    .get(session_id)
+                    .ok_or(Error::NotFound("Session not found."))?;
+                let workspace_mode = data
+                    .permissions
+                    .workspaces
+                    .get(&session.workspace_id)
+                    .and_then(|p| p.mode);
+                let policy = data
+                    .permissions
+                    .sessions
+                    .get(&session_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mode = policy
+                    .mode
+                    .or(workspace_mode)
+                    .or(data.permissions.global.mode)
+                    .unwrap_or(PermissionMode::Ask);
+                (policy, mode)
+            }
+        };
+        Ok(PermissionView {
+            scope,
+            policy,
+            effective_mode,
+        })
+    })
+}
+
+pub(super) fn set_mode(
+    store: &Store,
+    scope: PermissionScope,
+    mode: Option<PermissionMode>,
+) -> Result<PermissionView> {
+    store.update(|data| {
+        validate_scope(data, scope)?;
+        let level = level_mut(&mut data.permissions, scope);
+        level.mode = match scope {
+            PermissionScope::Global => Some(mode.unwrap_or(PermissionMode::Ask)),
+            PermissionScope::Workspace { .. } | PermissionScope::Session { .. } => mode,
+        };
+        Ok(())
+    })?;
+    get(store, scope)
+}
+
+pub(super) fn add_rule(
+    store: &Store,
+    scope: PermissionScope,
+    action: RuleAction,
+    tool: ToolCategory,
+    pattern: Option<String>,
+    note: Option<String>,
+) -> Result<PermissionView> {
+    let cleaned_pattern = clean_optional(pattern, 256)?;
+    if let Some(ref pat) = cleaned_pattern {
+        validate_glob(pat)?;
+    }
+    let cleaned_note = clean_optional(note, 200)?;
+
+    store.update(|data| {
+        validate_scope(data, scope)?;
+        let level = level_mut(&mut data.permissions, scope);
+        let list = match action {
+            RuleAction::Allow => &mut level.allow,
+            RuleAction::Deny => &mut level.deny,
+        };
+        // Avoid exact duplicate rules at the same scope.
+        let duplicate = list
+            .iter()
+            .any(|rule| rule.tool == tool && rule.pattern == cleaned_pattern);
+        if !duplicate {
+            list.push(PermissionRule {
+                id: Uuid::new_v4(),
+                tool,
+                pattern: cleaned_pattern,
+                note: cleaned_note,
+            });
+        }
+        Ok(())
+    })?;
+    get(store, scope)
+}
+
+pub(super) fn remove_rule(
+    store: &Store,
+    scope: PermissionScope,
+    rule_id: Uuid,
+) -> Result<PermissionView> {
+    store.update(|data| {
+        validate_scope(data, scope)?;
+        let level = level_mut(&mut data.permissions, scope);
+        let before = level.allow.len() + level.deny.len();
+        level.allow.retain(|rule| rule.id != rule_id);
+        level.deny.retain(|rule| rule.id != rule_id);
+        if level.allow.len() + level.deny.len() == before {
+            return Err(Error::NotFound("Permission rule not found."));
+        }
+        Ok(())
+    })?;
+    get(store, scope)
+}
+
+pub(super) fn evaluate(
+    store: &Store,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    request: &PermissionRequest,
+) -> Result<Verdict> {
+    store.read(|data| {
+        Ok(evaluate_state(
+            &data.permissions,
+            workspace_id,
+            session_id,
+            request,
+        ))
+    })
+}
+
+pub(super) fn evaluate_state(
+    state: &PermissionState,
+    workspace_id: Uuid,
+    session_id: Uuid,
+    request: &PermissionRequest,
+) -> Verdict {
+    let session = state.sessions.get(&session_id);
+    let workspace = state.workspaces.get(&workspace_id);
+    let global = &state.global;
+
+    let levels: [Option<&PolicyLevel>; 3] = [session, workspace, Some(global)];
+
+    // 1. Deny rules across Session → Workspace → Global always win.
+    for level in levels.into_iter().flatten() {
+        if level.deny.iter().any(|rule| rule_matches(rule, request)) {
+            return Verdict::Deny;
+        }
+    }
+
+    // 2. Saved Always-Allow rules across Session → Workspace → Global.
+    if request.can_allow {
+        for level in levels.into_iter().flatten() {
+            if level.allow.iter().any(|rule| rule_matches(rule, request)) {
+                return Verdict::Allow;
+            }
+        }
+    }
+
+    // 3. Effective mode (most specific non-inherited mode).
+    let effective_mode = session
+        .and_then(|p| p.mode)
+        .or_else(|| workspace.and_then(|p| p.mode))
+        .or(global.mode)
+        .unwrap_or(PermissionMode::Ask);
+
+    match effective_mode {
+        PermissionMode::AllowAll => {
+            if request.can_allow {
+                Verdict::Allow
+            } else {
+                Verdict::Ask
+            }
+        }
+        PermissionMode::Auto | PermissionMode::Ask => Verdict::Ask,
+    }
+}
+
+fn rule_matches(rule: &PermissionRule, request: &PermissionRequest) -> bool {
+    if rule.tool != ToolCategory::Any && rule.tool != request.tool {
+        return false;
+    }
+    let Some(pattern) = rule.pattern.as_deref() else {
+        return true;
+    };
+    if pattern == "*" {
+        return true;
+    }
+    let Some(target) = request.target.as_deref() else {
+        return false;
+    };
+    let normalized_target = target.replace('\\', "/");
+    let normalized_pattern = pattern.replace('\\', "/");
+    GlobBuilder::new(&normalized_pattern)
+        .case_insensitive(cfg!(windows))
+        .build()
+        .map(|glob| glob.compile_matcher().is_match(&normalized_target))
+        .unwrap_or(false)
+}
+
+fn validate_glob(pattern: &str) -> Result<()> {
+    GlobBuilder::new(pattern)
+        .build()
+        .map(|_| ())
+        .map_err(|_| Error::InvalidInput("Enter a valid glob pattern (e.g. git status* or src/**)."))
+}
+
+fn clean_optional(value: Option<String>, max_len: usize) -> Result<Option<String>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_len || trimmed.chars().any(char::is_control) {
+        return Err(Error::InvalidInput("Pattern or note is too long or invalid."));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_scope(data: &super::store::Data, scope: PermissionScope) -> Result<()> {
+    match scope {
+        PermissionScope::Global => Ok(()),
+        PermissionScope::Workspace { workspace_id } => {
+            data.workspaces.get(workspace_id)?;
+            Ok(())
+        }
+        PermissionScope::Session { session_id } => {
+            data.sessions
+                .get(session_id)
+                .ok_or(Error::NotFound("Session not found."))?;
+            Ok(())
+        }
+    }
+}
+
+fn level_mut(state: &mut PermissionState, scope: PermissionScope) -> &mut PolicyLevel {
+    match scope {
+        PermissionScope::Global => &mut state.global,
+        PermissionScope::Workspace { workspace_id } => {
+            state.workspaces.entry(workspace_id).or_default()
+        }
+        PermissionScope::Session { session_id } => state.sessions.entry(session_id).or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        sessions::{self, RuntimeKind},
+        tests::TestDirectory,
+        workspaces,
+    };
+
+    fn cmd(command: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool: ToolCategory::Command,
+            target: Some(command.into()),
+            can_allow: true,
+        }
+    }
+
+    #[test]
+    fn three_tier_inheritance_and_rule_precedence_work_end_to_end() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let ws = workspaces::open(&store, &temp.workspace("proj")).unwrap();
+        let session =
+            sessions::create(&store, ws.id, RuntimeKind::Codex, "Chat".into(), None).unwrap();
+
+        // Default Global mode is Auto -> asks on runtime approval requests.
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("git status")).unwrap(),
+            Verdict::Ask
+        );
+
+        // Add a Global always-allow rule for `git status*`.
+        add_rule(
+            &store,
+            PermissionScope::Global,
+            RuleAction::Allow,
+            ToolCategory::Command,
+            Some("git status*".into()),
+            Some("Safe git inspection".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("git status -s")).unwrap(),
+            Verdict::Allow
+        );
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            Verdict::Ask
+        );
+
+        // Workspace sets AllowAll -> inherits to Session, auto-approves safe commands.
+        set_mode(
+            &store,
+            PermissionScope::Workspace { workspace_id: ws.id },
+            Some(PermissionMode::AllowAll),
+        )
+        .unwrap();
+        assert_eq!(
+            get(
+                &store,
+                PermissionScope::Session {
+                    session_id: session.id
+                }
+            )
+            .unwrap()
+            .effective_mode,
+            PermissionMode::AllowAll
+        );
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            Verdict::Allow
+        );
+
+        // Global Deny rule overrides Workspace AllowAll and Global Allow!
+        add_rule(
+            &store,
+            PermissionScope::Global,
+            RuleAction::Deny,
+            ToolCategory::Command,
+            Some("rm -rf *".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("rm -rf /tmp/foo")).unwrap(),
+            Verdict::Deny
+        );
+
+        // Session overrides Workspace AllowAll back to Ask.
+        set_mode(
+            &store,
+            PermissionScope::Session {
+                session_id: session.id,
+            },
+            Some(PermissionMode::Ask),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            Verdict::Ask
+        );
+        // Saved Global Allow rule still applies in Ask mode.
+        assert_eq!(
+            evaluate(&store, ws.id, session.id, &cmd("git status")).unwrap(),
+            Verdict::Allow
+        );
+
+        // Out-of-scope (`can_allow: false`) is never auto-approved even under AllowAll.
+        set_mode(
+            &store,
+            PermissionScope::Session {
+                session_id: session.id,
+            },
+            Some(PermissionMode::AllowAll),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(
+                &store,
+                ws.id,
+                session.id,
+                &PermissionRequest {
+                    tool: ToolCategory::Command,
+                    target: Some("git status".into()),
+                    can_allow: false,
+                }
+            )
+            .unwrap(),
+            Verdict::Ask
+        );
+
+        // Reloading store persists rules and modes.
+        let reloaded = temp.store();
+        let view = get(&reloaded, PermissionScope::Global).unwrap();
+        assert_eq!(view.policy.allow.len(), 1);
+        assert_eq!(view.policy.deny.len(), 1);
+        let rule_id = view.policy.allow[0].id;
+        let updated = remove_rule(&reloaded, PermissionScope::Global, rule_id).unwrap();
+        assert!(updated.policy.allow.is_empty());
+    }
+}

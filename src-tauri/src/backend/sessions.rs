@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
+    checkpoints,
     error::{Error, Result},
     store::Store,
+    workspaces,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -53,6 +55,14 @@ pub(super) struct Session {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(super) struct SessionCatalog(Vec<Session>);
 
+impl SessionCatalog {
+    pub fn get(&self, id: Uuid) -> Option<&Session> {
+        self.0
+            .iter()
+            .find(|session| session.id == id && !session.deleted)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum MessageRole {
@@ -68,6 +78,23 @@ pub(super) enum TurnStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(super) enum TraceEntry {
+    Text {
+        text: String,
+    },
+    Tool {
+        id: String,
+        tool: String,
+        running: String,
+        done: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        state: String,
+    },
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Message {
@@ -76,6 +103,8 @@ pub(super) struct Message {
     pub text: String,
     pub at: u64,
     pub status: Option<TurnStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<TraceEntry>,
 }
 
 pub(super) fn create(
@@ -180,6 +209,103 @@ pub(super) fn rename(store: &Store, id: Uuid, title: &str) -> Result<Session> {
     edit(store, id, |session| session.title = title.to_owned())
 }
 
+pub(super) fn is_default_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.eq_ignore_ascii_case("new chat") {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("New chat ")
+        .or_else(|| trimmed.strip_prefix("new chat "))
+    {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+pub(super) fn suggest_title(prompt: &str) -> Option<String> {
+    let mut text = prompt.trim().replace(['\r', '\n', '\t'], " ");
+    // Strip leading slash command prefix (e.g. "/fix ", "/plan ").
+    if text.starts_with('/') {
+        if let Some(idx) = text.find(' ') {
+            text = text[idx + 1..].trim().to_owned();
+        }
+    }
+    // Strip common conversational filler prefixes.
+    let fillers = [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "i want you to ",
+        "i need you to ",
+        "help me to ",
+        "help me ",
+        "let's ",
+        "lets ",
+    ];
+    loop {
+        let lower = text.to_lowercase();
+        if let Some(prefix) = fillers.iter().find(|p| lower.starts_with(**p)) {
+            text = text[prefix.len()..].trim().to_owned();
+        } else {
+            break;
+        }
+    }
+    // Collapse whitespace and trim trailing punctuation.
+    let collapsed: String = text
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed
+        .trim_matches(|c: char| matches!(c, '?' | '!' | '.' | ',' | ':' | ';' | '"' | '\''))
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Cap cleanly at ~48 chars on a word boundary.
+    let mut truncated = String::new();
+    for word in cleaned.split_whitespace() {
+        if !truncated.is_empty() && truncated.chars().count() + 1 + word.chars().count() > 48 {
+            break;
+        }
+        if !truncated.is_empty() {
+            truncated.push(' ');
+        }
+        truncated.push_str(word);
+    }
+    if truncated.is_empty() {
+        truncated = cleaned.chars().take(48).collect();
+    }
+    let mut chars = truncated.chars();
+    let first = chars.next()?;
+    let title = format!("{}{}", first.to_uppercase(), chars.as_str());
+    validate_title(&title).ok().map(str::to_owned)
+}
+
+pub(super) fn auto_rename_if_default(
+    store: &Store,
+    id: Uuid,
+    prompt: &str,
+) -> Result<Option<String>> {
+    let session = get(store, id)?;
+    if !is_default_title(&session.title) {
+        return Ok(None);
+    }
+    let Some(next_title) = suggest_title(prompt) else {
+        return Ok(None);
+    };
+    if next_title == session.title {
+        return Ok(None);
+    }
+    rename(store, id, &next_title)?;
+    Ok(Some(next_title))
+}
+
 pub(super) fn archive(store: &Store, id: Uuid, archived: bool) -> Result<Session> {
     get(store, id)?;
     let _lock = Journal::new(store, id).reserve_turn()?;
@@ -230,8 +356,10 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    checkpoints::remove_session(store, id);
     store.update(|data| {
         data.sessions.0.retain(|session| session.id != id);
+        data.permissions.sessions.remove(&id);
         Ok(())
     })
 }
@@ -311,9 +439,72 @@ impl Journal {
         Ok(())
     }
 
+    pub fn replace(&self, messages: &[Message]) -> Result<()> {
+        fs::create_dir_all(&self.base)?;
+        let temp = self.base.join(format!("{}-{}.tmp", self.id, Uuid::new_v4()));
+        let mut file = File::create_new(&temp)?;
+        for message in messages {
+            let mut bytes = serde_json::to_vec(message)?;
+            bytes.push(b'\n');
+            file.write_all(&bytes)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, self.path())?;
+        Ok(())
+    }
+
     fn path(&self) -> PathBuf {
         self.base.join(format!("{}.jsonl", self.id))
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RevertResult {
+    pub messages: Vec<Message>,
+    pub restored_files: bool,
+}
+
+pub(super) fn revert_turn(
+    store: &Store,
+    id: Uuid,
+    turn_id: Uuid,
+    restore_files: bool,
+) -> Result<RevertResult> {
+    let session = get(store, id)?;
+    let journal = Journal::new(store, id);
+    let _lock = journal.reserve_turn()?;
+    let existing = journal.read()?;
+    let Some(cut_index) = existing.iter().position(|msg| msg.turn_id == turn_id) else {
+        return Err(Error::NotFound("Turn not found in session history."));
+    };
+
+    let restored_files = if restore_files {
+        let root = workspaces::root(store, session.workspace_id)?;
+        checkpoints::restore(store, &root, id, turn_id)?
+    } else {
+        false
+    };
+
+    let dropped_turns: Vec<Uuid> = existing[cut_index..]
+        .iter()
+        .map(|msg| msg.turn_id)
+        .collect();
+    let remaining: Vec<Message> = existing.into_iter().take(cut_index).collect();
+    journal.replace(&remaining)?;
+    checkpoints::remove_turns(store, id, &dropped_turns);
+
+    // Clear the remote runtime session id so the next turn does not resume stale undone context.
+    edit(store, id, |s| {
+        s.runtime_session_id = None;
+        s.last_used_at = now();
+    })?;
+
+    Ok(RevertResult {
+        messages: remaining,
+        restored_files,
+    })
 }
 
 fn truncate_partial_record(file: &mut File) -> Result<()> {
@@ -458,6 +649,7 @@ mod tests {
                 text: "Searchable fixture text".into(),
                 at: now(),
                 status: None,
+                trace: Vec::new(),
             })
             .unwrap();
         assert!(matches!(
@@ -506,5 +698,119 @@ mod tests {
         ));
         assert!(list(&reopened, first.id, true).unwrap().is_empty());
         assert_eq!(list(&reopened, second.id, true).unwrap()[0].id, two.id);
+    }
+
+    #[test]
+    fn revert_turn_restores_checkpoint_truncates_history_and_clears_remote_session() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let ws_path = temp.workspace("revert-proj");
+        let ws = workspaces::open(&store, &ws_path).unwrap();
+        let root = std::path::PathBuf::from(&ws_path);
+        fs::write(root.join("notes.txt"), "before turn 2").unwrap();
+
+        let session = create(&store, ws.id, RuntimeKind::Codex, "Revert".into(), None).unwrap();
+        mark_used(&store, session.id, Some("remote-1")).unwrap();
+        let journal = Journal::new(&store, session.id);
+        let lock = journal.reserve_turn().unwrap();
+
+        let turn1 = Uuid::new_v4();
+        journal
+            .append(Message {
+                turn_id: turn1,
+                role: MessageRole::User,
+                text: "first".into(),
+                at: now(),
+                status: None,
+                trace: Vec::new(),
+            })
+            .unwrap();
+        journal
+            .append(Message {
+                turn_id: turn1,
+                role: MessageRole::Assistant,
+                text: "first reply".into(),
+                at: now(),
+                status: Some(TurnStatus::Completed),
+                trace: Vec::new(),
+            })
+            .unwrap();
+
+        let turn2 = Uuid::new_v4();
+        checkpoints::capture(&store, &root, session.id, turn2).unwrap();
+        journal
+            .append(Message {
+                turn_id: turn2,
+                role: MessageRole::User,
+                text: "second".into(),
+                at: now(),
+                status: None,
+                trace: Vec::new(),
+            })
+            .unwrap();
+        fs::write(root.join("notes.txt"), "edited in turn 2").unwrap();
+        fs::write(root.join("created-in-turn-2.txt"), "temp").unwrap();
+        journal
+            .append(Message {
+                turn_id: turn2,
+                role: MessageRole::Assistant,
+                text: "second reply".into(),
+                at: now(),
+                status: Some(TurnStatus::Completed),
+                trace: vec![TraceEntry::Tool {
+                    id: "t1".into(),
+                    tool: "edit_file".into(),
+                    running: "Editing files".into(),
+                    done: "Edited files".into(),
+                    detail: Some("notes.txt".into()),
+                    state: "output-available".into(),
+                }],
+            })
+            .unwrap();
+        drop(lock);
+
+        // Verify persisted trace survives history reload before reverting.
+        let before_revert = history(&store, session.id).unwrap();
+        assert_eq!(before_revert[3].trace.len(), 1);
+
+        let reverted = revert_turn(&store, session.id, turn2, true).unwrap();
+        assert!(reverted.restored_files);
+        assert_eq!(reverted.messages.len(), 2);
+        assert_eq!(reverted.messages[0].turn_id, turn1);
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "before turn 2"
+        );
+        assert!(!root.join("created-in-turn-2.txt").exists());
+        assert_eq!(history(&store, session.id).unwrap().len(), 2);
+        assert!(get(&store, session.id).unwrap().runtime_session_id.is_none());
+    }
+
+    #[test]
+    fn auto_rename_updates_default_titles_and_respects_manual_names() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let ws = workspaces::open(&store, &temp.workspace("naming")).unwrap();
+        let session = create(&store, ws.id, RuntimeKind::Codex, "New chat 1".into(), None).unwrap();
+
+        let renamed = auto_rename_if_default(
+            &store,
+            session.id,
+            "Can you please create an empty hi.txt in the project root?",
+        )
+        .unwrap();
+        assert_eq!(
+            renamed.as_deref(),
+            Some("Create an empty hi.txt in the project root")
+        );
+        assert_eq!(
+            get(&store, session.id).unwrap().title,
+            "Create an empty hi.txt in the project root"
+        );
+
+        // Once named, subsequent prompts do not overwrite the title.
+        let second = auto_rename_if_default(&store, session.id, "Something completely different")
+            .unwrap();
+        assert!(second.is_none());
     }
 }

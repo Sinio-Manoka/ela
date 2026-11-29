@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{
     error::{Error, Result},
     memory::MemoryState,
+    permissions::PermissionState,
     providers::ProviderState,
     sessions::SessionCatalog,
     workspaces::WorkspaceState,
@@ -25,6 +26,8 @@ pub(super) struct Data {
     pub providers: ProviderState,
     #[serde(default)]
     pub sessions: SessionCatalog,
+    #[serde(default)]
+    pub permissions: PermissionState,
 }
 
 impl Default for Data {
@@ -35,6 +38,7 @@ impl Default for Data {
             memories: MemoryState::default(),
             providers: ProviderState::default(),
             sessions: SessionCatalog::default(),
+            permissions: PermissionState::default(),
         }
     }
 }

@@ -4,6 +4,7 @@ import {
   Globe,
   Keyboard,
   Plug,
+  ShieldCheck,
   SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
@@ -12,6 +13,7 @@ import { cn } from "@/lib/utils";
 
 export type SettingsTabId =
   | "appearance"
+  | "permissions"
   | "providers"
   | "runtimes"
   | "global"
@@ -31,6 +33,13 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
     label: "Appearance",
     description: "Fonts, accent color, icon set, and interface scale.",
     icon: SlidersHorizontal,
+  },
+  {
+    id: "permissions",
+    label: "Permissions",
+    description:
+      "Approval modes and allow/deny tool rules across Global, Project, and Chat scopes.",
+    icon: ShieldCheck,
   },
   {
     id: "providers",

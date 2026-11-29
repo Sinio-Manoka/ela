@@ -191,7 +191,8 @@ export function WorkspacesPanel({
           <div className="flex flex-col gap-0.5">
             {workspaces.map((ws) => {
               const open = isExpanded(ws.id);
-              const isActiveWs = ws.id === activeWorkspaceId;
+              const isActiveWs =
+                ws.id === activeWorkspaceId && activeSessionId === null;
               const sessions = sessionsByWorkspace[ws.id] ?? [];
 
               return (

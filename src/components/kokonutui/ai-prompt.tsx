@@ -952,7 +952,7 @@ export default function AI_Prompt({
 
   return (
     <div className={cn("w-full max-w-lg py-4", className)}>
-      <div className="rounded-[22px] bg-sidebar/70 p-1">
+      <div>
         {headerText && (
           <PromoHeader
             action={headerAction}

@@ -325,6 +325,15 @@ type TurnTimelineEntry =
   | { id: string; type: "text"; text: string }
   | { id: string; type: "tools"; calls: ToolCallItem[] };
 
+interface LiveChatTurn {
+  prompt: Message;
+  turnId: string | null;
+  timeline: TurnTimelineEntry[];
+  plan: AgentStep[];
+  pendingApprovals: ToolCall[];
+  decisions: ApprovalRecord[];
+}
+
 function hydrateTimelineFromTrace(
   trace: MessageTraceEntry[] | undefined,
 ): TurnTimelineEntry[] | undefined {
@@ -362,7 +371,6 @@ function hydrateTimelineFromTrace(
 }
 
 function splitCompletedTurn(
-  timeline: TurnTimelineEntry[] | undefined,
   persistedTrace: MessageTraceEntry[] | undefined,
   fallbackText: string,
 ): {
@@ -370,9 +378,7 @@ function splitCompletedTurn(
   trace: ToolTraceItem[];
   finalText: string;
 } {
-  const effective = persistedTrace?.length
-    ? hydrateTimelineFromTrace(persistedTrace)
-    : timeline;
+  const effective = hydrateTimelineFromTrace(persistedTrace);
   if (!effective || effective.length === 0) {
     return { allCalls: [], trace: [], finalText: fallbackText };
   }
@@ -423,18 +429,14 @@ export function ChatView({
   const { pack } = useIconPack();
   const WorkspaceIcon = pack.icons.workspaces;
 
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [streamingText, setStreamingText] = useState("");
-  const [isResponding, setIsResponding] = useState(false);
-  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [history, setHistory] = useState<{
+    sessionId: string;
+    messages: Message[];
+  } | null>(null);
+  const [liveTurns, setLiveTurns] = useState<Record<string, LiveChatTurn>>({});
+  const runningSessions = useRef(new Set<string>());
   const [includeGlobalMemory, setIncludeGlobalMemory] = useState(true);
   const [includeWorkspaceMemory, setIncludeWorkspaceMemory] = useState(true);
-  const [timelineByTurn, setTimelineByTurn] = useState<
-    Record<string, TurnTimelineEntry[]>
-  >({});
-  const [planSteps, setPlanSteps] = useState<AgentStep[]>([]);
-  const [approvalCalls, setApprovalCalls] = useState<ToolCall[]>([]);
-  const [liveApprovals, setLiveApprovals] = useState<ApprovalRecord[]>([]);
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(
     null,
   );
@@ -449,9 +451,6 @@ export function ChatView({
     workspaceId: workspace.id,
     sessionId: session?.id ?? null,
   });
-  const turnRef = useRef<{ workspaceId: string; sessionId: string } | null>(
-    null,
-  );
   const historyRequestRef = useRef(0);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const approvalTitleRef = useRef<HTMLHeadingElement | null>(null);
@@ -465,6 +464,21 @@ export function ChatView({
     selectionRef.current = { workspaceId: workspace.id, sessionId };
     activeSessionRef.current = sessionId;
   }
+  const visibleSessionId = activeSessionRef.current;
+  const liveTurn = visibleSessionId ? liveTurns[visibleSessionId] : undefined;
+  const storedMessages =
+    history?.sessionId === visibleSessionId ? history.messages : [];
+  const messages =
+    liveTurn &&
+    !storedMessages.some(
+      (message) => message.role === "user" && message.turnId === liveTurn.turnId,
+    )
+      ? [...storedMessages, liveTurn.prompt]
+      : storedMessages;
+  const isResponding = Boolean(liveTurn);
+  const activeTimeline = liveTurn?.timeline ?? [];
+  const planSteps = liveTurn?.plan ?? [];
+  const approvalCalls = liveTurn?.pendingApprovals ?? [];
 
   const chatPermissionScope = useMemo<PermissionScope>(
     () =>
@@ -595,34 +609,20 @@ export function ChatView({
 
   // Load persisted history whenever the active session changes
   useEffect(() => {
-    const turn = turnRef.current;
-    if (turn?.workspaceId === workspace.id && turn.sessionId === sessionId) {
-      // Creating a chat from the composer selects the session during its first turn.
-      return;
-    }
-    turnRef.current = null;
     setError(null);
-    setStreamingText("");
-    setIsResponding(false);
-    setActiveTurnId(null);
-    setTimelineByTurn({});
-    setPlanSteps([]);
-    setApprovalCalls([]);
-    setLiveApprovals([]);
     setDraft(null);
-    setMessages([]);
+    if (!sessionId) setHistory(null);
     if (!sessionId || !isTauri()) return;
     let active = true;
     const request = ++historyRequestRef.current;
     void getSessionHistory(sessionId)
       .then((history) => {
-        if (active && !turnRef.current && request === historyRequestRef.current) {
-          setMessages(history);
+        if (active && request === historyRequestRef.current) {
+          setHistory({ sessionId, messages: history });
         }
       })
       .catch((cause) => {
-        if (active && !turnRef.current && request === historyRequestRef.current) {
-          setMessages([]);
+        if (active && request === historyRequestRef.current) {
           setError(
             cause instanceof Error
               ? cause.message
@@ -635,105 +635,90 @@ export function ChatView({
     };
   }, [sessionId, workspace.id]);
 
-  const activeTimeline = useMemo(
-    () => (activeTurnId ? (timelineByTurn[activeTurnId] ?? []) : []),
-    [activeTurnId, timelineByTurn],
-  );
   const approvalHistory = useMemo(() => {
     const records = new Map<string, ApprovalRecord>();
+    const messages = history?.sessionId === visibleSessionId ? history.messages : [];
     for (const message of messages) {
       for (const entry of message.trace ?? []) {
         if (entry.type === "approval") records.set(entry.record.id, entry.record);
       }
     }
-    for (const record of liveApprovals) records.set(record.id, record);
+    for (const record of liveTurn?.decisions ?? []) records.set(record.id, record);
     return Array.from(records.values());
-  }, [messages, liveApprovals]);
+  }, [history, visibleSessionId, liveTurn?.decisions]);
 
   // Keep latest message / tool activity in view
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [
-    messages.length,
-    streamingText,
-    activeTimeline.length,
-    planSteps.length,
-  ]);
+  }, [messages.length, liveTurn?.timeline, planSteps.length]);
 
-  const appendTurnText = useCallback((turnId: string, delta: string) => {
-    if (!delta) return;
-    setTimelineByTurn((prev) => {
-      const list = prev[turnId] ?? [];
-      const last = list[list.length - 1];
-      if (last && last.type === "text") {
-        const nextList = [...list];
-        nextList[nextList.length - 1] = {
-          ...last,
-          text: last.text + delta,
-        };
-        return { ...prev, [turnId]: nextList };
-      }
-      return {
-        ...prev,
-        [turnId]: [
-          ...list,
-          { id: `text-${list.length}`, type: "text", text: delta },
-        ],
-      };
-    });
-  }, []);
-
-  const upsertTurnToolCall = useCallback(
-    (turnId: string, incoming: ToolCallItem) => {
-      setTimelineByTurn((prev) => {
-        const list = prev[turnId] ?? [];
-        // Update existing tool call in whichever tools block already holds it.
-        let found = false;
-        const updatedList = list.map((entry) => {
-          if (entry.type !== "tools") return entry;
-          if (!entry.calls.some((c) => c.id === incoming.id)) return entry;
-          found = true;
-          return {
-            ...entry,
-            calls: entry.calls.map((c) =>
-              c.id === incoming.id
-                ? {
-                    ...c,
-                    ...incoming,
-                    detail: incoming.detail ?? c.detail,
-                    result: incoming.result ?? c.result,
-                  }
-                : c,
-            ),
-          };
-        });
-        if (found) {
-          return { ...prev, [turnId]: updatedList };
-        }
-        // Otherwise append to the trailing tools block or create a new one.
-        const last = list[list.length - 1];
-        if (last && last.type === "tools") {
-          const nextList = [...list];
-          nextList[nextList.length - 1] = {
-            ...last,
-            calls: [...last.calls, incoming],
-          };
-          return { ...prev, [turnId]: nextList };
-        }
-        return {
-          ...prev,
-          [turnId]: [
-            ...list,
-            { id: `tools-${list.length}`, type: "tools", calls: [incoming] },
-          ],
-        };
+  const updateLiveTurn = useCallback(
+    (id: string, update: (turn: LiveChatTurn) => LiveChatTurn) => {
+      setLiveTurns((previous) => {
+        const turn = previous[id];
+        return turn ? { ...previous, [id]: update(turn) } : previous;
       });
     },
     [],
   );
 
+  const appendTurnText = useCallback(
+    (id: string, delta: string) => {
+      if (!delta) return;
+      updateLiveTurn(id, (turn) => {
+        const timeline = [...turn.timeline];
+        const last = timeline[timeline.length - 1];
+        if (last?.type === "text") {
+          timeline[timeline.length - 1] = { ...last, text: last.text + delta };
+        } else {
+          timeline.push({ id: `text-${timeline.length}`, type: "text", text: delta });
+        }
+        return { ...turn, timeline };
+      });
+    },
+    [updateLiveTurn],
+  );
+
+  const upsertTurnToolCall = useCallback(
+    (id: string, incoming: ToolCallItem) => {
+      updateLiveTurn(id, (turn) => {
+        const timeline = [...turn.timeline];
+        const block = timeline.findIndex(
+          (entry) =>
+            entry.type === "tools" &&
+            entry.calls.some((call) => call.id === incoming.id),
+        );
+        const existing = timeline[block];
+        if (existing?.type === "tools") {
+          timeline[block] = {
+            ...existing,
+            calls: existing.calls.map((call) =>
+              call.id === incoming.id
+                ? {
+                    ...call,
+                    ...incoming,
+                    detail: incoming.detail ?? call.detail,
+                    result: incoming.result ?? call.result,
+                  }
+                : call,
+            ),
+          };
+        } else {
+          const last = timeline[timeline.length - 1];
+          if (last?.type === "tools") {
+            timeline[timeline.length - 1] = { ...last, calls: [...last.calls, incoming] };
+          } else {
+            timeline.push({ id: `tools-${timeline.length}`, type: "tools", calls: [incoming] });
+          }
+        }
+        return { ...turn, timeline };
+      });
+    },
+    [updateLiveTurn],
+  );
+
   const handleUpdateEvent = useCallback(
-    (turnId: string, method: string, data: unknown) => {
+    (id: string, method: string, data: unknown) => {
       const payload = isRecord(data) ? data : {};
 
       // Plan updates → Kokonut UI AILoadingState steps
@@ -758,7 +743,7 @@ export function ChatView({
             status,
           };
         });
-        if (mapped.length > 0) setPlanSteps(mapped);
+        if (mapped.length > 0) updateLiveTurn(id, (turn) => ({ ...turn, plan: mapped }));
         return;
       }
 
@@ -782,7 +767,7 @@ export function ChatView({
               : "output-available"
             : "input-available";
 
-        upsertTurnToolCall(turnId, {
+        upsertTurnToolCall(id, {
           id: itemId,
           tool: toolKey,
           running,
@@ -798,7 +783,7 @@ export function ChatView({
         const update = isRecord(payload.update) ? payload.update : {};
         const kind = update.sessionUpdate;
         if (kind === "tool_call" || kind === "tool_call_update") {
-          const id =
+          const toolId =
             typeof update.toolCallId === "string"
               ? update.toolCallId
               : `tc-${Date.now()}`;
@@ -818,8 +803,8 @@ export function ChatView({
                 ? "output-error"
                 : "input-available";
 
-          upsertTurnToolCall(turnId, {
-            id,
+          upsertTurnToolCall(id, {
+            id: toolId,
             tool: `${toolKind} ${title}`.toLowerCase(),
             running: title,
             done: title,
@@ -829,7 +814,7 @@ export function ChatView({
         }
       }
     },
-    [upsertTurnToolCall],
+    [updateLiveTurn, upsertTurnToolCall],
   );
 
   const sendPromptText = useCallback(
@@ -852,137 +837,102 @@ export function ChatView({
         );
         return;
       }
-      const targetSession = session ?? (choice
-        ? await onEnsureSession(trimmed, choice.runtime, choice.providerId)
-        : null);
+      const targetSession =
+        session ??
+        (choice
+          ? await onEnsureSession(trimmed, choice.runtime, choice.providerId)
+          : null);
       if (!targetSession) return;
       if (selectionRef.current.workspaceId !== targetSession.workspaceId) return;
       const selected = selectionRef.current.sessionId;
       if (selected !== null && selected !== targetSession.id) return;
       activeSessionRef.current = targetSession.id;
-      const currentTurn = {
-        workspaceId: targetSession.workspaceId,
-        sessionId: targetSession.id,
-      };
-      const isCurrentTurn = () =>
-        turnRef.current === currentTurn &&
-        activeSessionRef.current === targetSession.id;
-      const canUpdateHistory = () =>
-        isCurrentTurn() ||
-        (turnRef.current === null && selectionRef.current.sessionId === targetSession.id);
-      turnRef.current = currentTurn;
-
-      const optimisticId = `local-${Date.now()}`;
-      setMessages((prev) => [
-        ...prev,
-        {
-          turnId: optimisticId,
-          role: "user",
-          text: trimmed,
-          at: Date.now(),
-          status: null,
+      const id = targetSession.id;
+      if (runningSessions.current.has(id)) return;
+      runningSessions.current.add(id);
+      setLiveTurns((previous) => ({
+        ...previous,
+        [id]: {
+          prompt: {
+            turnId: `local-${Date.now()}`,
+            role: "user",
+            text: trimmed,
+            at: Date.now(),
+            status: null,
+          },
+          turnId: null,
+          timeline: [],
+          plan: [],
+          pendingApprovals: [],
+          decisions: [],
         },
-      ]);
-
-      setIsResponding(true);
-      setActiveTurnId(null);
-      setStreamingText("");
-      setPlanSteps([]);
-      setApprovalCalls([]);
-      let accumulated = "";
-      let currentTurnId: string | null = null;
+      }));
       let turnError: string | null = null;
 
       try {
         await sendAgentPrompt(
-          targetSession.id,
+          id,
           {
             text: trimmed,
             includeGlobalMemory,
             includeWorkspaceMemory,
           },
           (event: AgentEvent) => {
-            if (event.type === "text" && event.delta.trim()) {
-              onSessionReply(targetSession.id);
-            }
-            if (event.type === "titleUpdated") {
-              onSessionTitleUpdated?.(
-                targetSession.workspaceId,
-                targetSession.id,
-                event.title,
-              );
-              return;
-            }
-            if (!isCurrentTurn()) return;
-            if (event.turnId && event.turnId !== currentTurnId) {
-              currentTurnId = event.turnId;
-              setActiveTurnId(event.turnId);
-            }
-            if (event.type === "text") {
-              accumulated += event.delta;
-              setStreamingText(accumulated);
-              appendTurnText(event.turnId, event.delta);
-            } else if (event.type === "update") {
-              handleUpdateEvent(event.turnId, event.method, event.data);
-            } else if (event.type === "approval") {
-              setApprovalCalls((prev) => [...prev, toApprovalCall(event)]);
-            } else if (event.type === "approvalClosed") {
-              setApprovalCalls((prev) =>
-                prev.filter((call) => call.id !== event.approvalId),
-              );
-              const record = event.record;
-              if (record) setLiveApprovals((prev) => [...prev, record]);
+            switch (event.type) {
+              case "started":
+                updateLiveTurn(id, (turn) => ({ ...turn, turnId: event.turnId }));
+                break;
+              case "text":
+                if (event.delta.trim()) onSessionReply(id);
+                appendTurnText(id, event.delta);
+                break;
+              case "update":
+                handleUpdateEvent(id, event.method, event.data);
+                break;
+              case "approval":
+                updateLiveTurn(id, (turn) => ({
+                  ...turn,
+                  pendingApprovals: [...turn.pendingApprovals, toApprovalCall(event)],
+                }));
+                break;
+              case "approvalClosed": {
+                const record = event.record;
+                updateLiveTurn(id, (turn) => ({
+                  ...turn,
+                  pendingApprovals: turn.pendingApprovals.filter(
+                    (call) => call.id !== event.approvalId,
+                  ),
+                  decisions: record ? [...turn.decisions, record] : turn.decisions,
+                }));
+                break;
+              }
+              case "titleUpdated":
+                onSessionTitleUpdated?.(targetSession.workspaceId, id, event.title);
+                break;
             }
           },
         );
-        if (!canUpdateHistory()) return;
-        // Ensure any still-running tool call for this turn closes cleanly so AIToolCalls folds.
-        if (currentTurnId) {
-          const finishedId = currentTurnId;
-          setTimelineByTurn((prev) => {
-            const list = prev[finishedId];
-            if (!list) return prev;
-            return {
-              ...prev,
-              [finishedId]: list.map((entry) =>
-                entry.type !== "tools"
-                  ? entry
-                  : {
-                      ...entry,
-                      calls: entry.calls.map((call) =>
-                        call.state === "input-available" ||
-                        call.state === "input-streaming"
-                          ? { ...call, state: "output-available" }
-                          : call,
-                      ),
-                    },
-              ),
-            };
-          });
-        }
       } catch (cause) {
         turnError = agentErrorMessage(cause, "Agent turn failed.");
       } finally {
-        if (canUpdateHistory()) {
+        if (activeSessionRef.current === id) {
           const request = ++historyRequestRef.current;
           try {
-            const updated = await getSessionHistory(targetSession.id);
-            if (canUpdateHistory() && request === historyRequestRef.current) {
-              setMessages(updated);
-              setLiveApprovals([]);
+            const updated = await getSessionHistory(id);
+            if (activeSessionRef.current === id && request === historyRequestRef.current) {
+              setHistory({ sessionId: id, messages: updated });
             }
           } catch (cause) {
             turnError ??= agentErrorMessage(cause, "Could not reload chat history.");
           }
+          if (turnError && activeSessionRef.current === id) setError(turnError);
         }
-        if (isCurrentTurn()) {
-          if (turnError) setError(turnError);
-          turnRef.current = null;
-          setApprovalCalls([]);
-          setIsResponding(false);
-          setActiveTurnId(null);
-          setStreamingText("");
-        }
+        runningSessions.current.delete(id);
+        setLiveTurns((previous) => {
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
       }
     },
     [
@@ -995,6 +945,7 @@ export function ChatView({
       onSessionTitleUpdated,
       agentInventoryLoaded,
       session,
+      updateLiveTurn,
     ],
   );
 
@@ -1025,15 +976,8 @@ export function ChatView({
       if (id && isTauri() && !turnId.startsWith("local-")) {
         try {
           const result = await revertSessionTurn(id, turnId, true);
-          const keptTurns = new Set(result.messages.map((m) => m.turnId));
-          setMessages(result.messages);
-          setTimelineByTurn((prev) => {
-            const next: Record<string, TurnTimelineEntry[]> = {};
-            for (const [k, v] of Object.entries(prev)) {
-              if (keptTurns.has(k)) next[k] = v;
-            }
-            return next;
-          });
+          if (activeSessionRef.current !== id) return;
+          setHistory({ sessionId: id, messages: result.messages });
         } catch (cause) {
           setError(
             cause instanceof Error
@@ -1043,11 +987,11 @@ export function ChatView({
           return;
         }
       } else {
-        setMessages((prev) => prev.slice(0, index));
+        setHistory(id ? { sessionId: id, messages: messages.slice(0, index) } : null);
       }
       setDraft({ text: promptText, key: Date.now() });
     },
-    [isResponding],
+    [isResponding, messages],
   );
 
   const handleRetryFromAssistant = useCallback(
@@ -1069,15 +1013,8 @@ export function ChatView({
       if (id && isTauri() && !turnId.startsWith("local-")) {
         try {
           const result = await revertSessionTurn(id, turnId, true);
-          const keptTurns = new Set(result.messages.map((m) => m.turnId));
-          setMessages(result.messages);
-          setTimelineByTurn((prev) => {
-            const next: Record<string, TurnTimelineEntry[]> = {};
-            for (const [k, v] of Object.entries(prev)) {
-              if (keptTurns.has(k)) next[k] = v;
-            }
-            return next;
-          });
+          if (activeSessionRef.current !== id) return;
+          setHistory({ sessionId: id, messages: result.messages });
         } catch (cause) {
           setError(
             cause instanceof Error
@@ -1087,7 +1024,7 @@ export function ChatView({
           return;
         }
       } else {
-        setMessages((prev) => prev.slice(0, cutIndex));
+        setHistory(id ? { sessionId: id, messages: messages.slice(0, cutIndex) } : null);
       }
 
       await sendPromptText(userPrompt);
@@ -1132,7 +1069,6 @@ export function ChatView({
   const hasConversation =
     messages.length > 0 ||
     isResponding ||
-    streamingText.length > 0 ||
     activeTimeline.length > 0 ||
     planSteps.length > 0;
 
@@ -1239,7 +1175,6 @@ export function ChatView({
                 </div>
               ) : (() => {
                 const { allCalls, trace, finalText } = splitCompletedTurn(
-                  timelineByTurn[msg.turnId],
                   msg.trace,
                   msg.text,
                 );
@@ -1327,7 +1262,6 @@ export function ChatView({
 
             {/* Kokonut UI AI Text Loading while waiting for first tokens */}
             {isResponding &&
-              !streamingText &&
               planSteps.length === 0 &&
               activeTimeline.length === 0 &&
               approvalCalls.length === 0 && (
@@ -1344,14 +1278,6 @@ export function ChatView({
                   />
                 </div>
               )}
-
-            {/* Fallback live streaming text if timeline has not received turnId yet */}
-            {isResponding && streamingText && activeTimeline.length === 0 && (
-              <MarkdownMessage
-                content={streamingText}
-                workspaceRoot={workspace.path}
-              />
-            )}
 
             <div ref={scrollEndRef} />
           </div>
@@ -1370,6 +1296,7 @@ export function ChatView({
       {/* Kokonut UI AI Prompt composer */}
       <div className="row-start-4 mx-auto w-full max-w-4xl px-8 pb-3 @min-[880px]:col-start-1 @min-[880px]:row-start-3">
         <AI_Prompt
+          key={sessionId ?? workspace.id}
           className="max-w-none py-2"
           commands={composerCommands}
           defaultModel={defaultModelName}

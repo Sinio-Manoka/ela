@@ -106,6 +106,7 @@ impl Driver {
         existing: Option<&str>,
         mode: PermissionMode,
         model: Option<&str>,
+        system_prompt: &str,
     ) -> Result<String> {
         let init = self.initialize()?;
         if self.kind == RuntimeKind::Codex {
@@ -114,7 +115,8 @@ impl Driver {
                 "cwd":root,
                 "approvalPolicy":approval_policy,
                 "approvalsReviewer":"user",
-                "sandbox":"read-only"
+                "sandbox":"read-only",
+                "developerInstructions":system_prompt
             });
             if let Some(model) = model {
                 params["model"] = json!(model);
@@ -147,6 +149,12 @@ impl Driver {
         }
 
         let mut params = self.acp_session_params(root);
+        if init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+            params["systemPrompt"] = json!({
+                "mode":"append",
+                "content":[{"type":"text","text":system_prompt}]
+            });
+        }
         if let Some(id) = existing {
             params["sessionId"] = json!(id);
             let method = if init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object() {
@@ -309,19 +317,26 @@ impl Driver {
         Ok(())
     }
 
-    pub fn prompt(&self, session: String, text: String, mode: PermissionMode) -> Result<LiveTurn> {
+    pub fn prompt(
+        &self,
+        session: String,
+        text: String,
+        mode: PermissionMode,
+        effort: Option<&str>,
+    ) -> Result<LiveTurn> {
         let input = [json!({"type":"text","text":text})];
         let (native_turn, acp_prompt) = if self.kind == RuntimeKind::Codex {
-            let response = self.rpc.request(
-                "turn/start",
-                json!({
-                    "threadId":session,
-                    "input":input,
-                    "approvalPolicy":codex_approval_policy(mode),
-                    "approvalsReviewer":"user",
-                    "sandboxPolicy":{"type":"readOnly","networkAccess":false}
-                }),
-            )?;
+            let mut params = json!({
+                "threadId":session,
+                "input":input,
+                "approvalPolicy":codex_approval_policy(mode),
+                "approvalsReviewer":"user",
+                "sandboxPolicy":{"type":"readOnly","networkAccess":false}
+            });
+            if let Some(effort) = effort {
+                params["effort"] = json!(effort.to_ascii_lowercase());
+            }
+            let response = self.rpc.request("turn/start", params)?;
             (
                 Some(required_id(
                     &response["turn"]["id"],

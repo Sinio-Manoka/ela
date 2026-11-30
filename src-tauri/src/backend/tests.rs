@@ -290,6 +290,64 @@ fn default_agent_and_chat_model_survive_reopening_the_store() {
 }
 
 #[test]
+fn default_effort_is_saved_per_runtime_and_provider() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let service = ProviderService::with_vault(store.clone(), Arc::new(FakeVault::default()));
+    let provider = service
+        .save(
+            None,
+            ProviderSettings {
+                kind: ProviderKind::OpenAi,
+                name: "OpenAI".into(),
+                model: "gpt-4.1".into(),
+                base_url: None,
+            },
+        )
+        .unwrap();
+
+    service
+        .set_default_effort(RuntimeKind::Codex, None, "Low".into())
+        .unwrap();
+    service
+        .set_default_effort(RuntimeKind::Claude, None, "High".into())
+        .unwrap();
+    service
+        .set_default_effort(RuntimeKind::OpenCode, Some(provider.id), "Medium".into())
+        .unwrap();
+
+    let reopened = ProviderService::with_vault(temp.store(), Arc::new(FakeVault::default()));
+    let efforts = reopened.list().unwrap().default_efforts;
+    assert_eq!(
+        efforts.get("runtime:codex").map(String::as_str),
+        Some("Low")
+    );
+    assert_eq!(
+        efforts.get("runtime:claude").map(String::as_str),
+        Some("High")
+    );
+    assert_eq!(
+        efforts
+            .get(&format!("provider:{}", provider.id))
+            .map(String::as_str),
+        Some("Medium")
+    );
+    assert!(
+        reopened
+            .set_default_effort(RuntimeKind::Codex, None, "Max".into())
+            .is_err()
+    );
+    reopened.remove(provider.id).unwrap();
+    assert!(
+        !reopened
+            .list()
+            .unwrap()
+            .default_efforts
+            .contains_key(&format!("provider:{}", provider.id))
+    );
+}
+
+#[test]
 fn memory_view_reports_global_and_only_the_selected_project() {
     let temp = TestDirectory::new();
     let store = temp.store();

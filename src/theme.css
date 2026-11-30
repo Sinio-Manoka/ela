@@ -128,6 +128,61 @@
   }
 }
 
+@keyframes chat-icon-trace {
+  to {
+    stroke-dashoffset: -120;
+  }
+}
+
+@keyframes chat-icon-dot-trace {
+  0%,
+  100% {
+    fill: var(--muted-foreground);
+  }
+
+  50% {
+    fill: var(--destructive);
+  }
+}
+
+.chat-icon-trace :is(path, line, polyline, rect, polygon, ellipse) {
+  fill: none;
+  stroke: var(--destructive);
+  stroke-dasharray: 12 120;
+  animation: chat-icon-trace 1.4s linear infinite;
+}
+
+.chat-icon-trace circle {
+  fill: var(--muted-foreground);
+  animation: chat-icon-dot-trace 1.4s ease-in-out infinite;
+}
+
+.chat-icon-trace circle:nth-child(4n + 2) {
+  animation-delay: 100ms;
+}
+
+.chat-icon-trace circle:nth-child(4n + 3) {
+  animation-delay: 200ms;
+}
+
+.chat-icon-trace circle:nth-child(4n) {
+  animation-delay: 300ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-icon-trace * {
+    animation: none;
+  }
+
+  .chat-icon-trace :is(path, line, polyline, rect, polygon, ellipse) {
+    stroke-dasharray: none;
+  }
+
+  .chat-icon-trace circle {
+    fill: var(--destructive);
+  }
+}
+
 .font-list-scroll {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklch, var(--muted-foreground) 45%, transparent) transparent;

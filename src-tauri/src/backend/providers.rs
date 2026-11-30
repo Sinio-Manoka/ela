@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,8 @@ pub(super) struct ProviderState {
     pub providers: Vec<Provider>,
     #[serde(default)]
     pub default_agent: Option<AgentDefault>,
+    #[serde(default)]
+    pub default_efforts: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,12 +186,37 @@ impl ProviderService {
         })
     }
 
+    pub fn set_default_effort(
+        &self,
+        runtime: RuntimeKind,
+        provider_id: Option<Uuid>,
+        effort: String,
+    ) -> Result<()> {
+        let effort = validate_effort(&effort)?;
+        self.store.update(|data| {
+            if let Some(id) = provider_id {
+                data.providers
+                    .get(id)?
+                    .settings
+                    .kind
+                    .ensure_runtime(runtime)?;
+            }
+            data.providers
+                .default_efforts
+                .insert(default_effort_key(runtime, provider_id), effort);
+            Ok(())
+        })
+    }
+
     pub fn remove(&self, id: Uuid) -> Result<()> {
         self.store.update(|data| {
             let state = &mut data.providers;
             let index = state.index_of(id)?;
             self.vault.remove_key(id)?;
             state.providers.remove(index);
+            state
+                .default_efforts
+                .remove(&default_effort_key(RuntimeKind::OpenCode, Some(id)));
             if state.selected_provider_id == Some(id) {
                 state.selected_provider_id = None;
             }
@@ -280,6 +308,31 @@ impl ProviderService {
             settings,
         };
         Ok(ProviderBinding { profile, key })
+    }
+}
+
+fn default_effort_key(runtime: RuntimeKind, provider_id: Option<Uuid>) -> String {
+    match provider_id {
+        Some(id) => format!("provider:{id}"),
+        None => format!("runtime:{}", runtime_key(runtime)),
+    }
+}
+
+fn runtime_key(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Codex => "codex",
+        RuntimeKind::Claude => "claude",
+        RuntimeKind::Gemini => "gemini",
+        RuntimeKind::Antigravity => "antigravity",
+        RuntimeKind::Copilot => "copilot",
+        RuntimeKind::OpenCode => "openCode",
+    }
+}
+
+fn validate_effort(value: &str) -> Result<String> {
+    match value {
+        "Low" | "Medium" | "High" => Ok(value.to_owned()),
+        _ => Err(Error::InvalidInput("Choose Low, Medium, or High effort.")),
     }
 }
 

@@ -16,14 +16,23 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
+import { KnowledgePanel } from "@/components/knowledge/KnowledgePanel";
+import { KnowledgeView } from "@/components/knowledge/KnowledgeView";
 import {
+  createStandaloneSession,
   createSession,
   deleteSession,
+  listStandaloneSessions,
   listSessions,
+  moveSessionToScope,
   renameSession,
   type AgentRuntime,
   type Session,
 } from "@/lib/backend/agents";
+import {
+  clearMemoryGraph,
+  type MemoryScope,
+} from "@/lib/backend/memory";
 import {
   archiveWorkspace,
   listWorkspaces,
@@ -165,6 +174,10 @@ export function AppLayout() {
   const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
   const [chatDraftVersion, setChatDraftVersion] = useState(0);
+  const [knowledgeScope, setKnowledgeScope] = useState<MemoryScope>({
+    type: "global",
+  });
+  const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0);
 
   // Workspaces & chat sessions state
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -174,6 +187,7 @@ export function AppLayout() {
   const [sessionsByWorkspace, setSessionsByWorkspace] = useState<
     Record<string, Session[]>
   >({});
+  const [standaloneSessions, setStandaloneSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
     try {
       return localStorage.getItem(LAST_CHAT_KEY) || null;
@@ -181,7 +195,11 @@ export function AppLayout() {
       return null;
     }
   });
+  const [isStandaloneDraft, setIsStandaloneDraft] = useState(false);
   const [unreadChats, setUnreadChats] = useState(loadUnreadChats);
+  const [generatingChats, setGeneratingChats] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const viewedSessionRef = useRef<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -191,12 +209,16 @@ export function AppLayout() {
 
   const activeWorkspace =
     workspaces.find((ws) => ws.id === activeWorkspaceId) ?? null;
-  const activeSession =
-    activeWorkspaceId && activeSessionId
-      ? (sessionsByWorkspace[activeWorkspaceId]?.find(
-          (s) => s.id === activeSessionId,
-        ) ?? null)
-      : null;
+  const activeSession = activeSessionId
+    ? standaloneSessions.find((session) => session.id === activeSessionId) ??
+      Object.values(sessionsByWorkspace)
+        .flat()
+        .find((session) => session.id === activeSessionId) ??
+      null
+    : null;
+  const chatWorkspace = activeSession
+    ? workspaces.find((workspace) => workspace.id === activeSession.workspaceId) ?? null
+    : activeWorkspace;
   viewedSessionRef.current = activeSession?.id ?? null;
 
   const markChatRead = useCallback((id: string) => {
@@ -209,15 +231,38 @@ export function AppLayout() {
   }, []);
 
   const handleSessionReply = useCallback((id: string) => {
-    if (viewedSessionRef.current === id && isWindowViewed()) return;
+    if (
+      activeSection === "workspaces" &&
+      viewedSessionRef.current === id &&
+      isWindowViewed()
+    ) {
+      return;
+    }
     setUnreadChats((previous) =>
       previous.has(id) ? previous : new Set(previous).add(id),
     );
-  }, []);
+  }, [activeSection]);
+
+  const handleSessionActivityChange = useCallback(
+    (id: string, isActive: boolean) => {
+      setGeneratingChats((previous) => {
+        if (previous.has(id) === isActive) return previous;
+        const updated = new Set(previous);
+        if (isActive) updated.add(id);
+        else updated.delete(id);
+        return updated;
+      });
+    },
+    [],
+  );
 
   useEffect(() => {
     const readViewedChat = () => {
-      if (viewedSessionRef.current && isWindowViewed()) {
+      if (
+        activeSection === "workspaces" &&
+        viewedSessionRef.current &&
+        isWindowViewed()
+      ) {
         markChatRead(viewedSessionRef.current);
       }
     };
@@ -228,7 +273,7 @@ export function AppLayout() {
       window.removeEventListener("focus", readViewedChat);
       document.removeEventListener("visibilitychange", readViewedChat);
     };
-  }, [activeSession?.id, markChatRead]);
+  }, [activeSection, activeSession?.id, markChatRead]);
 
   useEffect(() => {
     try {
@@ -257,14 +302,24 @@ export function AppLayout() {
     }
   }, []);
 
+  const refreshStandaloneSessions = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      setStandaloneSessions(await listStandaloneSessions());
+    } catch {
+      // Ignore transient session load errors.
+    }
+  }, []);
+
   const refreshWorkspaces = useCallback(async () => {
     if (!isTauri()) return;
     try {
       const catalog = await listWorkspaces();
       setWorkspaces(catalog.workspaces);
       setActiveWorkspaceId(catalog.activeWorkspaceId);
-      await Promise.all(
-        catalog.workspaces.map(async (ws) => {
+      await Promise.all([
+        listStandaloneSessions().then(setStandaloneSessions).catch(() => {}),
+        ...catalog.workspaces.map(async (ws) => {
           try {
             const list = await listSessions(ws.id);
             setSessionsByWorkspace((prev) => ({ ...prev, [ws.id]: list }));
@@ -272,7 +327,7 @@ export function AppLayout() {
             // Skip failed workspace session fetch.
           }
         }),
-      );
+      ]);
     } catch (cause) {
       setWorkspaceError(
         cause instanceof Error ? cause.message : "Could not load workspaces.",
@@ -284,8 +339,8 @@ export function AppLayout() {
     void refreshWorkspaces();
   }, [refreshWorkspaces]);
 
-  const handleImportProject = useCallback(async () => {
-    if (!isTauri() || isImporting) return;
+  const handleImportProject = useCallback(async (): Promise<Workspace | null> => {
+    if (!isTauri() || isImporting) return null;
     setWorkspaceError(null);
     setIsImporting(true);
     try {
@@ -294,13 +349,16 @@ export function AppLayout() {
         await refreshWorkspaces();
         setActiveWorkspaceId(opened.id);
         setActiveSessionId(null);
+        setIsStandaloneDraft(false);
       }
+      return opened;
     } catch (cause) {
       setWorkspaceError(
         cause instanceof Error
           ? cause.message
           : "Could not open the folder picker.",
       );
+      return null;
     } finally {
       setIsImporting(false);
     }
@@ -310,6 +368,7 @@ export function AppLayout() {
     async (workspaceId: string) => {
       setActiveWorkspaceId(workspaceId);
       setActiveSessionId(null);
+      setIsStandaloneDraft(false);
       if (!isTauri()) return;
       try {
         await selectWorkspace(workspaceId);
@@ -340,6 +399,7 @@ export function AppLayout() {
       await archiveWorkspace(workspaceId);
       if (activeWorkspaceId === workspaceId) {
         setActiveSessionId(null);
+        setIsStandaloneDraft(false);
       }
       await refreshWorkspaces();
     },
@@ -361,6 +421,7 @@ export function AppLayout() {
           await selectWorkspace(workspaceId);
           setActiveWorkspaceId(workspaceId);
         }
+        setIsStandaloneDraft(false);
         const existing = sessionsByWorkspace[workspaceId] ?? [];
         const usedTitles = new Set(
           existing.map((s) => s.title.trim().toLowerCase()),
@@ -384,6 +445,7 @@ export function AppLayout() {
         );
         await refreshSessionsFor(workspaceId);
         setActiveSessionId(created.id);
+        setIsStandaloneDraft(false);
         return created;
       } catch (cause) {
         setWorkspaceError(
@@ -408,6 +470,7 @@ export function AppLayout() {
         }
       }
       setActiveSessionId(sessionId);
+      setIsStandaloneDraft(false);
     },
     [activeWorkspaceId],
   );
@@ -416,23 +479,208 @@ export function AppLayout() {
     async (sessionId: string, title: string) => {
       if (!isTauri()) return;
       const updated = await renameSession(sessionId, title);
-      await refreshSessionsFor(updated.workspaceId);
+      if (updated.workspaceId) await refreshSessionsFor(updated.workspaceId);
+      else await refreshStandaloneSessions();
     },
-    [refreshSessionsFor],
+    [refreshSessionsFor, refreshStandaloneSessions],
   );
 
   const handleDeleteSession = useCallback(
-    async (workspaceId: string, sessionId: string) => {
+    async (workspaceId: string | null, sessionId: string) => {
       if (!isTauri()) return;
       await deleteSession(sessionId);
       saveComposerDraft(sessionId, "");
       markChatRead(sessionId);
       if (activeSessionId === sessionId) {
         setActiveSessionId(null);
+        setIsStandaloneDraft(false);
       }
-      await refreshSessionsFor(workspaceId);
+      if (workspaceId) await refreshSessionsFor(workspaceId);
+      else await refreshStandaloneSessions();
     },
-    [activeSessionId, markChatRead, refreshSessionsFor],
+    [activeSessionId, markChatRead, refreshSessionsFor, refreshStandaloneSessions],
+  );
+
+  const handleCreateStandaloneChat = useCallback(async () => {
+    setActiveWorkspaceId(null);
+    setActiveSessionId(null);
+    setIsStandaloneDraft(true);
+    setWorkspaceError(null);
+    saveComposerDraft("standalone", "");
+    setChatDraftVersion((version) => version + 1);
+    if (isTauri()) {
+      try {
+        await selectWorkspace(null);
+      } catch (cause) {
+        setWorkspaceError(
+          cause instanceof Error ? cause.message : "Could not open a new chat.",
+        );
+      }
+    }
+  }, []);
+
+  const handleSelectStandaloneSession = useCallback(
+    (sessionId: string) => {
+      setActiveWorkspaceId(null);
+      setActiveSessionId(sessionId);
+      setIsStandaloneDraft(false);
+      if (isTauri()) {
+        void selectWorkspace(null).catch((cause: unknown) => {
+          setWorkspaceError(
+            cause instanceof Error ? cause.message : "Could not open this chat.",
+          );
+        });
+      }
+    },
+    [],
+  );
+
+  const handleCreateStandaloneSession = useCallback(
+    async (
+      runtime: AgentRuntime,
+      title: string,
+      providerId?: string,
+      modelId?: string,
+    ): Promise<Session | null> => {
+      if (!isTauri()) return null;
+      try {
+        const existingTitles = new Set(
+          standaloneSessions.map((session) => session.title.trim().toLowerCase()),
+        );
+        let nextTitle = title.trim();
+        if (!nextTitle) {
+          let number = 1;
+          while (existingTitles.has(`new chat ${number}`)) number += 1;
+          nextTitle = `New chat ${number}`;
+        } else if (nextTitle.length > 48) {
+          nextTitle = `${nextTitle.slice(0, 47).trimEnd()}…`;
+        }
+        const created = await createStandaloneSession(
+          runtime,
+          nextTitle,
+          providerId ?? null,
+          modelId ?? null,
+        );
+        await refreshStandaloneSessions();
+        setActiveWorkspaceId(null);
+        setActiveSessionId(created.id);
+        setIsStandaloneDraft(false);
+        return created;
+      } catch (cause) {
+        setWorkspaceError(
+          cause instanceof Error ? cause.message : "Could not create chat.",
+        );
+        return null;
+      }
+    },
+    [refreshStandaloneSessions, standaloneSessions],
+  );
+
+  const handleChatScopeChange = useCallback(
+    async (workspaceId: string | null) => {
+      setWorkspaceError(null);
+      try {
+        if (activeSession) {
+          const moved = await moveSessionToScope(activeSession.id, workspaceId);
+          setSessionsByWorkspace((previous) => {
+            const next = Object.fromEntries(
+              Object.entries(previous).map(([id, sessions]) => [
+                id,
+                sessions.filter((session) => session.id !== moved.id),
+              ]),
+            );
+            if (moved.workspaceId) {
+              next[moved.workspaceId] = [
+                ...(next[moved.workspaceId] ?? []).filter(
+                  (session) => session.id !== moved.id,
+                ),
+                moved,
+              ].sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+            }
+            return next;
+          });
+          if (moved.workspaceId) await refreshSessionsFor(moved.workspaceId);
+          else await refreshStandaloneSessions();
+          setStandaloneSessions((previous) =>
+            moved.workspaceId
+              ? previous.filter((session) => session.id !== moved.id)
+              : [moved, ...previous.filter((session) => session.id !== moved.id)],
+          );
+          if (isTauri()) await selectWorkspace(workspaceId);
+          setActiveWorkspaceId(workspaceId);
+          setIsStandaloneDraft(false);
+        } else {
+          if (isTauri()) await selectWorkspace(workspaceId);
+          setActiveWorkspaceId(workspaceId);
+          setIsStandaloneDraft(workspaceId === null);
+        }
+      } catch (cause) {
+        setWorkspaceError(
+          cause instanceof Error ? cause.message : "Could not change chat context.",
+        );
+        throw cause;
+      }
+    },
+    [activeSession, refreshSessionsFor, refreshStandaloneSessions],
+  );
+
+  const handleClearProjectKnowledge = useCallback(
+    async (workspaceId: string) => {
+      await clearMemoryGraph({ type: "workspace", workspaceId });
+      setKnowledgeRefreshKey((key) => key + 1);
+    },
+    [],
+  );
+
+  const handleTalkToAI = useCallback(
+    async (scope: MemoryScope) => {
+      if (scope.type === "global") {
+        setWorkspaceError(null);
+        setActiveSection("workspaces");
+        setSidebarOpen(true);
+        setActiveWorkspaceId(null);
+        setActiveSessionId(null);
+        setIsStandaloneDraft(true);
+        saveComposerDraft("standalone", "");
+        setChatDraftVersion((version) => version + 1);
+        if (isTauri()) {
+          try {
+            await selectWorkspace(null);
+          } catch (cause) {
+            setWorkspaceError(
+              cause instanceof Error ? cause.message : "Could not open a new chat.",
+            );
+          }
+        }
+        return;
+      }
+      let target =
+        workspaces.find((workspace) => workspace.id === scope.workspaceId) ?? null;
+
+      if (!target) {
+        setWorkspaceError("This project is no longer available.");
+        setActiveSection("workspaces");
+        setSidebarOpen(true);
+        return;
+      }
+
+      setWorkspaceError(null);
+      setActiveSection("workspaces");
+      setSidebarOpen(true);
+      if (!target) {
+        target = await handleImportProject();
+        if (!target) return;
+      } else if (target.id !== activeWorkspaceId) {
+        await handleSelectWorkspace(target.id);
+      } else {
+        setActiveSessionId(null);
+      }
+
+      const prompt = `Review what you know about ${target.name} and suggest useful project facts or relationships I could add. Show your suggestions for approval; do not save anything yet.`;
+      saveComposerDraft(target.id, prompt);
+      setChatDraftVersion((version) => version + 1);
+    },
+    [activeWorkspaceId, handleSelectWorkspace, workspaces],
   );
 
   useEffect(() => {
@@ -674,8 +922,11 @@ export function AppLayout() {
                   workspaces={workspaces}
                   activeWorkspaceId={activeWorkspaceId}
                   sessionsByWorkspace={sessionsByWorkspace}
+                  standaloneSessions={standaloneSessions}
                   activeSessionId={activeSessionId}
+                  isStandaloneDraft={isStandaloneDraft}
                   unreadChats={unreadChats}
+                  generatingChats={generatingChats}
                   isImporting={isImporting}
                   onImportProject={() => void handleImportProject()}
                   onSelectWorkspace={(id) => void handleSelectWorkspace(id)}
@@ -688,6 +939,7 @@ export function AppLayout() {
                         setActiveWorkspaceId(id);
                       }
                       setActiveSessionId(null);
+                      setIsStandaloneDraft(false);
                       setChatDraftVersion((version) => version + 1);
                       setWorkspaceError(null);
                     } catch (cause) {
@@ -696,9 +948,19 @@ export function AppLayout() {
                       );
                     }
                   }}
+                  onCreateStandaloneChat={() => void handleCreateStandaloneChat()}
+                  onSelectStandaloneSession={handleSelectStandaloneSession}
                   onSelectSession={handleSelectSession}
                   onRenameSession={handleRenameSession}
                   onDeleteSession={handleDeleteSession}
+                />
+              )}
+              {activeSection === "knowledge" && (
+                <KnowledgePanel
+                  workspaces={workspaces}
+                  activeScope={knowledgeScope}
+                  onSelectScope={setKnowledgeScope}
+                  onClearProject={handleClearProjectKnowledge}
                 />
               )}
 
@@ -754,69 +1016,121 @@ export function AppLayout() {
             )}
 
             <main
-              aria-label="Chat"
+              aria-label={activeSection === "knowledge" ? "Knowledge graph" : "Chat"}
               className="relative flex h-full w-full flex-col overflow-hidden rounded-tl-[14px] border-t border-l border-border bg-background"
             >
-              {!activeWorkspace ? (
-                <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-                  <div className="flex max-w-sm flex-col items-center gap-4">
-                    <WorkspaceEmptyIcon className="size-9 text-foreground/75" />
-                    <div className="space-y-1.5">
-                      <h1 className="text-lg font-medium tracking-tight text-foreground">
-                        Import a project
-                      </h1>
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        Open a local folder to start chatting and working with
-                        your codebase. Everything stays on this machine.
-                      </p>
+              <div
+                aria-hidden={activeSection === "knowledge"}
+                className={cn(
+                  "absolute inset-0 flex flex-col",
+                  activeSection === "knowledge" && "pointer-events-none invisible",
+                )}
+                inert={activeSection === "knowledge"}
+              >
+                {!activeWorkspace && !activeSession && !isStandaloneDraft ? (
+                  <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                    <div className="flex max-w-sm flex-col items-center gap-4">
+                      <WorkspaceEmptyIcon className="size-9 text-foreground/75" />
+                      <div className="space-y-1.5">
+                        <h1 className="text-lg font-medium tracking-tight text-foreground">
+                          Import a project
+                        </h1>
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          Open a local folder to start chatting and working with
+                          your codebase. Everything stays on this machine.
+                        </p>
+                      </div>
+                      <Button
+                        onClick={() => void handleImportProject()}
+                        disabled={isImporting}
+                        className="gap-2"
+                      >
+                        <FolderPlusIcon className="size-4" />
+                        <span>
+                          {isImporting ? "Choosing folder…" : "Import a project"}
+                        </span>
+                      </Button>
+                      {workspaceError && (
+                        <p role="alert" className="text-xs text-destructive">
+                          {workspaceError}
+                        </p>
+                      )}
                     </div>
-                    <Button
-                      onClick={() => void handleImportProject()}
-                      disabled={isImporting}
-                      className="gap-2"
-                    >
-                      <FolderPlusIcon className="size-4" />
-                      <span>
-                        {isImporting ? "Choosing folder…" : "Import a project"}
-                      </span>
-                    </Button>
-                    {workspaceError && (
-                      <p role="alert" className="text-xs text-destructive">
-                        {workspaceError}
-                      </p>
-                    )}
                   </div>
-                </div>
-              ) : (
-                <ChatView
-                  workspace={activeWorkspace}
-                  session={activeSession}
-                  draftVersion={chatDraftVersion}
-                  agentCatalog={agentCatalog}
-                  onSessionReply={handleSessionReply}
-                  onEnsureSession={(firstPrompt, runtime, providerId, modelId) =>
-                    handleCreateChat(activeWorkspace.id, runtime, firstPrompt, providerId, modelId)
+                ) : (
+                  <ChatView
+                    workspace={chatWorkspace}
+                    workspaces={workspaces}
+                    session={activeSession}
+                    draftVersion={chatDraftVersion}
+                    agentCatalog={agentCatalog}
+                    onSessionReply={handleSessionReply}
+                    onSessionActivityChange={handleSessionActivityChange}
+                    isSessionGenerating={
+                      activeSession
+                        ? generatingChats.has(activeSession.id)
+                        : false
+                    }
+                    onEnsureSession={(workspaceId, firstPrompt, runtime, providerId, modelId) =>
+                      workspaceId
+                        ? handleCreateChat(workspaceId, runtime, firstPrompt, providerId, modelId)
+                        : handleCreateStandaloneSession(runtime, firstPrompt, providerId, modelId)
+                    }
+                    onScopeChange={handleChatScopeChange}
+                    onSwitchWorkspace={handleSelectWorkspace}
+                    onSessionModelChanged={(updated) => {
+                      if (updated.workspaceId) {
+                        const workspaceId = updated.workspaceId;
+                        setSessionsByWorkspace((previous) => ({
+                          ...previous,
+                          [workspaceId]: (previous[workspaceId] ?? []).map(
+                            (item) => item.id === updated.id ? updated : item,
+                          ),
+                        }));
+                      } else {
+                        setStandaloneSessions((previous) =>
+                          previous.map((item) => item.id === updated.id ? updated : item),
+                        );
+                      }
+                    }}
+                    onSessionTitleUpdated={(workspaceId, sessionId, title) => {
+                      if (!workspaceId) {
+                        setStandaloneSessions((previous) =>
+                          previous.map((item) =>
+                            item.id === sessionId ? { ...item, title } : item,
+                          ),
+                        );
+                        return;
+                      }
+                      const targetWorkspaceId = workspaceId;
+                      setSessionsByWorkspace((prev) => {
+                        const list = prev[targetWorkspaceId];
+                        if (!list) return prev;
+                        return {
+                          ...prev,
+                          [targetWorkspaceId]: list.map((s) =>
+                            s.id === sessionId ? { ...s, title } : s,
+                          ),
+                        };
+                      });
+                    }}
+                  />
+                )}
+              </div>
+
+              {activeSection === "knowledge" && (
+                <KnowledgeView
+                  scope={knowledgeScope}
+                  workspaceName={
+                    knowledgeScope.type === "workspace"
+                      ? workspaces.find(
+                          (workspace) =>
+                            workspace.id === knowledgeScope.workspaceId,
+                        )?.name ?? null
+                      : null
                   }
-                  onSessionModelChanged={(updated) => {
-                    setSessionsByWorkspace((previous) => ({
-                      ...previous,
-                      [updated.workspaceId]: (previous[updated.workspaceId] ?? []).map(
-                        (item) => item.id === updated.id ? updated : item,
-                      ),
-                    }));
-                  }}
-                  onSessionTitleUpdated={(workspaceId, sessionId, title) => {
-                    setSessionsByWorkspace((prev) => {
-                      const list = prev[workspaceId];
-                      if (!list) return prev;
-                      return {
-                        ...prev,
-                        [workspaceId]: list.map((s) =>
-                          s.id === sessionId ? { ...s, title } : s,
-                        ),
-                      };
-                    });
-                  }}
+                  onTalkToAI={(scope) => void handleTalkToAI(scope)}
+                  refreshKey={knowledgeRefreshKey}
                 />
               )}
             </main>

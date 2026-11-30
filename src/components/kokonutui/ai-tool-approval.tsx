@@ -446,7 +446,7 @@ function ApprovalCard({
     <section
       aria-hidden={!isPresent || undefined}
       aria-labelledby={titleId}
-      className={cn("min-w-0 outline-hidden", !compact && "rounded-xl border border-border bg-card p-3")}
+      className={cn("w-full min-w-0 overflow-hidden outline-hidden", !compact && "rounded-xl border border-border bg-card p-3")}
       data-call-id={call.id}
       inert={!isPresent}
       onKeyDown={(event) => {
@@ -457,7 +457,7 @@ function ApprovalCard({
       // Focus target when the previous card is decided from the keyboard.
       tabIndex={-1}
     >
-      <header className={cn("flex items-center gap-2", compact ? "mb-1.5" : "mb-2.5")}>
+      <header className={cn("flex w-full min-w-0 items-center gap-2", compact ? "mb-1.5" : "mb-2.5")}>
         <span
           className={cn(
             "flex size-4 shrink-0 items-center justify-center",
@@ -469,8 +469,9 @@ function ApprovalCard({
           <ToolIcon call={call} />
         </span>
         <h2
-          className="min-w-0 truncate text-sm font-medium text-foreground"
+          className="min-w-0 flex-1 truncate text-sm font-medium text-foreground"
           id={titleId}
+          title={call.title}
         >
           {call.title}
         </h2>
@@ -799,7 +800,7 @@ export default function AIToolApproval({
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className={cn("w-full max-w-md", className)} ref={rootRef}>
+      <div className={cn("w-full min-w-0 max-w-md", className)} ref={rootRef}>
         <div className={cn(!compact && "rounded-2xl bg-black/5 p-1.5 dark:bg-white/5")}>
           {decided.length > 0 && (
             <div className="px-2.5 pt-1 pb-1.5">

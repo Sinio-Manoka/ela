@@ -43,13 +43,19 @@ pub(in crate::backend) fn test_connection(store: &Store, binding: ProviderBindin
 
 fn check_reply(driver: &Driver, directory: &Path, model: &str) -> Result<()> {
     let session = driver
-        .connect(directory, None, PermissionMode::Ask, None)
+        .connect(
+            directory,
+            None,
+            PermissionMode::Ask,
+            None,
+            "Reply concisely.",
+        )
         .map_err(|_| {
             Error::Runtime(format!(
                 "OpenCode could not start a session with {model}. Check that this model is available in OpenCode."
             ))
         })?;
-    let turn = driver.prompt(session, "Reply with OK.".into(), PermissionMode::Ask)?;
+    let turn = driver.prompt(session, "Reply with OK.".into(), PermissionMode::Ask, None)?;
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut received_text = false;
     while Instant::now() < deadline {
@@ -352,6 +358,9 @@ mod tests {
             text: "Reply with OK.".into(),
             include_global_memory: false,
             include_workspace_memory: false,
+            attachments: Vec::new(),
+            effort: None,
+            read_only_workspace: false,
         };
         assert_eq!(
             agents

@@ -138,13 +138,18 @@ pub(super) struct PromptGraphs {
 
 pub(super) fn prompt_graphs(
     store: &Store,
-    workspace_id: Uuid,
+    workspace_id: Option<Uuid>,
     query: &str,
     include_global: bool,
     include_project: bool,
 ) -> Result<PromptGraphs> {
     store.read(|data| {
-        if include_project {
+        if include_project && workspace_id.is_none() {
+            return Err(Error::InvalidInput(
+                "Project memory requires a selected workspace.",
+            ));
+        }
+        if let Some(workspace_id) = workspace_id.filter(|_| include_project) {
             authorize_scope(data, Scope::Workspace { workspace_id })?;
         }
         let select = |scope| {
@@ -160,7 +165,7 @@ pub(super) fn prompt_graphs(
                 None
             },
             project: if include_project {
-                select(Scope::Workspace { workspace_id })
+                workspace_id.and_then(|workspace_id| select(Scope::Workspace { workspace_id }))
             } else {
                 None
             },

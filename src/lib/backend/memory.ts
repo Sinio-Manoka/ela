@@ -47,6 +47,28 @@ export function searchMemoryGraph(scope: MemoryScope, query: string) {
   return invoke<MemoryGraph>("search_memory_graph", { scope, query });
 }
 
-export function applyMemoryGraphEdits(scope: MemoryScope, edits: MemoryEdit[], expectedRevision: number) {
-  return invoke<MemoryGraph>("apply_memory_graph_edits", { scope, edits, expectedRevision });
+export async function applyMemoryGraphEdits(
+  scope: MemoryScope,
+  edits: MemoryEdit[],
+  expectedRevision: number,
+) {
+  const graph = await invoke<MemoryGraph>("apply_memory_graph_edits", {
+    scope,
+    edits,
+    expectedRevision,
+  });
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("ela:memory-graph-changed"));
+  }
+  return graph;
+}
+
+export async function clearMemoryGraph(scope: MemoryScope) {
+  const graph = await getMemoryGraph(scope);
+  if (graph.nodes.length === 0) return graph;
+  return applyMemoryGraphEdits(
+    scope,
+    graph.nodes.map((node) => ({ type: "removeNode", id: node.id })),
+    graph.revision,
+  );
 }

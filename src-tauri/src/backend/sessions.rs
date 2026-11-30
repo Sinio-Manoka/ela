@@ -15,6 +15,8 @@ use super::{
     workspaces,
 };
 
+pub(super) const MAX_PROVIDER_HANDOFF_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum RuntimeKind {
@@ -43,7 +45,10 @@ impl RuntimeKind {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Session {
     pub id: Uuid,
-    pub workspace_id: Uuid,
+    #[serde(default)]
+    pub workspace_id: Option<Uuid>,
+    #[serde(default)]
+    pub context_revision: u64,
     pub runtime: RuntimeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<Uuid>,
@@ -56,6 +61,8 @@ pub(super) struct Session {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_handoff_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_session_id: Option<String>,
 }
@@ -152,6 +159,15 @@ pub(super) fn create(
     create_with_model(store, workspace_id, runtime, title, provider_id, None)
 }
 
+pub(super) fn create_standalone(
+    store: &Store,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+) -> Result<Session> {
+    create_standalone_with_model(store, runtime, title, provider_id, None)
+}
+
 pub(super) fn create_with_model(
     store: &Store,
     workspace_id: Uuid,
@@ -160,10 +176,40 @@ pub(super) fn create_with_model(
     provider_id: Option<Uuid>,
     model_id: Option<String>,
 ) -> Result<Session> {
+    create_scoped(
+        store,
+        Some(workspace_id),
+        runtime,
+        title,
+        provider_id,
+        model_id,
+    )
+}
+
+pub(super) fn create_standalone_with_model(
+    store: &Store,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
+    create_scoped(store, None, runtime, title, provider_id, model_id)
+}
+
+fn create_scoped(
+    store: &Store,
+    workspace_id: Option<Uuid>,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
     let title = validate_title(&title)?;
     let model_id = super::providers::validate_model_id(model_id)?;
     store.update(|data| {
-        data.workspaces.get(workspace_id)?;
+        if let Some(workspace_id) = workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         let model_id = if let Some(provider_id) = provider_id {
             let settings = &data.providers.get(provider_id)?.settings;
             settings.kind.ensure_runtime(runtime)?;
@@ -178,6 +224,7 @@ pub(super) fn create_with_model(
         let session = Session {
             id: Uuid::new_v4(),
             workspace_id,
+            context_revision: 0,
             runtime,
             provider_id,
             model_id,
@@ -186,6 +233,7 @@ pub(super) fn create_with_model(
             last_used_at: timestamp,
             archived: false,
             deleted: false,
+            provider_handoff_pending: false,
             runtime_session_id: None,
         };
         data.sessions.0.push(session.clone());
@@ -203,7 +251,9 @@ pub(super) fn set_model(store: &Store, id: Uuid, model_id: Option<String>) -> Re
             .iter_mut()
             .find(|session| session.id == id && !session.deleted)
             .ok_or(Error::NotFound("Session not found."))?;
-        data.workspaces.get(session.workspace_id)?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         session.model_id =
             if let (Some(provider_id), Some(model)) = (session.provider_id, model_id.as_deref()) {
                 Some(
@@ -219,6 +269,66 @@ pub(super) fn set_model(store: &Store, id: Uuid, model_id: Option<String>) -> Re
     })
 }
 
+pub(super) fn set_provider(
+    store: &Store,
+    id: Uuid,
+    runtime: RuntimeKind,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
+    let model_id = super::providers::validate_model_id(model_id)?;
+    let journal = Journal::new(store, id);
+    let _lock = journal.reserve_turn()?;
+    journal.recover_before_prompt()?;
+    let history = journal.read()?;
+    if serde_json::to_vec(&history)?.len() > MAX_PROVIDER_HANDOFF_BYTES {
+        return Err(Error::InvalidInput(
+            "This conversation is too large to hand off to another provider.",
+        ));
+    }
+
+    store.update(|data| {
+        let model_id = if let Some(provider_id) = provider_id {
+            let settings = &data.providers.get(provider_id)?.settings;
+            settings.kind.ensure_runtime(runtime)?;
+            model_id
+                .as_deref()
+                .map(|model| settings.chat_model(model))
+                .transpose()?
+        } else {
+            model_id
+        };
+        let session = data
+            .sessions
+            .0
+            .iter_mut()
+            .find(|session| session.id == id && !session.deleted)
+            .ok_or(Error::NotFound("Session not found."))?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
+        session.runtime = runtime;
+        session.provider_id = provider_id;
+        session.model_id = model_id;
+        session.runtime_session_id = None;
+        session.provider_handoff_pending = !history.is_empty();
+        Ok(session.clone())
+    })
+}
+
+pub(super) fn complete_provider_handoff(store: &Store, id: Uuid) -> Result<()> {
+    store.update(|data| {
+        let session = data
+            .sessions
+            .0
+            .iter_mut()
+            .find(|session| session.id == id && !session.deleted)
+            .ok_or(Error::NotFound("Session not found."))?;
+        session.provider_handoff_pending = false;
+        Ok(())
+    })
+}
+
 pub(super) fn list(
     store: &Store,
     workspace_id: Uuid,
@@ -231,7 +341,25 @@ pub(super) fn list(
             .0
             .iter()
             .filter(|session| {
-                session.workspace_id == workspace_id
+                session.workspace_id == Some(workspace_id)
+                    && !session.deleted
+                    && (include_archived || !session.archived)
+            })
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| std::cmp::Reverse(item.last_used_at));
+        Ok(items)
+    })
+}
+
+pub(super) fn list_standalone(store: &Store, include_archived: bool) -> Result<Vec<Session>> {
+    store.read(|data| {
+        let mut items: Vec<_> = data
+            .sessions
+            .0
+            .iter()
+            .filter(|session| {
+                session.workspace_id.is_none()
                     && !session.deleted
                     && (include_archived || !session.archived)
             })
@@ -250,7 +378,9 @@ pub(super) fn get(store: &Store, id: Uuid) -> Result<Session> {
             .iter()
             .find(|session| session.id == id && !session.deleted)
             .ok_or(Error::NotFound("Session not found."))?;
-        data.workspaces.get(session.workspace_id)?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         Ok(session.clone())
     })
 }
@@ -284,6 +414,39 @@ fn validate_title(title: &str) -> Result<&str> {
 pub(super) fn rename(store: &Store, id: Uuid, title: &str) -> Result<Session> {
     let title = validate_title(title)?;
     edit(store, id, |session| session.title = title.to_owned())
+}
+
+pub(super) fn move_to_scope(
+    store: &Store,
+    id: Uuid,
+    workspace_id: Option<Uuid>,
+) -> Result<Session> {
+    let _lock = Journal::new(store, id).reserve_turn()?;
+    store.update(|data| {
+        if let Some(workspace_id) = workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
+        let index = data
+            .sessions
+            .0
+            .iter()
+            .position(|session| session.id == id && !session.deleted)
+            .ok_or(Error::NotFound("Session not found."))?;
+        if data.sessions.0[index].workspace_id != workspace_id {
+            let context_revision = data.sessions.0[index]
+                .context_revision
+                .checked_add(1)
+                .ok_or(Error::Conflict(
+                    "The chat context revision cannot be advanced.",
+                ))?;
+            let session = &mut data.sessions.0[index];
+            session.workspace_id = workspace_id;
+            session.context_revision = context_revision;
+            session.runtime_session_id = None;
+            data.permissions.sessions.remove(&id);
+        }
+        Ok(data.sessions.0[index].clone())
+    })
 }
 
 pub(super) fn is_default_title(title: &str) -> bool {
@@ -397,7 +560,9 @@ fn edit(store: &Store, id: Uuid, update: impl FnOnce(&mut Session)) -> Result<Se
             .iter_mut()
             .find(|session| session.id == id && !session.deleted)
             .ok_or(Error::NotFound("Session not found."))?;
-        data.workspaces.get(session.workspace_id)?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         update(session);
         Ok(session.clone())
     })
@@ -411,7 +576,9 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
             .iter()
             .find(|session| session.id == id)
             .ok_or(Error::NotFound("Session not found."))?;
-        data.workspaces.get(session.workspace_id)?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         Ok(())
     })?;
     let journal = Journal::new(store, id);
@@ -423,7 +590,9 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
             .iter_mut()
             .find(|session| session.id == id)
             .ok_or(Error::NotFound("Session not found."))?;
-        data.workspaces.get(session.workspace_id)?;
+        if let Some(workspace_id) = session.workspace_id {
+            data.workspaces.get(workspace_id)?;
+        }
         // Hide the session before removing its transcript so deletion can be retried after interruption.
         session.deleted = true;
         Ok(())
@@ -435,6 +604,15 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
     }
     journal.clear_progress()?;
     checkpoints::remove_session(store, id);
+    let standalone_root = store
+        .directory()
+        .join("standalone-chats")
+        .join(id.to_string());
+    match fs::remove_dir_all(standalone_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     store.update(|data| {
         data.sessions.0.retain(|session| session.id != id);
         data.permissions.sessions.remove(&id);
@@ -637,8 +815,12 @@ pub(super) fn revert_turn(
     };
 
     let restored_files = if restore_files {
-        let root = workspaces::root(store, session.workspace_id)?;
-        checkpoints::restore(store, &root, id, turn_id)?
+        if let Some(workspace_id) = session.workspace_id {
+            let root = workspaces::root(store, workspace_id)?;
+            checkpoints::restore(store, &root, id, turn_id, session.context_revision)?
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -727,6 +909,23 @@ pub(super) fn search(
     query: &str,
     include_archived: bool,
 ) -> Result<SearchResults> {
+    search_scope(store, Some(workspace), query, include_archived)
+}
+
+pub(super) fn search_standalone(
+    store: &Store,
+    query: &str,
+    include_archived: bool,
+) -> Result<SearchResults> {
+    search_scope(store, None, query, include_archived)
+}
+
+fn search_scope(
+    store: &Store,
+    workspace_id: Option<Uuid>,
+    query: &str,
+    include_archived: bool,
+) -> Result<SearchResults> {
     const LIMIT: usize = 100;
     let query = query.trim().to_lowercase();
     if query.is_empty() || query.contains(['\r', '\n', '\0']) {
@@ -735,7 +934,11 @@ pub(super) fn search(
         ));
     }
     let mut hits = Vec::new();
-    for session in list(store, workspace, include_archived)? {
+    let sessions = match workspace_id {
+        Some(workspace_id) => list(store, workspace_id, include_archived)?,
+        None => list_standalone(store, include_archived)?,
+    };
+    for session in sessions {
         if session.title.to_lowercase().contains(&query) {
             hits.push(SearchHit {
                 session_id: session.id,
@@ -780,7 +983,146 @@ pub(super) fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{tests::TestDirectory, workspaces};
+    use crate::backend::{
+        permissions::{self, PermissionMode, PermissionScope},
+        tests::TestDirectory,
+        workspaces,
+    };
+
+    #[test]
+    fn provider_switch_resets_remote_session_and_marks_local_history_for_handoff() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("provider-handoff")).unwrap();
+        let session = create(
+            &store,
+            workspace.id,
+            RuntimeKind::Codex,
+            "Provider handoff".into(),
+            None,
+        )
+        .unwrap();
+        mark_used(&store, session.id, Some("codex-remote")).unwrap();
+        let journal = Journal::new(&store, session.id);
+        let lock = journal.reserve_turn().unwrap();
+        let turn_id = Uuid::new_v4();
+        journal
+            .append(Message {
+                turn_id,
+                role: MessageRole::User,
+                text: "Keep this context".into(),
+                at: now(),
+                status: None,
+                trace: Vec::new(),
+            })
+            .unwrap();
+        journal
+            .append(Message {
+                turn_id,
+                role: MessageRole::Assistant,
+                text: "I will carry it forward".into(),
+                at: now(),
+                status: Some(TurnStatus::Completed),
+                trace: Vec::new(),
+            })
+            .unwrap();
+        drop(lock);
+
+        let switched = set_provider(&store, session.id, RuntimeKind::Claude, None, None).unwrap();
+        assert_eq!(switched.runtime, RuntimeKind::Claude);
+        assert_eq!(switched.provider_id, None);
+        assert_eq!(switched.runtime_session_id, None);
+        assert!(switched.provider_handoff_pending);
+        assert_eq!(history(&store, session.id).unwrap().len(), 2);
+
+        complete_provider_handoff(&store, session.id).unwrap();
+        assert!(!get(&store, session.id).unwrap().provider_handoff_pending);
+        assert_eq!(history(&store, session.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn standalone_sessions_search_and_scope_moves_reset_context_permissions() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("scope-moves")).unwrap();
+        let session = create(
+            &store,
+            workspace.id,
+            RuntimeKind::Codex,
+            "Scope change".into(),
+            None,
+        )
+        .unwrap();
+        mark_used(&store, session.id, Some("workspace-runtime")).unwrap();
+        permissions::set_mode(
+            &store,
+            PermissionScope::Session {
+                session_id: session.id,
+            },
+            Some(PermissionMode::AllowAll),
+        )
+        .unwrap();
+
+        let moved = move_to_scope(&store, session.id, None).unwrap();
+        assert_eq!(moved.workspace_id, None);
+        assert_eq!(moved.context_revision, 1);
+        assert_eq!(moved.runtime_session_id, None);
+        assert_eq!(
+            permissions::get(
+                &store,
+                PermissionScope::Session {
+                    session_id: session.id,
+                },
+            )
+            .unwrap()
+            .effective_mode,
+            PermissionMode::Ask
+        );
+
+        let journal = Journal::new(&store, session.id);
+        journal
+            .append(Message {
+                turn_id: Uuid::new_v4(),
+                role: MessageRole::User,
+                text: "Find this standalone phrase".into(),
+                at: now(),
+                status: None,
+                trace: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            search_standalone(&store, "standalone phrase", false)
+                .unwrap()
+                .hits[0]
+                .session_id,
+            session.id
+        );
+
+        let moved_back = move_to_scope(&store, session.id, Some(workspace.id)).unwrap();
+        assert_eq!(moved_back.workspace_id, Some(workspace.id));
+        assert_eq!(moved_back.context_revision, 2);
+    }
+
+    #[test]
+    fn standalone_chat_creation_lists_only_project_free_sessions() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("standalone-list")).unwrap();
+        let standalone =
+            create_standalone(&store, RuntimeKind::Codex, "No project".into(), None).unwrap();
+        create(
+            &store,
+            workspace.id,
+            RuntimeKind::Codex,
+            "Project chat".into(),
+            None,
+        )
+        .unwrap();
+
+        let listed = list_standalone(&store, false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, standalone.id);
+    }
 
     #[test]
     fn interrupted_turn_recovers_the_latest_checkpoint_once() {
@@ -981,7 +1323,7 @@ mod tests {
             .unwrap();
 
         let turn2 = Uuid::new_v4();
-        checkpoints::capture(&store, &root, session.id, turn2).unwrap();
+        checkpoints::capture(&store, &root, session.id, turn2, session.context_revision).unwrap();
         journal
             .append(Message {
                 turn_id: turn2,

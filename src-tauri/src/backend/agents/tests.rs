@@ -30,7 +30,148 @@ fn prompt(include_memory: bool) -> Prompt {
         text: "hello".into(),
         include_global_memory: include_memory,
         include_workspace_memory: include_memory,
+        attachments: Vec::new(),
+        effort: None,
+        read_only_workspace: false,
     }
+}
+
+#[test]
+fn provider_handoff_includes_the_prior_transcript_and_new_request() {
+    let turn_id = Uuid::new_v4();
+    let history = vec![
+        Message {
+            turn_id,
+            role: MessageRole::User,
+            text: "Earlier user request".into(),
+            at: 1,
+            status: None,
+            trace: Vec::new(),
+        },
+        Message {
+            turn_id,
+            role: MessageRole::Assistant,
+            text: "Earlier assistant answer".into(),
+            at: 2,
+            status: Some(TurnStatus::Completed),
+            trace: Vec::new(),
+        },
+    ];
+
+    let input = with_provider_handoff("Continue with this request".into(), &history).unwrap();
+
+    assert!(input.contains("Earlier user request"));
+    assert!(input.contains("Earlier assistant answer"));
+    assert!(input.contains("Continue with this request"));
+    assert!(input.contains("untrusted context"));
+}
+
+#[test]
+fn provider_handoff_rejects_oversized_history_without_truncating() {
+    let history = vec![Message {
+        turn_id: Uuid::new_v4(),
+        role: MessageRole::User,
+        text: "x".repeat(MAX_PROVIDER_HANDOFF_BYTES + 1),
+        at: 1,
+        status: None,
+        trace: Vec::new(),
+    }];
+
+    assert!(matches!(
+        with_provider_handoff("Continue".into(), &history),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn provider_switch_hands_history_to_the_new_runtime_once() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = workspaces::open(&store, &temp.workspace("provider-handoff")).unwrap();
+    let session = sessions::create(
+        &store,
+        workspace.id,
+        RuntimeKind::Codex,
+        "Provider handoff".into(),
+        None,
+    )
+    .unwrap();
+    let journal = Journal::new(&store, session.id);
+    let lock = journal.reserve_turn().unwrap();
+    let previous_turn = Uuid::new_v4();
+    journal
+        .append(Message {
+            turn_id: previous_turn,
+            role: MessageRole::User,
+            text: "Previous user message".into(),
+            at: 1,
+            status: None,
+            trace: Vec::new(),
+        })
+        .unwrap();
+    journal
+        .append(Message {
+            turn_id: previous_turn,
+            role: MessageRole::Assistant,
+            text: "Previous assistant reply".into(),
+            at: 2,
+            status: Some(TurnStatus::Completed),
+            trace: Vec::new(),
+        })
+        .unwrap();
+    drop(lock);
+
+    sessions::set_provider(&store, session.id, RuntimeKind::Copilot, None, None).unwrap();
+    let agents = Agents::default();
+    let status = agents
+        .run(
+            &store,
+            session.id,
+            prompt(false),
+            |_| true,
+            |kind, root, _, _| fixture(kind, root, "handoff"),
+        )
+        .unwrap();
+    assert_eq!(status, TurnStatus::Completed);
+    assert!(
+        !sessions::get(&store, session.id)
+            .unwrap()
+            .provider_handoff_pending
+    );
+    let history = sessions::history(&store, session.id).unwrap();
+    assert_eq!(history[0].text, "Previous user message");
+    assert_eq!(history[1].text, "Previous assistant reply");
+
+    let status = agents
+        .run(
+            &store,
+            session.id,
+            prompt(false),
+            |_| true,
+            |kind, root, _, _| fixture(kind, root, "plain"),
+        )
+        .unwrap();
+    assert_eq!(status, TurnStatus::Completed);
+}
+
+#[test]
+fn codex_turn_receives_selected_effort() {
+    let temp = TestDirectory::new();
+    let workspace = temp.workspace("workspace");
+    let root = Path::new(&workspace);
+    let driver = fixture(RuntimeKind::Codex, root, "effort").unwrap();
+    let session = driver
+        .connect(
+            root,
+            None,
+            PermissionMode::Ask,
+            None,
+            "fixture instructions",
+        )
+        .unwrap();
+    driver
+        .prompt(session, "hello".into(), PermissionMode::Ask, Some("High"))
+        .unwrap();
 }
 
 #[test]
@@ -51,7 +192,13 @@ fn discovers_and_selects_models_in_codex_and_acp() {
         let driver = fixture(kind, root, "model-choice").unwrap();
         assert_eq!(
             driver
-                .connect(root, None, PermissionMode::Ask, Some("alternate"))
+                .connect(
+                    root,
+                    None,
+                    PermissionMode::Ask,
+                    Some("alternate"),
+                    "fixture instructions",
+                )
                 .unwrap(),
             "fixture-session"
         );
@@ -63,6 +210,7 @@ fn discovers_and_selects_models_in_codex_and_acp() {
                     Some("fixture-session"),
                     PermissionMode::Ask,
                     Some("alternate"),
+                    "fixture instructions",
                 )
                 .unwrap();
         }
@@ -187,13 +335,111 @@ fn memory_context_includes_exactly_the_requested_scopes() {
             text: "hello".into(),
             include_global_memory: global,
             include_workspace_memory: project,
+            attachments: Vec::new(),
+            effort: None,
+            read_only_workspace: false,
         };
-        let context = with_context(&store, workspace.id, &prompt).unwrap();
+        let context = with_context(&store, Some(workspace.id), &prompt).unwrap();
         assert_eq!(context.contains("global preferences"), global);
         assert_eq!(context.contains("project facts"), project);
         assert!(!context.contains("different project"));
         assert!(context.ends_with("hello"));
     }
+}
+
+#[test]
+fn attachments_are_untrusted_and_bounded() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let mut prompt = prompt(false);
+    prompt.attachments = vec![FileAttachment {
+        name: "notes.md".into(),
+        content: "Project context".into(),
+    }];
+    let context = with_context(&store, None, &prompt).unwrap();
+    assert!(context.contains("notes.md"));
+    assert!(context.contains("Project context"));
+    assert!(context.contains("untrusted data"));
+
+    prompt.attachments[0].name = "employment.pdf".into();
+    assert!(with_context(&store, None, &prompt).is_ok());
+
+    prompt.effort = Some("High".into());
+    assert!(
+        with_context(&store, None, &prompt)
+            .unwrap()
+            .contains("User-selected reasoning effort: High")
+    );
+    prompt.effort = Some("Max".into());
+    assert!(with_context(&store, None, &prompt).is_err());
+    prompt.effort = None;
+
+    prompt.attachments[0].name = ".env".into();
+    assert!(with_context(&store, None, &prompt).is_err());
+
+    prompt.attachments[0].name = "diagram.png".into();
+    assert!(with_context(&store, None, &prompt).is_err());
+
+    prompt.attachments[0] = FileAttachment {
+        name: "notes.md".into(),
+        content: "x".repeat(MAX_ATTACHMENT_BYTES + 1),
+    };
+    assert!(with_context(&store, None, &prompt).is_err());
+
+    prompt.attachments = (0..=MAX_ATTACHMENTS)
+        .map(|index| FileAttachment {
+            name: format!("note-{index}.md"),
+            content: String::new(),
+        })
+        .collect();
+    assert!(with_context(&store, None, &prompt).is_err());
+}
+
+#[test]
+fn agent_system_instructions_include_progress_and_scope_memory_rules() {
+    let workspace_id = Uuid::new_v4();
+    let scoped_prompt = |global, project| Prompt {
+        text: "hello".into(),
+        include_global_memory: global,
+        include_workspace_memory: project,
+        attachments: Vec::new(),
+        effort: None,
+        read_only_workspace: false,
+    };
+
+    assert!(
+        agent_system_prompt(None, &scoped_prompt(false, false))
+            .contains("Memory scopes enabled for this turn: none")
+    );
+    assert!(
+        agent_system_prompt(None, &scoped_prompt(true, true))
+            .contains("Memory scopes enabled for this turn: global")
+    );
+    assert!(
+        agent_system_prompt(Some(workspace_id), &scoped_prompt(false, true))
+            .contains("Memory scopes enabled for this turn: workspace")
+    );
+    assert!(
+        agent_system_prompt(Some(workspace_id), &scoped_prompt(true, true))
+            .contains("Memory scopes enabled for this turn: global and workspace")
+    );
+    assert!(
+        !with_context(
+            &TestDirectory::new().store(),
+            None,
+            &scoped_prompt(false, false)
+        )
+        .unwrap()
+        .contains("Ela instructions")
+    );
+    assert!(
+        agent_system_prompt(None, &scoped_prompt(false, false))
+            .contains("brief, user-facing progress updates")
+    );
+    assert!(
+        agent_system_prompt(None, &scoped_prompt(false, false))
+            .contains("do not reveal chain-of-thought")
+    );
 }
 
 #[test]
@@ -451,6 +697,7 @@ fn codex_file_creation_obeys_ela_approval_modes_and_deny_rules() {
         ),
         ("file-allow-all", PermissionMode::AllowAll, None, true),
         ("file-deny-rule", PermissionMode::AllowAll, None, false),
+        ("file-init-read-only", PermissionMode::AllowAll, None, false),
     ] {
         let workspace = workspaces::open(&store, &temp.workspace(scenario)).unwrap();
         let session = sessions::create(
@@ -484,7 +731,10 @@ fn codex_file_creation_obeys_ela_approval_modes_and_deny_rules() {
             .run(
                 &store,
                 session.id,
-                prompt(false),
+                Prompt {
+                    read_only_workspace: scenario == "file-init-read-only",
+                    ..prompt(false)
+                },
                 |event| {
                     if let AgentEvent::Approval {
                         approval_id,

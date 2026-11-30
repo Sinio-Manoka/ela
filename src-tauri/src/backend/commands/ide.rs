@@ -38,6 +38,27 @@ pub(super) async fn create_session(
 }
 
 #[tauri::command]
+pub(super) async fn create_standalone_session(
+    backend: State<'_, Backend>,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
+    run(backend, move |backend| match model_id {
+        None => sessions::create_standalone(&backend.store, runtime, title, provider_id),
+        Some(model_id) => sessions::create_standalone_with_model(
+            &backend.store,
+            runtime,
+            title,
+            provider_id,
+            Some(model_id),
+        ),
+    })
+    .await
+}
+
+#[tauri::command]
 pub(super) async fn set_session_model(
     backend: State<'_, Backend>,
     id: Uuid,
@@ -45,6 +66,20 @@ pub(super) async fn set_session_model(
 ) -> Result<Session> {
     run(backend, move |backend| {
         sessions::set_model(&backend.store, id, model_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn set_session_provider(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    runtime: RuntimeKind,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
+    run(backend, move |backend| {
+        sessions::set_provider(&backend.store, id, runtime, provider_id, model_id)
     })
     .await
 }
@@ -75,6 +110,29 @@ pub(super) async fn list_sessions(
             workspace_id,
             include_archived.unwrap_or(false),
         )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn list_standalone_sessions(
+    backend: State<'_, Backend>,
+    include_archived: Option<bool>,
+) -> Result<Vec<Session>> {
+    run(backend, move |backend| {
+        sessions::list_standalone(&backend.store, include_archived.unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn move_session_to_scope(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    workspace_id: Option<Uuid>,
+) -> Result<Session> {
+    run(backend, move |backend| {
+        sessions::move_to_scope(&backend.store, id, workspace_id)
     })
     .await
 }

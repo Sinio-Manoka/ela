@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { ChevronRight, Plus } from "lucide-react";
 
 import {
@@ -31,6 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ChatActivityIndicator } from "@/components/chat/ChatActivityIndicator";
 import { Input } from "@/components/ui/input";
 import {
   Tooltip,
@@ -38,6 +40,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import type { Session } from "@/lib/backend/agents";
+import { searchStandaloneSessions } from "@/lib/backend/agents";
 import type { Workspace } from "@/lib/backend/workspaces";
 import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
@@ -46,17 +49,22 @@ interface WorkspacesPanelProps {
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
   sessionsByWorkspace: Record<string, Session[]>;
+  standaloneSessions: Session[];
   activeSessionId: string | null;
+  isStandaloneDraft: boolean;
   unreadChats: ReadonlySet<string>;
+  generatingChats: ReadonlySet<string>;
   isImporting: boolean;
   onImportProject: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onRenameWorkspace: (workspaceId: string, name: string) => Promise<void>;
   onArchiveWorkspace: (workspaceId: string) => Promise<void>;
   onCreateChat: (workspaceId: string) => Promise<void>;
+  onCreateStandaloneChat: () => void;
+  onSelectStandaloneSession: (sessionId: string) => void;
   onSelectSession: (workspaceId: string, sessionId: string) => void;
   onRenameSession: (sessionId: string, title: string) => Promise<void>;
-  onDeleteSession: (workspaceId: string, sessionId: string) => Promise<void>;
+  onDeleteSession: (workspaceId: string | null, sessionId: string) => Promise<void>;
 }
 
 type RenameTarget =
@@ -65,20 +73,25 @@ type RenameTarget =
 
 type DeleteTarget =
   | { kind: "workspace"; id: string; name: string }
-  | { kind: "session"; workspaceId: string; id: string; title: string };
+  | { kind: "session"; workspaceId: string | null; id: string; title: string };
 
 export function WorkspacesPanel({
   workspaces,
   activeWorkspaceId,
   sessionsByWorkspace,
+  standaloneSessions,
   activeSessionId,
+  isStandaloneDraft,
   unreadChats,
+  generatingChats,
   isImporting,
   onImportProject,
   onSelectWorkspace,
   onRenameWorkspace,
   onArchiveWorkspace,
   onCreateChat,
+  onCreateStandaloneChat,
+  onSelectStandaloneSession,
   onSelectSession,
   onRenameSession,
   onDeleteSession,
@@ -99,6 +112,46 @@ export function WorkspacesPanel({
 
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [chatQuery, setChatQuery] = useState("");
+  const [searchResultIds, setSearchResultIds] = useState<string[] | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const query = chatQuery.trim();
+    if (!query || !isTauri()) {
+      setSearchResultIds(null);
+      setSearchError(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void searchStandaloneSessions(query)
+        .then((result) => {
+          if (!active) return;
+          setSearchResultIds(Array.from(new Set(result.hits.map((hit) => hit.sessionId))));
+          setSearchError(null);
+        })
+        .catch((cause) => {
+          if (!active) return;
+          setSearchError(
+            cause instanceof Error ? cause.message : "Could not search chats.",
+          );
+        });
+    }, 180);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [chatQuery]);
+
+  const matchingStandaloneSessions =
+    searchResultIds === null
+      ? standaloneSessions.filter((session) =>
+          session.title.toLowerCase().includes(chatQuery.trim().toLowerCase()),
+        )
+      : searchResultIds
+          .map((id) => standaloneSessions.find((session) => session.id === id))
+          .filter((session): session is Session => session !== undefined);
 
   function isExpanded(id: string): boolean {
     if (id in expanded) return expanded[id];
@@ -174,6 +227,146 @@ export function WorkspacesPanel({
           </span>
         </button>
       </div>
+
+      {/* Project-free chats */}
+      <section className="mt-1 flex min-h-0 flex-col gap-1">
+        <div className="flex h-7 items-center justify-between px-2">
+          <span className="text-[10px] font-medium tracking-[0.08em] text-muted-foreground/80 uppercase">
+            Chats
+          </span>
+          <button
+            type="button"
+            onClick={onCreateStandaloneChat}
+            aria-label="New no-project chat"
+            className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Plus className="size-3" />
+          </button>
+        </div>
+        <div className="px-1">
+          <Input
+            aria-label="Search no-project chats"
+            value={chatQuery}
+            onChange={(event) => setChatQuery(event.target.value)}
+            placeholder="Search chats"
+            className="h-7 border-border/70 bg-background/50 px-2 text-xs"
+          />
+        </div>
+        <div className="max-h-[148px] min-h-0 overflow-y-auto">
+          {matchingStandaloneSessions.length === 0 ? (
+            <p className="px-2 py-2 text-[11px] text-muted-foreground/80">
+              {chatQuery.trim()
+                ? "No chats match this search."
+                : "No chats yet. Start one without a project."}
+            </p>
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              {matchingStandaloneSessions.map((session) => {
+                const isSelected = session.id === activeSessionId;
+                const isGenerating = generatingChats.has(session.id);
+                const unread = unreadChats.has(session.id);
+                return (
+                  <ContextMenu key={session.id}>
+                    <ContextMenuTrigger asChild>
+                      <div
+                        className={cn(
+                          "group/chat flex h-7 items-center gap-1 rounded-md px-1.5 transition-colors",
+                          isSelected
+                            ? "bg-accent/65 text-foreground"
+                            : "text-foreground/75 hover:bg-accent/40 hover:text-foreground",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          aria-current={isSelected ? "true" : undefined}
+                          aria-description={
+                            isGenerating
+                              ? "AI is working"
+                              : unread
+                                ? "Unread reply"
+                                : undefined
+                          }
+                          onClick={() => onSelectStandaloneSession(session.id)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <ChatActivityIndicator
+                            icon={<ChatIcon className="size-3.5 opacity-65" />}
+                            isGenerating={isGenerating}
+                            hasUnread={unread}
+                          />
+                          <span className="truncate text-xs">{session.title}</span>
+                        </button>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({
+                                  kind: "session",
+                                  workspaceId: null,
+                                  id: session.id,
+                                  title: session.title,
+                                })
+                              }
+                              aria-label={`Delete ${session.title}`}
+                              className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground opacity-0 transition-all group-hover/chat:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100"
+                            >
+                              <TrashIcon className="size-3.5" />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="right">Delete chat</TooltipContent>
+                        </Tooltip>
+                      </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="w-44">
+                      <ContextMenuItem
+                        onSelect={() =>
+                          openRename({
+                            kind: "session",
+                            id: session.id,
+                            current: session.title,
+                          })
+                        }
+                        className="gap-2 text-xs"
+                      >
+                        <PencilIcon className="size-3.5" />
+                        <span>Rename…</span>
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem
+                        variant="destructive"
+                        onSelect={() =>
+                          setDeleteTarget({
+                            kind: "session",
+                            workspaceId: null,
+                            id: session.id,
+                            title: session.title,
+                          })
+                        }
+                        className="gap-2 text-xs"
+                      >
+                        <TrashIcon className="size-3.5" />
+                        <span>Delete chat</span>
+                      </ContextMenuItem>
+                    </ContextMenuContent>
+                  </ContextMenu>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {searchError && (
+          <p role="alert" className="px-2 text-[11px] text-destructive">
+            {searchError}
+          </p>
+        )}
+        {isStandaloneDraft && (
+          <div className="flex h-7 items-center rounded-md bg-accent/65 px-2 text-xs text-foreground">
+            <ChatPlusIcon className="mr-1.5 size-3.5 text-muted-foreground" />
+            New chat
+          </div>
+        )}
+      </section>
 
       {/* Projects tree */}
       <div className="mt-1 flex flex-1 flex-col space-y-1">
@@ -322,6 +515,7 @@ export function WorkspacesPanel({
                         <div className="flex flex-col gap-0.5 border-l border-border/60 pl-2">
                           {sessions.map((session) => {
                             const isSelected = session.id === activeSessionId;
+                            const isGenerating = generatingChats.has(session.id);
                             const unread = unreadChats.has(session.id);
                             return (
                               <ContextMenu key={session.id}>
@@ -337,23 +531,26 @@ export function WorkspacesPanel({
                                     <button
                                       type="button"
                                       aria-current={isSelected ? "true" : undefined}
-                                      aria-description={unread ? "Unread reply" : undefined}
+                                      aria-description={
+                                        isGenerating
+                                          ? "AI is working"
+                                          : unread
+                                            ? "Unread reply"
+                                            : undefined
+                                      }
                                       onClick={() =>
                                         onSelectSession(ws.id, session.id)
                                       }
                                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                                     >
-                                      <ChatIcon className="size-3.5 shrink-0 opacity-65" />
+                                      <ChatActivityIndicator
+                                        icon={<ChatIcon className="size-3.5 opacity-65" />}
+                                        isGenerating={isGenerating}
+                                        hasUnread={unread}
+                                      />
                                       <span className="truncate text-xs">
                                         {session.title}
                                       </span>
-                                      {unread && (
-                                        <span
-                                          aria-hidden="true"
-                                          title="Unread reply"
-                                          className="size-1.5 shrink-0 rounded-full bg-destructive"
-                                        />
-                                      )}
                                     </button>
 
                                     <Tooltip>

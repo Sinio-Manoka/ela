@@ -73,6 +73,8 @@ export interface AIToolCallsProps {
   calls?: ToolCallItem[];
   /** Optional full chronological trace (intermediate narration + tool calls) shown when expanded. */
   trace?: ToolTraceItem[];
+  /** Keep completed calls expanded while the surrounding assistant turn is still active. */
+  keepOpen?: boolean;
   /** The reply under the calls, shown once every call has ended. */
   answer?: ReactNode;
   className?: string;
@@ -269,12 +271,17 @@ function summarize(
  * Folds the list away a beat after the last call ends, then shows the
  * answer. A reply that was already done when it mounted starts folded.
  */
-function useFold(finished: boolean) {
-  const [doneAtMount] = useState(finished);
-  const [open, setOpen] = useState(!doneAtMount);
-  const [answered, setAnswered] = useState(doneAtMount);
+function useFold(finished: boolean, keepOpen: boolean) {
+  const [doneAtMount] = useState(finished && !keepOpen);
+  const [open, setOpen] = useState(!finished || keepOpen);
+  const [answered, setAnswered] = useState(finished && !keepOpen);
 
   useEffect(() => {
+    if (keepOpen) {
+      setOpen(true);
+      setAnswered(false);
+      return;
+    }
     if (!finished) {
       setAnswered(false);
       return;
@@ -287,7 +294,7 @@ function useFold(finished: boolean) {
       setAnswered(true);
     }, FOLD_DELAY);
     return () => clearTimeout(fold);
-  }, [finished, answered]);
+  }, [finished, answered, keepOpen]);
 
   return { doneAtMount, open, setOpen, answered };
 }
@@ -296,6 +303,7 @@ export default function AIToolCalls({
   prompt,
   calls: callsProp,
   trace,
+  keepOpen = false,
   answer,
   className,
 }: AIToolCallsProps) {
@@ -304,7 +312,7 @@ export default function AIToolCalls({
   const calls = useCalls(callsProp ?? DEMO_CALLS);
   const { elapsed } = useTimings(calls);
   const { finished, summary, total, active } = summarize(calls, elapsed);
-  const { doneAtMount, open, setOpen, answered } = useFold(finished);
+  const { doneAtMount, open, setOpen, answered } = useFold(finished, keepOpen);
   // The demo brings its own question and answer; a real reply only shows
   // what it's given, since the app draws the conversation around it.
   const shownPrompt = withDemo(prompt, isDemo, DEMO_PROMPT);
@@ -327,7 +335,7 @@ export default function AIToolCalls({
             aria-controls={listId}
             aria-expanded={open}
             className="group flex h-7 items-center gap-2 rounded-md text-[13px] outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
-            disabled={!finished}
+            disabled={!finished || keepOpen}
             onClick={() => setOpen((o) => !o)}
             type="button"
           >

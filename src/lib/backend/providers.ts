@@ -18,6 +18,7 @@ export interface ProviderCatalog {
   selectedProviderId: string | null;
   providers: Provider[];
   defaultAgent?: AgentDefault | null;
+  defaultEfforts: Record<string, string>;
 }
 
 export interface AgentDefault {
@@ -28,6 +29,10 @@ export interface AgentDefault {
 
 export function setDefaultAgent(selection: AgentDefault) {
   return invoke<void>("set_default_agent", { selection });
+}
+
+export function setDefaultEffort(runtime: AgentRuntime, providerId: string | null, effort: string) {
+  return invoke<void>("set_default_effort", { runtime, providerId, effort });
 }
 
 export interface ProviderModel {

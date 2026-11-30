@@ -29,8 +29,16 @@ const MAX_FALLBACK_FILES: usize = 2_000;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum CheckpointRecord {
-    Git { tree: String },
-    Snapshot { files: Vec<String> },
+    Git {
+        tree: String,
+        #[serde(default)]
+        context_revision: u64,
+    },
+    Snapshot {
+        files: Vec<String>,
+        #[serde(default)]
+        context_revision: u64,
+    },
 }
 
 fn session_dir(store: &Store, session_id: Uuid) -> PathBuf {
@@ -75,7 +83,13 @@ fn git_with_temp_index(root: &Path, index_path: &Path, args: &[&str]) -> Result<
 }
 
 /// Captures a pre-turn workspace checkpoint without touching git history or `.git/index`.
-pub(super) fn capture(store: &Store, root: &Path, session_id: Uuid, turn_id: Uuid) -> Result<()> {
+pub(super) fn capture(
+    store: &Store,
+    root: &Path,
+    session_id: Uuid,
+    turn_id: Uuid,
+    context_revision: u64,
+) -> Result<()> {
     let dir = session_dir(store, session_id);
     fs::create_dir_all(&dir)?;
 
@@ -86,13 +100,16 @@ pub(super) fn capture(store: &Store, root: &Path, session_id: Uuid, turn_id: Uui
             let tree_bytes = git_with_temp_index(root, &temp_index, &["write-tree"])?;
             let tree = String::from_utf8_lossy(&tree_bytes).trim().to_owned();
             if tree.is_empty() {
-                return Err(Error::Runtime("git write-tree returned an empty tree.".into()));
+                return Err(Error::Runtime(
+                    "git write-tree returned an empty tree.".into(),
+                ));
             }
             Ok(tree)
         })();
         let _ = fs::remove_file(&temp_index);
         CheckpointRecord::Git {
             tree: capture_result?,
+            context_revision,
         }
     } else {
         let files_dir = turn_files_dir(store, session_id, turn_id);
@@ -109,6 +126,7 @@ pub(super) fn capture(store: &Store, root: &Path, session_id: Uuid, turn_id: Uui
         }
         CheckpointRecord::Snapshot {
             files: relative_paths,
+            context_revision,
         }
     };
 
@@ -119,7 +137,13 @@ pub(super) fn capture(store: &Store, root: &Path, session_id: Uuid, turn_id: Uui
 
 /// Restores the workspace to the exact state captured before `turn_id`.
 /// Returns `Ok(true)` if a checkpoint existed and was restored, or `Ok(false)` if none existed.
-pub(super) fn restore(store: &Store, root: &Path, session_id: Uuid, turn_id: Uuid) -> Result<bool> {
+pub(super) fn restore(
+    store: &Store,
+    root: &Path,
+    session_id: Uuid,
+    turn_id: Uuid,
+    context_revision: u64,
+) -> Result<bool> {
     let meta_path = turn_meta_path(store, session_id, turn_id);
     let raw = match fs::read(&meta_path) {
         Ok(bytes) => bytes,
@@ -127,9 +151,20 @@ pub(super) fn restore(store: &Store, root: &Path, session_id: Uuid, turn_id: Uui
         Err(error) => return Err(error.into()),
     };
     let record: CheckpointRecord = serde_json::from_slice(&raw)?;
+    let checkpoint_revision = match &record {
+        CheckpointRecord::Git {
+            context_revision, ..
+        }
+        | CheckpointRecord::Snapshot {
+            context_revision, ..
+        } => *context_revision,
+    };
+    if checkpoint_revision != context_revision {
+        return Ok(false);
+    }
 
     match record {
-        CheckpointRecord::Git { tree } => {
+        CheckpointRecord::Git { tree, .. } => {
             let dir = session_dir(store, session_id);
             fs::create_dir_all(&dir)?;
             let temp_index = dir.join(format!("idx-restore-{}.tmp", Uuid::new_v4()));
@@ -159,7 +194,7 @@ pub(super) fn restore(store: &Store, root: &Path, session_id: Uuid, turn_id: Uui
             restore_result?;
             Ok(true)
         }
-        CheckpointRecord::Snapshot { files } => {
+        CheckpointRecord::Snapshot { files, .. } => {
             let files_dir = turn_files_dir(store, session_id, turn_id);
             let saved: BTreeSet<String> = files.iter().cloned().collect();
             let mut current = Vec::new();
@@ -277,7 +312,7 @@ mod tests {
 
         let session_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
-        capture(&store, &repo, session_id, turn_id).unwrap();
+        capture(&store, &repo, session_id, turn_id, 0).unwrap();
 
         // Simulate agent edits during the turn: modify, delete, and create a new file.
         fs::write(repo.join("keep.txt"), "agent modified\n").unwrap();
@@ -285,9 +320,12 @@ mod tests {
         fs::create_dir_all(repo.join("nested")).unwrap();
         fs::write(repo.join("nested/created.txt"), "brand new\n").unwrap();
 
-        assert!(restore(&store, &repo, session_id, turn_id).unwrap());
+        assert!(restore(&store, &repo, session_id, turn_id, 0).unwrap());
 
-        assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "original\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("keep.txt")).unwrap(),
+            "original\n"
+        );
         assert_eq!(
             fs::read_to_string(repo.join("remove-me.txt")).unwrap(),
             "still here\n"
@@ -304,12 +342,14 @@ mod tests {
         fs::write(folder.join("a.txt"), "v1").unwrap();
         let session_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
-        capture(&store, &folder, session_id, turn_id).unwrap();
+        capture(&store, &folder, session_id, turn_id, 0).unwrap();
 
         fs::write(folder.join("a.txt"), "v2").unwrap();
         fs::write(folder.join("extra.txt"), "temp").unwrap();
 
-        assert!(restore(&store, &folder, session_id, turn_id).unwrap());
+        assert!(!restore(&store, &folder, session_id, turn_id, 1).unwrap());
+        assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "v2");
+        assert!(restore(&store, &folder, session_id, turn_id, 0).unwrap());
 
         assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "v1");
         assert!(!folder.join("extra.txt").exists());

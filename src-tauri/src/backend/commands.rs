@@ -14,7 +14,7 @@ use super::{
         self, PermissionMode, PermissionScope, PermissionView, RuleAction, ToolCategory,
     },
     providers::{AgentDefault, Provider, ProviderSettings, ProviderState},
-    sessions::{self, RevertResult},
+    sessions::{self, RevertResult, RuntimeKind},
     workspaces::{self, Workspace, WorkspaceCatalog},
 };
 
@@ -33,6 +33,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         save_provider,
         select_provider,
         set_default_agent,
+        set_default_effort,
         remove_provider,
         provider_has_api_key,
         set_provider_api_key,
@@ -43,13 +44,18 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         ide::list_provider_models,
         local::list_runtime_models,
         ide::set_session_model,
+        ide::set_session_provider,
         ide::create_session,
+        ide::create_standalone_session,
         ide::list_sessions,
+        ide::list_standalone_sessions,
+        ide::move_session_to_scope,
         ide::get_session_history,
         local::rename_session,
         local::archive_session,
         local::delete_session,
         local::search_sessions,
+        local::search_standalone_sessions,
         ide::send_agent_prompt,
         ide::cancel_agent_turn,
         ide::answer_agent_approval,
@@ -212,6 +218,21 @@ async fn select_provider(backend: State<'_, Backend>, id: Option<Uuid>) -> Resul
 async fn set_default_agent(backend: State<'_, Backend>, selection: AgentDefault) -> Result<()> {
     run(backend, move |backend| {
         backend.providers.set_default_agent(selection)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_default_effort(
+    backend: State<'_, Backend>,
+    runtime: RuntimeKind,
+    provider_id: Option<Uuid>,
+    effort: String,
+) -> Result<()> {
+    run(backend, move |backend| {
+        backend
+            .providers
+            .set_default_effort(runtime, provider_id, effort)
     })
     .await
 }

@@ -26,7 +26,19 @@ interface RuntimeCatalog {
   error?: string;
 }
 
-const emptyProviders: ProviderCatalog = { providers: [], selectedProviderId: null };
+const emptyProviders: ProviderCatalog = {
+  providers: [],
+  selectedProviderId: null,
+  defaultEfforts: {},
+};
+
+export const AGENT_EFFORTS = ["Low", "Medium", "High"] as const;
+
+export function defaultEffortKey(source: AgentSource) {
+  return source.profile
+    ? `provider:${source.profile.id}`
+    : `runtime:${source.runtime}`;
+}
 
 export function backendMessage(error: unknown, fallback: string) {
   if (typeof error === "string" && error.trim()) return error;
@@ -97,7 +109,17 @@ export function useAgentCatalog() {
   const defaultSource = preferredSource ?? availableSources[0];
   const defaultModelId = preferredSource ? providers.defaultAgent?.modelId ?? null : null;
 
-  return { sources, defaultSource, defaultModelId, runtimeModels, reload, loadModels, loading, error };
+  return {
+    sources,
+    defaultSource,
+    defaultModelId,
+    defaultEfforts: providers.defaultEfforts,
+    runtimeModels,
+    reload,
+    loadModels,
+    loading,
+    error,
+  };
 }
 
 export type AgentCatalog = ReturnType<typeof useAgentCatalog>;

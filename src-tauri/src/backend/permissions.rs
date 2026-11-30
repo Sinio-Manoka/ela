@@ -155,11 +155,17 @@ pub(super) fn get(store: &Store, scope: PermissionScope) -> Result<PermissionVie
                     .sessions
                     .get(session_id)
                     .ok_or(Error::NotFound("Session not found."))?;
-                let workspace_mode = data
-                    .permissions
-                    .workspaces
-                    .get(&session.workspace_id)
-                    .and_then(|p| p.mode);
+                let workspace_mode = session
+                    .workspace_id
+                    .and_then(|workspace_id| data.permissions.workspaces.get(&workspace_id))
+                    .and_then(|policy| policy.mode);
+                if session.workspace_id.is_none() {
+                    return Ok(PermissionView {
+                        scope,
+                        policy: PolicyLevel::default(),
+                        effective_mode: PermissionMode::Ask,
+                    });
+                }
                 let policy = data
                     .permissions
                     .sessions
@@ -258,10 +264,13 @@ pub(super) fn remove_rule(
 
 pub(super) fn evaluate(
     store: &Store,
-    workspace_id: Uuid,
+    workspace_id: Option<Uuid>,
     session_id: Uuid,
     request: &PermissionRequest,
 ) -> Result<Verdict> {
+    let Some(workspace_id) = workspace_id else {
+        return Ok(Verdict::Deny);
+    };
     store.read(|data| {
         Ok(evaluate_state(
             &data.permissions,
@@ -382,9 +391,15 @@ fn validate_scope(data: &super::store::Data, scope: PermissionScope) -> Result<(
             Ok(())
         }
         PermissionScope::Session { session_id } => {
-            data.sessions
+            let session = data
+                .sessions
                 .get(session_id)
                 .ok_or(Error::NotFound("Session not found."))?;
+            if session.workspace_id.is_none() {
+                return Err(Error::InvalidInput(
+                    "Standalone chats do not have workspace tools.",
+                ));
+            }
             Ok(())
         }
     }
@@ -464,7 +479,7 @@ mod tests {
 
         // Default Global mode is Ask.
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("git status")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("git status")).unwrap(),
             Verdict::Ask
         );
 
@@ -479,11 +494,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("git status -s")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("git status -s")).unwrap(),
             Verdict::Allow
         );
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("npm test")).unwrap(),
             Verdict::Ask
         );
 
@@ -508,7 +523,7 @@ mod tests {
             PermissionMode::AllowAll
         );
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("npm test")).unwrap(),
             Verdict::Allow
         );
 
@@ -523,7 +538,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("rm -rf /tmp/foo")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("rm -rf /tmp/foo")).unwrap(),
             Verdict::Deny
         );
 
@@ -537,12 +552,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("npm test")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("npm test")).unwrap(),
             Verdict::Ask
         );
         // Saved Global Allow rule still applies in Ask mode.
         assert_eq!(
-            evaluate(&store, ws.id, session.id, &cmd("git status")).unwrap(),
+            evaluate(&store, Some(ws.id), session.id, &cmd("git status")).unwrap(),
             Verdict::Allow
         );
 
@@ -558,7 +573,7 @@ mod tests {
         assert_eq!(
             evaluate(
                 &store,
-                ws.id,
+                Some(ws.id),
                 session.id,
                 &PermissionRequest {
                     tool: ToolCategory::Command,
@@ -578,5 +593,46 @@ mod tests {
         let rule_id = view.policy.allow[0].id;
         let updated = remove_rule(&reloaded, PermissionScope::Global, rule_id).unwrap();
         assert!(updated.policy.allow.is_empty());
+    }
+
+    #[test]
+    fn standalone_tool_requests_are_denied_even_when_global_allows_tools() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let session =
+            sessions::create_standalone(&store, RuntimeKind::Codex, "No project".into(), None)
+                .unwrap();
+        set_mode(
+            &store,
+            PermissionScope::Global,
+            Some(PermissionMode::AllowAll),
+        )
+        .unwrap();
+
+        assert_eq!(
+            get(
+                &store,
+                PermissionScope::Session {
+                    session_id: session.id,
+                },
+            )
+            .unwrap()
+            .effective_mode,
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            evaluate(&store, None, session.id, &cmd("git status")).unwrap(),
+            Verdict::Deny
+        );
+        assert!(
+            set_mode(
+                &store,
+                PermissionScope::Session {
+                    session_id: session.id,
+                },
+                Some(PermissionMode::AllowAll),
+            )
+            .is_err()
+        );
     }
 }

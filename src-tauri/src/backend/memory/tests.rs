@@ -24,6 +24,29 @@ fn edge(source: &Node, target: &Node, relation: &str) -> Edge {
 }
 
 #[test]
+fn standalone_prompt_context_is_global_only() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let global = node(
+        NodeKind::Fact,
+        "Local-first",
+        "Keep personal history on-device.",
+    );
+    apply(
+        &store,
+        Scope::Global,
+        vec![Edit::UpsertNode { node: global }],
+        0,
+    )
+    .unwrap();
+
+    let included = prompt_graphs(&store, None, "local-first", true, false).unwrap();
+    assert!(included.global.is_some());
+    assert!(included.project.is_none());
+    assert!(prompt_graphs(&store, None, "local-first", true, true).is_err());
+}
+
+#[test]
 fn typed_nodes_and_relationships_are_atomic_and_survive_reload() {
     let temp = TestDirectory::new();
     let store = temp.store();
@@ -224,7 +247,7 @@ fn search_and_prompt_retrieve_matches_with_one_hop_of_relationships() {
         Err(Error::InvalidInput(_))
     ));
 
-    let included = prompt_graphs(&store, workspace.id, "Cargo", false, true).unwrap();
+    let included = prompt_graphs(&store, Some(workspace.id), "Cargo", false, true).unwrap();
     assert!(included.global.is_none());
     assert_eq!(included.project.unwrap().edges, [related]);
 }
@@ -244,7 +267,7 @@ fn long_node_text_is_preserved_locally_and_bounded_in_prompt_context() {
         0,
     )
     .unwrap();
-    let included = prompt_graphs(&store, workspace.id, "Unicode", true, false).unwrap();
+    let included = prompt_graphs(&store, Some(workspace.id), "Unicode", true, false).unwrap();
     let excerpt = &included.global.unwrap().nodes[0].content;
     assert!(excerpt.ends_with('…'));
     assert!(original.starts_with(excerpt.trim_end_matches('…')));

@@ -40,7 +40,7 @@ export interface RuntimeProbe {
 
 export interface Session {
   id: string;
-  workspaceId: string;
+  workspaceId: string | null;
   runtime: AgentRuntime;
   providerId?: string;
   modelId?: string;
@@ -48,6 +48,7 @@ export interface Session {
   createdAt: number;
   lastUsedAt: number;
   archived: boolean;
+  providerHandoffPending?: boolean;
   runtimeSessionId?: string;
 }
 
@@ -105,6 +106,14 @@ export interface AgentPrompt {
   text: string;
   includeGlobalMemory?: boolean;
   includeWorkspaceMemory?: boolean;
+  attachments?: AgentPromptAttachment[];
+  effort?: string | null;
+  readOnlyWorkspace?: boolean;
+}
+
+export interface AgentPromptAttachment {
+  name: string;
+  content: string;
 }
 
 export type AgentEvent = { turnId: string } & (
@@ -141,12 +150,38 @@ export function createSession(workspaceId: string, runtime: AgentRuntime, title:
   return invoke<Session>("create_session", { workspaceId, runtime, title, providerId, modelId });
 }
 
+export function createStandaloneSession(runtime: AgentRuntime, title: string, providerId: string | null = null, modelId: string | null = null) {
+  return invoke<Session>("create_standalone_session", { runtime, title, providerId, modelId });
+}
+
 export function setSessionModel(id: string, modelId: string | null) {
   return invoke<Session>("set_session_model", { id, modelId });
 }
 
+export function setSessionProvider(
+  id: string,
+  runtime: AgentRuntime,
+  providerId: string | null,
+  modelId: string | null,
+) {
+  return invoke<Session>("set_session_provider", {
+    id,
+    runtime,
+    providerId,
+    modelId,
+  });
+}
+
 export function listSessions(workspaceId: string, includeArchived = false) {
   return invoke<Session[]>("list_sessions", { workspaceId, includeArchived });
+}
+
+export function listStandaloneSessions(includeArchived = false) {
+  return invoke<Session[]>("list_standalone_sessions", { includeArchived });
+}
+
+export function moveSessionToScope(id: string, workspaceId: string | null) {
+  return invoke<Session>("move_session_to_scope", { id, workspaceId });
 }
 
 export function getSessionHistory(id: string) {
@@ -167,6 +202,10 @@ export function deleteSession(id: string) {
 
 export function searchSessions(workspaceId: string, query: string, includeArchived = false) {
   return invoke<SessionSearchResults>("search_sessions", { workspaceId, query, includeArchived });
+}
+
+export function searchStandaloneSessions(query: string, includeArchived = false) {
+  return invoke<SessionSearchResults>("search_standalone_sessions", { query, includeArchived });
 }
 
 export function sendAgentPrompt(id: string, prompt: AgentPrompt, onEvent: (event: AgentEvent) => void) {

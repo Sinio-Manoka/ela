@@ -2,11 +2,18 @@ import { useEffect, useState } from "react";
 import { LoaderCircle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { AgentIcon } from "@/components/chat/AgentPicker";
+import { EffortMeter } from "@/components/chat/EffortMeter";
 import { SettingsChoice, settingsField } from "@/components/settings/SettingsChoice";
 import { Button } from "@/components/ui/button";
-import { backendMessage, type AgentCatalog, type AgentSource } from "@/lib/agent-catalog";
+import {
+  AGENT_EFFORTS,
+  backendMessage,
+  defaultEffortKey,
+  type AgentCatalog,
+  type AgentSource,
+} from "@/lib/agent-catalog";
 import { installRuntime, type AgentRuntime } from "@/lib/backend/agents";
-import { setDefaultAgent } from "@/lib/backend/providers";
+import { setDefaultAgent, setDefaultEffort } from "@/lib/backend/providers";
 
 const defaultModel = "$default";
 
@@ -14,7 +21,17 @@ export function RuntimeSettings({ catalog, onOpenProviders }: {
   catalog: AgentCatalog;
   onOpenProviders?: (id?: string) => void;
 }) {
-  const { sources, reload, loading, error, defaultSource, defaultModelId, runtimeModels, loadModels } = catalog;
+  const {
+    sources,
+    reload,
+    loading,
+    error,
+    defaultSource,
+    defaultModelId,
+    defaultEfforts,
+    runtimeModels,
+    loadModels,
+  } = catalog;
   const [installation, setInstallation] = useState<AgentRuntime | null>(null);
   const [saving, setSaving] = useState(false);
   const profile = defaultSource?.profile;
@@ -45,6 +62,23 @@ export function RuntimeSettings({ catalog, onOpenProviders }: {
     }
   }
 
+  async function chooseDefaultEffort(effort: string) {
+    if (!defaultSource) return;
+    setSaving(true);
+    try {
+      await setDefaultEffort(
+        defaultSource.runtime,
+        defaultSource.profile?.id ?? null,
+        effort,
+      );
+      await reload();
+    } catch (cause) {
+      toast.error(backendMessage(cause, "Could not save the default effort."));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const providerOptions = sources.filter((source) => source.available).map((source) => ({
     id: source.key,
     label: source.profile ? `${source.name} · API` : source.name,
@@ -56,6 +90,13 @@ export function RuntimeSettings({ catalog, onOpenProviders }: {
   if (defaultModelId && !modelOptions.some((model) => model.id === defaultModelId)) {
     modelOptions.push({ id: defaultModelId, label: defaultModelId });
   }
+  const effortKey = defaultSource ? defaultEffortKey(defaultSource) : null;
+  const selectedEffort = effortKey ? defaultEfforts[effortKey] ?? "High" : "High";
+  const effortOptions = AGENT_EFFORTS.map((effort, index) => ({
+    id: effort,
+    label: effort,
+    icon: <EffortMeter count={AGENT_EFFORTS.length} level={index} />,
+  }));
 
   async function setup(source: AgentSource) {
     setInstallation(source.runtime);
@@ -95,6 +136,18 @@ export function RuntimeSettings({ catalog, onOpenProviders }: {
                 if (defaultSource) void chooseDefault(defaultSource, id === defaultModel ? null : id);
               }} />
           )}
+        </div>
+        <div className="space-y-1">
+          <SettingsChoice
+            label="Default effort"
+            value={selectedEffort}
+            options={effortOptions}
+            disabled={!defaultSource || saving}
+            onChange={(effort) => void chooseDefaultEffort(effort)}
+          />
+          <p className="px-1 text-[11px] text-muted-foreground">
+            Used for new chats with {defaultSource?.name ?? "the selected provider"}.
+          </p>
         </div>
         {defaultRuntime && modelCatalog?.error && (
           <button type="button" className="text-muted-foreground underline" onClick={() => void loadModels(defaultRuntime, true)}>Reload models</button>

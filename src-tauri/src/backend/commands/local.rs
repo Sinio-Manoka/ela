@@ -117,6 +117,18 @@ pub(super) async fn search_sessions(
 }
 
 #[tauri::command]
+pub(super) async fn search_standalone_sessions(
+    backend: State<'_, Backend>,
+    query: String,
+    include_archived: Option<bool>,
+) -> Result<SearchResults> {
+    run(backend, move |backend| {
+        sessions::search_standalone(&backend.store, &query, include_archived.unwrap_or(false))
+    })
+    .await
+}
+
+#[tauri::command]
 pub(super) async fn git_set_staged(
     backend: State<'_, Backend>,
     workspace_id: Uuid,

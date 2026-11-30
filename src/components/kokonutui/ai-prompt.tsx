@@ -24,7 +24,6 @@ import {
   FileText,
   Languages,
   Lightbulb,
-  Paperclip,
   Plus,
   Slash,
   X,
@@ -33,13 +32,11 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
@@ -49,6 +46,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
+import { EffortMeter } from "@/components/chat/EffortMeter";
 import { cn } from "@/lib/utils";
 
 export interface PromptSubOption {
@@ -56,7 +54,9 @@ export interface PromptSubOption {
   label: string;
   icon?: ReactNode;
   active?: boolean;
-  onSelect: () => void;
+  toggle?: boolean;
+  subOptions?: PromptSubOption[];
+  onSelect: () => void | Promise<boolean>;
 }
 
 export interface PromptCommand {
@@ -64,8 +64,23 @@ export interface PromptCommand {
   label: string;
   description?: string;
   icon?: ReactNode;
+  allowEmptySubmit?: boolean;
   /** Optional inline drill-down options (e.g. /permissions modes). */
   subOptions?: PromptSubOption[];
+}
+
+function findPromptItem(
+  items: Array<PromptCommand | PromptSubOption>,
+  id: string,
+): PromptCommand | PromptSubOption | null {
+  for (const item of items) {
+    if (item.id === id) return item;
+    const nested = item.subOptions
+      ? findPromptItem(item.subOptions, id)
+      : null;
+    if (nested) return nested;
+  }
+  return null;
 }
 
 export interface PromptAttachment {
@@ -88,18 +103,13 @@ export interface PromptModel {
   defaultEffort?: string;
 }
 
-export interface PromptToggleOption {
-  id: string;
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}
-
 interface AIPromptProps {
   models?: PromptModel[];
   modelValue?: string;
   onModelChange?: (model: string) => void;
+  modelPicker?: ReactNode;
   providerPicker?: ReactNode;
+  contextPicker?: ReactNode;
   /** Name of the model selected at first. */
   defaultModel?: string;
   placeholder?: string;
@@ -111,8 +121,9 @@ interface AIPromptProps {
   promotedModel?: string;
   /**
    * Sends the message. Return a promise to show the Stop button until it
-   * settles; `signal` aborts when the user presses Stop. Without it, the
-   * component plays a short pretend reply so the demo feels alive.
+   * settles; `signal` aborts when the user presses Stop. Return `false` to
+   * preserve the draft and attachments when the message cannot be sent.
+   * Without it, the component plays a short pretend reply so the demo feels alive.
    */
   onSubmit?: (
     value: string,
@@ -125,12 +136,10 @@ interface AIPromptProps {
       command: PromptCommand | null;
     }
   ) => unknown;
-  /** Tools/commands shown in the + menu (and optionally when typing "/"). */
+  /** Commands available from the slash menu. */
   commands?: PromptCommand[];
   /** Enable the "/" typing pop-up menu. Defaults to false (use the + menu instead). */
   slashMenu?: boolean;
-  /** Optional toggles (e.g. Global / Workspace memory) shown in the + menu. */
-  toggles?: PromptToggleOption[];
   /** Called when the user presses Stop while a reply is in progress. */
   onStop?: () => void;
   /** Called with the files picked, dropped or pasted into the prompt. */
@@ -141,6 +150,9 @@ interface AIPromptProps {
   onTextChange?: (text: string) => void;
   /** Optional external draft injected into the textarea (e.g. when reverting a message). */
   draft?: { text: string; key: number } | null;
+  /** Current effort, controlled by the chat when provided. */
+  effortValue?: string | null;
+  onEffortChange?: (effort: string | null) => void;
   className?: string;
 }
 
@@ -377,6 +389,54 @@ function MatchedLabel({ label, query }: { label: string; query: string }) {
   );
 }
 
+function CommandMenuHeader({
+  activeSubCommand,
+  onBack,
+}: {
+  activeSubCommand: PromptCommand | PromptSubOption | null;
+  onBack: () => void;
+}) {
+  return (
+    <div className="ml-auto flex min-w-0 items-center gap-3 text-[10px] text-muted-foreground/75">
+      <span className="pointer-events-none absolute left-1/2 -translate-x-1/2">
+        {activeSubCommand ? (
+          <button
+            className="pointer-events-auto inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+            onClick={onBack}
+            onMouseDown={(event) => event.preventDefault()}
+            type="button"
+          >
+            <ChevronLeft aria-hidden="true" className="size-3.5" />
+            <span className="max-w-28 truncate">{activeSubCommand.label}</span>
+          </button>
+        ) : (
+          <span className="whitespace-nowrap text-[11px] font-medium text-muted-foreground">
+            Commands
+          </span>
+        )}
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <span className="inline-flex items-center gap-0.5 text-muted-foreground">
+          <ArrowUp aria-hidden="true" className="size-3" />
+          <ArrowDown aria-hidden="true" className="size-3" />
+        </span>
+        move
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <CornerDownLeft
+          aria-hidden="true"
+          className="size-3 text-muted-foreground"
+        />
+        pick
+      </span>
+      <span className="inline-flex items-center gap-1">
+        <X aria-hidden="true" className="size-3 text-muted-foreground" />
+        close
+      </span>
+    </div>
+  );
+}
+
 function CommandMenu({
   id,
   commands,
@@ -387,20 +447,27 @@ function CommandMenu({
   onHover,
   onSelect,
   onSelectSubOption,
-  onBack,
 }: {
   id: string;
   commands: PromptCommand[];
-  activeSubCommand: PromptCommand | null;
+  activeSubCommand: PromptCommand | PromptSubOption | null;
   query: string | null;
   activeIndex: number;
   shouldReduceMotion: boolean | null;
   onHover: (index: number) => void;
   onSelect: (command: PromptCommand) => void;
   onSelectSubOption: (option: PromptSubOption) => void;
-  onBack: () => void;
 }) {
   const subOptions = activeSubCommand?.subOptions ?? [];
+  const optionRowClass =
+    "box-border flex h-7 min-h-7 max-h-7 shrink-0 cursor-pointer items-center gap-2 rounded-md px-2";
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, activeSubCommand?.id, query]);
 
   return (
     <motion.div
@@ -420,49 +487,13 @@ function CommandMenu({
         ease: EASE_OUT,
       }}
     >
-      <div className="px-1 pt-1 pb-1.5">
-        <div className="mb-1 flex items-center justify-between gap-2 px-2 py-0.5">
-          {activeSubCommand ? (
-            <button
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
-              onClick={onBack}
-              onMouseDown={(e) => e.preventDefault()}
-              type="button"
-            >
-              <ChevronLeft aria-hidden="true" className="-ml-1 size-3.5" />
-              <span>{activeSubCommand.label}</span>
-            </button>
-          ) : (
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Commands
-            </span>
-          )}
-          <div className="flex items-center gap-3 text-[10px] text-muted-foreground/75">
-            <span className="inline-flex items-center gap-1">
-              <span className="inline-flex items-center gap-0.5 text-muted-foreground">
-                <ArrowUp aria-hidden="true" className="size-3" />
-                <ArrowDown aria-hidden="true" className="size-3" />
-              </span>
-              move
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <CornerDownLeft
-                aria-hidden="true"
-                className="size-3 text-muted-foreground"
-              />
-              pick
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <X aria-hidden="true" className="size-3 text-muted-foreground" />
-              close
-            </span>
-          </div>
-        </div>
+      <div className="px-1 pb-1.5">
         {/* The highlight follows the keyboard instantly, without a transition. */}
         <div
           aria-label={activeSubCommand ? activeSubCommand.label : "Commands"}
-          className="flex flex-col gap-0.5"
+          className="max-h-[202px] flex flex-col gap-0.5 overflow-y-auto overscroll-contain"
           id={id}
+          ref={listRef}
           role="listbox"
         >
           {activeSubCommand
@@ -471,28 +502,43 @@ function CommandMenu({
                 <div
                   aria-selected={i === activeIndex}
                   className={cn(
-                    "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2",
+                    optionRowClass,
                     i === activeIndex && "bg-accent text-accent-foreground"
                   )}
                   id={`${id}-${option.id}`}
                   key={option.id}
-                  onClick={() => onSelectSubOption(option)}
+                  onClick={() => void onSelectSubOption(option)}
                   onMouseDown={(e) => e.preventDefault()}
                   onPointerMove={() => onHover(i)}
                   role="option"
                   tabIndex={-1}
                 >
                   {option.icon && (
-                    <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
+                    <span className={cn(
+                      "flex size-5 shrink-0 items-center justify-center [&_svg]:size-3.5",
+                      option.toggle ? "text-primary" : "text-muted-foreground",
+                    )}>
                       {option.icon}
                     </span>
                   )}
                   <span className="flex-1 text-xs text-foreground">
                     {option.label}
                   </span>
-                  {option.active && (
+                  {option.toggle ? (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "ml-auto grid size-3.5 shrink-0 place-items-center rounded-[3px] border",
+                        option.active
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border text-transparent",
+                      )}
+                    >
+                      {option.active && <Check className="size-2.5" />}
+                    </span>
+                  ) : option.active ? (
                     <span className="size-1.5 shrink-0 rounded-full bg-primary" />
-                  )}
+                  ) : null}
                 </div>
               ))
             : commands.map((command, i) => (
@@ -500,7 +546,7 @@ function CommandMenu({
                 <div
                   aria-selected={i === activeIndex}
                   className={cn(
-                    "flex h-8 cursor-pointer items-center gap-2 rounded-md px-2",
+                    optionRowClass,
                     i === activeIndex && "bg-accent text-accent-foreground"
                   )}
                   id={`${id}-${command.id}`}
@@ -511,7 +557,7 @@ function CommandMenu({
                   role="option"
                   tabIndex={-1}
                 >
-                  <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
+                  <span className="flex size-5 shrink-0 items-center justify-center text-primary [&_svg]:size-3.5">
                     {command.icon ?? <Slash />}
                   </span>
                   <span className="shrink-0 text-xs text-foreground">
@@ -678,31 +724,6 @@ function PromoHeader({
   );
 }
 
-/** Rising bars, filled up to the current effort, like a signal meter. */
-function EffortBars({ count, level }: { count: number; level: number }) {
-  return (
-    <span aria-hidden="true" className="flex h-3 items-end gap-[2px]">
-      {Array.from({ length: count }, (_, i) => (
-        <span
-          className={cn(
-            "w-[3px] rounded-[1px] transition-colors duration-200",
-            i <= level
-              ? "bg-primary"
-              : "bg-muted-foreground/25"
-          )}
-          // biome-ignore lint/suspicious/noArrayIndexKey: fixed bars, never reordered
-          key={i}
-          style={{
-            height: `${((i + 1) / count) * 100}%`,
-            // Bars fill bottom up and empty top down.
-            transitionDelay: `${(i <= level ? i : count - 1 - i) * 30}ms`,
-          }}
-        />
-      ))}
-    </span>
-  );
-}
-
 const ghostButton = cn(
   "flex h-8 items-center gap-1.5 rounded-md px-2 text-xs text-foreground/75",
   "hover:bg-accent/60 hover:text-foreground data-[state=open]:bg-accent/70 data-[state=open]:text-foreground",
@@ -817,7 +838,7 @@ function EffortMenu({
           className={ghostButton}
           type="button"
         >
-          <EffortBars count={efforts.length} level={level} />
+          <EffortMeter count={efforts.length} level={level} />
           <span className="tabular-nums">{value}</span>
         </button>
       </DropdownMenuTrigger>
@@ -832,15 +853,13 @@ function EffortMenu({
         </DropdownMenuLabel>
         {/* Highest first, so the list reads like the bars: up is more. */}
         <DropdownMenuRadioGroup onValueChange={onChange} value={value}>
-          {[...efforts].reverse().map((effort) => {
-            const index = efforts.indexOf(effort);
-            return (
+          {[...efforts].reverse().map((effort) => (
               <DropdownMenuRadioItem
                 className="flex items-center gap-2.5 rounded-md py-1.5 pr-2 pl-2 [&>span:first-child]:hidden"
                 key={effort}
                 value={effort}
               >
-                <EffortBars count={efforts.length} level={index} />
+                <EffortMeter count={efforts.length} level={efforts.indexOf(effort)} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-xs text-foreground">
                     {effort}
@@ -859,8 +878,7 @@ function EffortMenu({
                   )}
                 />
               </DropdownMenuRadioItem>
-            );
-          })}
+          ))}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -871,7 +889,9 @@ export default function AI_Prompt({
   models = DEFAULT_MODELS,
   modelValue,
   onModelChange,
+  modelPicker,
   providerPicker,
+  contextPicker,
   defaultModel = "Claude Opus 5.5",
   placeholder = "Ask anything…",
   headerText = "Claude Fable 5.1 is free this weekend",
@@ -882,11 +902,12 @@ export default function AI_Prompt({
   onAttach,
   commands = DEFAULT_COMMANDS,
   slashMenu = false,
-  toggles = [],
   responding: respondingProp,
   initialText = "",
   onTextChange,
   draft,
+  effortValue,
+  onEffortChange,
   className,
 }: AIPromptProps) {
   const [value, setValue] = useState(initialText);
@@ -895,9 +916,7 @@ export default function AI_Prompt({
     onTextChange?.(text);
   }, [onTextChange]);
   const [command, setCommand] = useState<PromptCommand | null>(null);
-  const [activeSubCommandId, setActiveSubCommandId] = useState<string | null>(
-    null
-  );
+  const [activeMenuPath, setActiveMenuPath] = useState<string[]>([]);
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const menuId = useId();
@@ -927,11 +946,47 @@ export default function AI_Prompt({
       ? defaultModel
       : (models[0]?.name ?? defaultModel));
   const currentModel = models.find((m) => m.name === selectedModel);
-  const [effort, setEffort] = useState(() => startEffort(currentModel));
+  const [localEffort, setLocalEffort] = useState(() => startEffort(currentModel));
+  const effortTouchedRef = useRef(false);
+  const effort = effortValue === undefined ? localEffort : effortValue;
+  const commitEffort = (next: string | null) => {
+    effortTouchedRef.current = true;
+    if (effortValue === undefined) setLocalEffort(next);
+    onEffortChange?.(next);
+  };
+  const availableEfforts = effortsOf(currentModel);
+  const effortCommand: PromptCommand | null = availableEfforts.length
+    ? {
+        id: "effort",
+        label: "Effort",
+        description: effort ? `Current: ${effort}` : "Choose reasoning effort",
+        icon: (
+          <EffortMeter
+            count={availableEfforts.length}
+            level={Math.max(0, availableEfforts.indexOf(effort ?? ""))}
+          />
+        ),
+        subOptions: availableEfforts.map((level, index) => ({
+          id: `effort-${level.toLowerCase()}`,
+          label: level,
+          icon: <EffortMeter count={availableEfforts.length} level={index} />,
+          active: effort === level,
+          onSelect: () => commitEffort(level),
+        })),
+      }
+    : null;
+  const availableCommands = effortCommand
+    ? [...commands.filter((item) => item.id !== "effort"), effortCommand]
+    : commands;
   const textareaId = useId();
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (effortValue !== undefined || effortTouchedRef.current) return;
+    setLocalEffort(startEffort(currentModel));
+  }, [currentModel?.name, currentModel?.defaultEffort, effortValue]);
 
   useEffect(() => {
     if (!draft || draft.key === lastDraftKeyRef.current) {
@@ -940,7 +995,7 @@ export default function AI_Prompt({
     lastDraftKeyRef.current = draft.key;
     updateText(draft.text);
     setCommand(null);
-    setActiveSubCommandId(null);
+    setActiveMenuPath([]);
     setMenuDismissed(true);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -951,7 +1006,7 @@ export default function AI_Prompt({
   }, [draft, adjustHeight, textareaRef, updateText]);
 
   const pickModel = (next: PromptModel) => {
-    setEffort(carryEffort(currentModel, next, effort));
+    commitEffort(carryEffort(currentModel, next, effort));
     setSelectedModel(next.name);
     onModelChange?.(next.name);
   };
@@ -981,13 +1036,13 @@ export default function AI_Prompt({
     slashMenu && !command && value.startsWith("/") && !WHITESPACE.test(value)
       ? value.slice(1).toLowerCase()
       : null;
-  const activeSubCommand = activeSubCommandId
-    ? (commands.find((c) => c.id === activeSubCommandId) ?? null)
+  const activeSubCommand = activeMenuPath.length
+    ? findPromptItem(availableCommands, activeMenuPath[activeMenuPath.length - 1]!)
     : null;
   const matches =
     slashQuery === null
       ? []
-      : commands.filter((c) => c.label.toLowerCase().includes(slashQuery));
+    : availableCommands.filter((c) => c.label.toLowerCase().includes(slashQuery));
   const subOptions = activeSubCommand?.subOptions ?? [];
   const menuItemCount = activeSubCommand ? subOptions.length : matches.length;
   const menuOpen =
@@ -997,7 +1052,7 @@ export default function AI_Prompt({
 
   const pickCommand = (picked: PromptCommand) => {
     if (picked.subOptions?.length) {
-      setActiveSubCommandId(picked.id);
+      setActiveMenuPath([picked.id]);
       setMenuDismissed(false);
       setMenuIndex(
         Math.max(
@@ -1009,16 +1064,29 @@ export default function AI_Prompt({
       return;
     }
     setCommand(picked);
-    setActiveSubCommandId(null);
+    setActiveMenuPath([]);
     updateText("");
     setMenuIndex(0);
     adjustHeight(true);
     textareaRef.current?.focus();
   };
 
-  const pickSubOption = (option: PromptSubOption) => {
-    option.onSelect();
-    setActiveSubCommandId(null);
+  const pickSubOption = async (option: PromptSubOption) => {
+    const selected = await option.onSelect();
+    if (selected === false) return;
+    if (option.subOptions?.length) {
+      setActiveMenuPath((path) => [...path, option.id]);
+      setMenuIndex(
+        Math.max(0, option.subOptions.findIndex((child) => child.active)),
+      );
+      textareaRef.current?.focus();
+      return;
+    }
+    if (option.toggle) {
+      textareaRef.current?.focus();
+      return;
+    }
+    setActiveMenuPath([]);
     updateText("");
     setMenuIndex(0);
     setMenuDismissed(false);
@@ -1028,7 +1096,10 @@ export default function AI_Prompt({
 
   // A dropped screenshot with no text is still a message.
   const canSend =
-    (value.trim().length > 0 || attachments.length > 0) && !responding;
+    (value.trim().length > 0 ||
+      attachments.length > 0 ||
+      command?.allowEmptySubmit === true) &&
+    !responding;
 
   const submit = async () => {
     if (!canSend) {
@@ -1036,17 +1107,18 @@ export default function AI_Prompt({
     }
     const controller = new AbortController();
     abortRef.current = controller;
+    const sentAttachments = attachments;
     const files = attachments.map((a) => a.file);
     const sentCommand = command;
     lastSentRef.current = value;
     updateText("");
     setAttachments([]);
     setCommand(null);
-    setActiveSubCommandId(null);
+    setActiveMenuPath([]);
     adjustHeight(true);
     setInternalResponding(true);
     try {
-      await (onSubmit
+      const result = await (onSubmit
         ? onSubmit(value, selectedModel, {
             effort,
             files,
@@ -1054,6 +1126,12 @@ export default function AI_Prompt({
             command: sentCommand,
           })
         : waitFor(DEMO_REPLY_MS, controller.signal));
+      if (result === false && !controller.signal.aborted) {
+        updateText(value);
+        setAttachments(sentAttachments);
+        setCommand(sentCommand);
+        adjustHeight();
+      }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
@@ -1081,7 +1159,7 @@ export default function AI_Prompt({
       e.preventDefault();
       if (activeSubCommand) {
         const chosen = subOptions[activeIndex];
-        if (chosen) pickSubOption(chosen);
+        if (chosen) void pickSubOption(chosen);
       } else {
         const chosen = matches[activeIndex];
         if (chosen) pickCommand(chosen);
@@ -1091,7 +1169,7 @@ export default function AI_Prompt({
     if (e.key === "Escape") {
       e.preventDefault();
       if (activeSubCommand) {
-        setActiveSubCommandId(null);
+        setActiveMenuPath((path) => path.slice(0, -1));
         setMenuIndex(0);
       } else {
         setMenuDismissed(true);
@@ -1150,12 +1228,27 @@ export default function AI_Prompt({
   const hasFiles = (e: React.DragEvent) =>
     Array.from(e.dataTransfer.types).includes("Files");
 
-  const efforts = effortsOf(currentModel);
+  const efforts = availableEfforts;
   const hasTray = attachments.length > 0 || command !== null;
 
   return (
     <div className={cn("w-full max-w-lg py-4", className)}>
       <div className="rounded-[14px] border border-border/80 bg-sidebar p-1">
+        {(contextPicker || menuOpen) && (
+          <div className="relative flex min-w-0 items-center gap-2 px-3 pt-1.5 pb-1">
+            {contextPicker}
+            {menuOpen && (
+              <CommandMenuHeader
+                activeSubCommand={activeSubCommand}
+                onBack={() => {
+                  setActiveMenuPath((path) => path.slice(0, -1));
+                  setMenuIndex(0);
+                  textareaRef.current?.focus();
+                }}
+              />
+            )}
+          </div>
+        )}
         {headerText && (
           <PromoHeader
             action={headerAction}
@@ -1179,11 +1272,6 @@ export default function AI_Prompt({
               activeSubCommand={activeSubCommand}
               commands={matches}
               id={menuId}
-              onBack={() => {
-                setActiveSubCommandId(null);
-                setMenuIndex(0);
-                textareaRef.current?.focus();
-              }}
               onHover={setMenuIndex}
               onSelect={pickCommand}
               onSelectSubOption={pickSubOption}
@@ -1282,11 +1370,11 @@ export default function AI_Prompt({
             id={textareaId}
             onBlur={() => {
               setMenuDismissed(true);
-              setActiveSubCommandId(null);
+              setActiveMenuPath([]);
             }}
             onChange={(e) => {
               updateText(e.target.value);
-              setActiveSubCommandId(null);
+              setActiveMenuPath([]);
               setMenuDismissed(false);
               setMenuIndex(0);
               adjustHeight();
@@ -1320,104 +1408,38 @@ export default function AI_Prompt({
               }}
               type="file"
             />
-            <DropdownMenu>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      aria-label="Tools and attachments"
-                      className={cn(
-                        "mr-2 flex size-8 shrink-0 items-center justify-center rounded-md border border-border",
-                        "text-foreground/75 hover:bg-accent/60 hover:text-foreground data-[state=open]:bg-accent/70 data-[state=open]:text-foreground",
-                        "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
-                        "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]"
-                      )}
-                      type="button"
-                    >
-                      <Plus aria-hidden="true" className="size-4" />
-                    </button>
-                  </DropdownMenuTrigger>
-                </TooltipTrigger>
-                <TooltipContent side="top">
-                  Tools, context & attachments
-                </TooltipContent>
-              </Tooltip>
-              <DropdownMenuContent
-                align="start"
-                className={cn(menuPanel, "w-60")}
-                side="top"
-                sideOffset={8}
-              >
-                <DropdownMenuItem
-                  className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs"
-                  onSelect={() => fileInputRef.current?.click()}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  aria-label="Attach files"
+                  className={cn(
+                    "mr-2 flex size-8 shrink-0 items-center justify-center rounded-md border border-border",
+                    "text-foreground/75 hover:bg-accent/60 hover:text-foreground",
+                    "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
+                    "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]",
+                  )}
+                  onClick={() => fileInputRef.current?.click()}
+                  type="button"
                 >
-                  <Paperclip className="size-3.5 text-muted-foreground" />
-                  <span>Attach files…</span>
-                </DropdownMenuItem>
-
-                {commands.length > 0 && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel className="px-2 pt-1 pb-1 font-normal text-[11px] text-muted-foreground">
-                      Tools
-                    </DropdownMenuLabel>
-                    {commands.map((item) => (
-                      <DropdownMenuItem
-                        className="flex items-center gap-2 rounded-md px-2 py-1.5"
-                        key={item.id}
-                        onSelect={() => pickCommand(item)}
-                      >
-                        <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground [&_svg]:size-3.5">
-                          {item.icon ?? <Slash />}
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block text-xs text-foreground">
-                            {item.label}
-                          </span>
-                          {item.description && (
-                            <span className="block truncate text-[11px] text-muted-foreground">
-                              {item.description}
-                            </span>
-                          )}
-                        </span>
-                      </DropdownMenuItem>
-                    ))}
-                  </>
-                )}
-
-                {toggles.length > 0 && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel className="px-2 pt-1 pb-1 font-normal text-[11px] text-muted-foreground">
-                      Context
-                    </DropdownMenuLabel>
-                    {toggles.map((toggle) => (
-                      <DropdownMenuCheckboxItem
-                        checked={toggle.checked}
-                        className="rounded-md text-xs"
-                        key={toggle.id}
-                        onCheckedChange={(checked) =>
-                          toggle.onChange(Boolean(checked))
-                        }
-                      >
-                        {toggle.label}
-                      </DropdownMenuCheckboxItem>
-                    ))}
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            {providerPicker}
-            <ModelMenu
-              models={models}
-              onSelect={pickModel}
-              selected={selectedModel}
-            />
+                  <Plus aria-hidden="true" className="size-4" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">Attach files</TooltipContent>
+            </Tooltip>
+            {modelPicker ?? (
+              <>
+                {providerPicker}
+                <ModelMenu
+                  models={models}
+                  onSelect={pickModel}
+                  selected={selectedModel}
+                />
+              </>
+            )}
             {efforts.length > 0 && effort && (
               <EffortMenu
                 efforts={efforts}
-                onChange={setEffort}
+                onChange={commitEffort}
                 value={effort}
               />
             )}

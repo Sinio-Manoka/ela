@@ -49,8 +49,8 @@ import {
   cancelAgentTurn,
   getSessionHistory,
   revertSessionTurn,
-  runtimeInventory,
   sendAgentPrompt,
+  setSessionModel,
   type AgentEvent,
   type AgentRuntime,
   type ApprovalRecord,
@@ -64,19 +64,27 @@ import {
   type PermissionMode,
   type PermissionScope,
 } from "@/lib/backend/permissions";
-import { listProviders } from "@/lib/backend/providers";
+import { AgentIcon, AgentPicker } from "@/components/chat/AgentPicker";
+import type { AgentCatalog } from "@/lib/agent-catalog";
+import { loadProviderCatalog, type CatalogProvider } from "@/lib/provider-catalog";
 import type { Workspace } from "@/lib/backend/workspaces";
+import { describeApprovalCommand } from "@/lib/approval-command";
+import { loadChatProviderModel, loadComposerDraft, saveChatProviderModel, saveComposerDraft } from "@/lib/chat-drafts";
 import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
 
 interface ChatViewProps {
   workspace: Workspace;
   session: Session | null;
+  agentCatalog: AgentCatalog;
+  draftVersion: number;
   onEnsureSession: (
     firstPrompt: string,
     runtime: AgentRuntime,
     providerId?: string,
+    modelId?: string,
   ) => Promise<Session | null>;
+  onSessionModelChanged: (session: Session) => void;
   onSessionReply: (sessionId: string) => void;
   onSessionTitleUpdated?: (
     workspaceId: string,
@@ -85,7 +93,7 @@ interface ChatViewProps {
   ) => void;
 }
 
-type AgentChoice = PromptModel & { runtime: AgentRuntime; providerId?: string };
+const agentDefaultModel = "$agent-default";
 
 function agentErrorMessage(cause: unknown, fallback: string) {
   if (typeof cause === "string" && cause.trim()) return cause;
@@ -133,15 +141,18 @@ function toApprovalCall(
 ): ToolCall {
   const details = isRecord(event.details) ? event.details : {};
   const acpTool = isRecord(details.toolCall) ? details.toolCall : {};
-  const isCommand = event.method.includes("command");
+  const rawInput = isRecord(acpTool.rawInput) ? acpTool.rawInput : {};
+  const command = details.command ?? rawInput.command;
+  const isCommand = event.method.includes("command") || acpTool.kind === "execute" || typeof command === "string" || Array.isArray(command);
   const isFile = event.method.includes("file");
 
   const commandStr =
-    typeof details.command === "string"
-      ? details.command
-      : Array.isArray(details.command)
-        ? details.command.join(" ")
+    typeof command === "string"
+      ? command
+      : Array.isArray(command)
+        ? command.join(" ")
         : null;
+  const description = commandStr ? describeApprovalCommand(commandStr) : undefined;
 
   const tool = isCommand
     ? "bash"
@@ -151,13 +162,13 @@ function toApprovalCall(
         ? details.toolName
         : "tool";
 
-  const title = isCommand
+  const title = description?.title ?? (isCommand
     ? "Run a command"
     : isFile
       ? "Edit a file"
     : typeof acpTool.title === "string"
       ? acpTool.title
-      : "Review tool call";
+      : "Review tool call");
 
   let input: ToolCall["input"];
   if (commandStr) {
@@ -195,6 +206,7 @@ function toApprovalCall(
     tool,
     title,
     input,
+    preview: description?.preview,
     reason,
     destructive,
     canAllow: event.canAllow,
@@ -341,12 +353,11 @@ function hydrateTimelineFromTrace(
   const entries: TurnTimelineEntry[] = [];
   for (let i = 0; i < trace.length; i += 1) {
     const item = trace[i];
-    if (item.type === "approval") continue;
     if (item.type === "text") {
       const last = entries[entries.length - 1];
       if (last?.type === "text") last.text += item.text;
       else entries.push({ id: `persisted-text-${i}`, type: "text", text: item.text });
-    } else {
+    } else if (item.type === "tool") {
       const call: ToolCallItem = {
         id: item.id,
         tool: item.tool,
@@ -422,7 +433,10 @@ function splitCompletedTurn(
 export function ChatView({
   workspace,
   session,
+  agentCatalog,
+  draftVersion,
   onEnsureSession,
+  onSessionModelChanged,
   onSessionReply,
   onSessionTitleUpdated,
 }: ChatViewProps) {
@@ -444,8 +458,13 @@ export function ChatView({
     useState<PermissionMode>("ask");
   const permissionSaveRef = useRef<Promise<boolean> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [availableAgents, setAvailableAgents] = useState<AgentChoice[]>([]);
-  const [agentInventoryLoaded, setAgentInventoryLoaded] = useState(false);
+  const [draftSelection, setDraftSelection] = useState<{
+    workspaceId: string;
+    version: number;
+    sourceKey: string;
+    modelId: string | null;
+  } | null>(null);
+  const modelSaveRef = useRef<Promise<boolean> | null>(null);
   const activeSessionRef = useRef<string | null>(session?.id ?? null);
   const selectionRef = useRef({
     workspaceId: workspace.id,
@@ -457,6 +476,58 @@ export function ChatView({
   const preApprovalFocusRef = useRef<HTMLElement | null>(null);
 
   const sessionId = session?.id ?? null;
+  const { defaultSource, defaultModelId, loadModels, runtimeModels, sources } = agentCatalog;
+  const draftChoice = !session && draftSelection?.workspaceId === workspace.id &&
+    draftSelection.version === draftVersion ? draftSelection : null;
+  const source = session
+    ? sources.find((candidate) => candidate.key === (session.providerId ?? session.runtime)) ??
+      { key: session.providerId ?? session.runtime, runtime: session.runtime, name: agentRuntimeLabels[session.runtime], available: true }
+    : draftChoice ? sources.find((candidate) => candidate.key === draftChoice.sourceKey) : defaultSource;
+  const modelRuntime = source?.available && !source.profile ? source.runtime : null;
+  const catalog = modelRuntime ? runtimeModels[modelRuntime] : undefined;
+  const profileModel = source?.profile?.model;
+  const catalogProviderId = source?.profile?.kind === "openCodeCatalog" ? source.profile.model.split("/")[0] : undefined;
+  const [providerCatalog, setProviderCatalog] = useState<CatalogProvider[]>([]);
+  const defaultSourceKey = defaultSource?.key;
+  const defaultProfile = defaultSource?.profile;
+  const defaultProfileModel = defaultProfile?.kind === "openCodeCatalog"
+    ? loadChatProviderModel(defaultProfile.id, defaultProfile.model)
+    : defaultProfile?.model;
+  const modelId = (session
+    ? session.modelId
+    : draftChoice && draftChoice.sourceKey === source?.key
+      ? draftChoice.modelId
+      : defaultModelId ?? defaultProfileModel) ?? profileModel;
+
+  useEffect(() => {
+    if (sessionId || agentCatalog.loading || draftChoice || !defaultSourceKey) return;
+    setDraftSelection({
+      workspaceId: workspace.id,
+      version: draftVersion,
+      sourceKey: defaultSourceKey,
+      modelId: defaultModelId ?? defaultProfileModel ?? null,
+    });
+  }, [sessionId, agentCatalog.loading, draftChoice, defaultSourceKey, defaultModelId, defaultProfileModel, workspace.id, draftVersion]);
+
+  useEffect(() => {
+    if (modelRuntime) void loadModels(modelRuntime);
+  }, [loadModels, modelRuntime]);
+  useEffect(() => {
+    if (!catalogProviderId) return;
+    let active = true;
+    void loadProviderCatalog().then((providers) => {
+      if (active) setProviderCatalog(providers);
+    }).catch(() => {
+      // The saved model is still usable if the public catalog is unreachable.
+    });
+    return () => { active = false; };
+  }, [catalogProviderId]);
+  const draftScope = sessionId ?? workspace.id;
+  const initialDraft = useMemo(() => loadComposerDraft(draftScope), [draftScope]);
+  const saveDraft = useCallback(
+    (text: string) => saveComposerDraft(draftScope, text),
+    [draftScope],
+  );
   if (
     selectionRef.current.workspaceId !== workspace.id ||
     selectionRef.current.sessionId !== sessionId
@@ -574,43 +645,11 @@ export function ChatView({
     [permissionMode, handleSelectPermissionMode],
   );
 
-  // Load models from configured providers + available runtimes
-  useEffect(() => {
-    if (!isTauri()) return;
-    let active = true;
-    void Promise.all([
-      listProviders().catch(() => ({ selectedProviderId: null, providers: [] })),
-      runtimeInventory().catch(() => []),
-    ]).then(([catalog, runtimes]) => {
-      if (!active) return;
-      const items: AgentChoice[] = runtimes
-        .filter((runtime) => runtime.available)
-        .map((runtime) => ({
-          name: agentRuntimeLabels[runtime.kind],
-          description: runtime.executable,
-          runtime: runtime.kind,
-        }));
-      const openCodeAvailable = items.some((choice) => choice.runtime === "openCode");
-      for (const provider of openCodeAvailable ? catalog.providers : []) {
-        items.push({
-          name: `${provider.name} (${provider.model})`,
-          description: provider.baseUrl ?? provider.kind,
-          runtime: "openCode",
-          providerId: provider.id,
-        });
-      }
-      setAvailableAgents(items);
-      setAgentInventoryLoaded(true);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
   // Load persisted history whenever the active session changes
   useEffect(() => {
     setError(null);
     setDraft(null);
+    if (sessionId) setDraftSelection(null);
     if (!sessionId) setHistory(null);
     if (!sessionId || !isTauri()) return;
     let active = true;
@@ -720,10 +759,12 @@ export function ChatView({
   const handleUpdateEvent = useCallback(
     (id: string, method: string, data: unknown) => {
       const payload = isRecord(data) ? data : {};
+      const update = isRecord(payload.update) ? payload.update : {};
 
       // Plan updates → Kokonut UI AILoadingState steps
-      if (method === "turn/plan/updated") {
-        const rawPlan = Array.isArray(payload.plan) ? payload.plan : [];
+      const rawPlan = method === "turn/plan/updated" ? payload.plan
+        : method === "session/update" && update.sessionUpdate === "plan" ? update.entries : null;
+      if (Array.isArray(rawPlan)) {
         const mapped: AgentStep[] = rawPlan.map((entry, idx) => {
           const item = isRecord(entry) ? entry : {};
           const rawStatus =
@@ -739,11 +780,12 @@ export function ChatView({
             label:
               typeof item.step === "string"
                 ? item.step
+                : typeof item.content === "string" ? item.content
                 : `Step ${idx + 1}`,
             status,
           };
         });
-        if (mapped.length > 0) updateLiveTurn(id, (turn) => ({ ...turn, plan: mapped }));
+        updateLiveTurn(id, (turn) => ({ ...turn, plan: mapped }));
         return;
       }
 
@@ -780,7 +822,6 @@ export function ChatView({
 
       // ACP session/update tool_call & tool_call_update
       if (method === "session/update") {
-        const update = isRecord(payload.update) ? payload.update : {};
         const kind = update.sessionUpdate;
         if (kind === "tool_call" || kind === "tool_call_update") {
           const toolId =
@@ -818,7 +859,7 @@ export function ChatView({
   );
 
   const sendPromptText = useCallback(
-    async (text: string, choice?: AgentChoice) => {
+    async (text: string, selectedModel?: string) => {
       setError(null);
       const trimmed = text.trim();
       if (!trimmed || !isTauri()) return;
@@ -828,19 +869,29 @@ export function ChatView({
         const saved = await save;
         if (!saved && !permissionSaveRef.current) return;
       }
+      if (modelSaveRef.current && !(await modelSaveRef.current)) return;
 
-      if (!session && !choice) {
+      if (!session && !source?.available) {
         setError(
-          agentInventoryLoaded
-            ? "No supported local agent is installed."
-            : "Local agents are still loading.",
+          agentCatalog.loading
+            ? "Local providers are still loading."
+            : source
+              ? `Set up ${source.name} in Providers before starting a chat.`
+              : "Set up a provider before starting a chat.",
         );
         return;
       }
       const targetSession =
         session ??
-        (choice
-          ? await onEnsureSession(trimmed, choice.runtime, choice.providerId)
+        (source
+          ? await onEnsureSession(
+              trimmed,
+              source.runtime,
+              source.profile?.id,
+              (source.profile && source.profile.kind !== "openCodeCatalog") || selectedModel === agentDefaultModel
+                ? undefined
+                : selectedModel,
+            )
           : null);
       if (!targetSession) return;
       if (selectionRef.current.workspaceId !== targetSession.workspaceId) return;
@@ -943,8 +994,9 @@ export function ChatView({
       onEnsureSession,
       onSessionReply,
       onSessionTitleUpdated,
-      agentInventoryLoaded,
+      agentCatalog.loading,
       session,
+      source,
       updateLiveTurn,
     ],
   );
@@ -963,9 +1015,9 @@ export function ChatView({
       const prefix = options.command ? `/${options.command.id} ` : "";
       const text = `${prefix}${rawText}`.trim();
       if (!text) return;
-      await sendPromptText(text, availableAgents.find((choice) => choice.name === model));
+      await sendPromptText(text, model);
     },
-    [availableAgents, sendPromptText],
+    [sendPromptText],
   );
 
   const handleRevertToMessage = useCallback(
@@ -1058,13 +1110,48 @@ export function ChatView({
     [],
   );
 
-  const models: PromptModel[] = session
-    ? [availableAgents.find((choice) =>
-        choice.runtime === session.runtime &&
-        choice.providerId === session.providerId,
-      ) ?? { name: agentRuntimeLabels[session.runtime] }]
-    : availableAgents;
-  const defaultModelName = models[0]?.name ?? "Select an agent";
+  const reportedDefault = catalog?.models.find((model) => model.isDefault);
+  const providerModels = providerCatalog.find((provider) => provider.id === catalogProviderId)?.models ?? [];
+  const models: PromptModel[] = profileModel ? providerModels.map(({ id, name }) => ({ name: id, label: name })) : [
+    {
+      name: agentDefaultModel,
+      label: catalog?.loading ? "Loading models…" : reportedDefault ? `Default (${reportedDefault.name})` : "Agent default",
+      description: catalog?.error,
+    },
+    ...(catalog?.models.map((model) => ({
+      name: model.id,
+      label: model.name,
+      description: model.description ?? undefined,
+    })) ?? []),
+  ];
+  if (profileModel && !models.some((model) => model.name === profileModel)) models.push({ name: profileModel });
+  if (modelId && !models.some((model) => model.name === modelId)) models.push({ name: modelId });
+  const modelOptions = models.map((model) => ({ ...model, icon: <AgentIcon source={source} /> }));
+
+  function handlePickModel(choice: string) {
+    if (!source || (source.profile && !catalogProviderId) || choice === modelId || isResponding || modelSaveRef.current) return;
+    const selectedModel = choice === agentDefaultModel ? null : choice;
+    const profile = source.profile;
+    if (!session) {
+      if (profile && selectedModel) saveChatProviderModel(profile.id, profile.model, selectedModel);
+      setDraftSelection({ workspaceId: workspace.id, version: draftVersion, sourceKey: source.key, modelId: selectedModel });
+      return;
+    }
+    const save = setSessionModel(session.id, selectedModel ?? reportedDefault?.id ?? null)
+      .then((updated) => {
+        if (profile && updated.modelId) saveChatProviderModel(profile.id, profile.model, updated.modelId);
+        onSessionModelChanged(updated);
+        return true;
+      })
+      .catch((cause: unknown) => {
+        if (activeSessionRef.current === session.id) setError(agentErrorMessage(cause, "Could not change the model."));
+        return false;
+      });
+    modelSaveRef.current = save;
+    void save.finally(() => {
+      if (modelSaveRef.current === save) modelSaveRef.current = null;
+    });
+  }
   const approvalOpen = approvalCalls.length > 0;
   const hasConversation =
     messages.length > 0 ||
@@ -1077,7 +1164,7 @@ export function ChatView({
       <Dialog open={approvalOpen}>
         <DialogContent
           showCloseButton={false}
-          className="max-h-[calc(100dvh-2rem)] max-w-[calc(100%-2rem)] gap-3 overflow-y-auto sm:max-w-lg"
+          className="max-h-[calc(100dvh-2rem)] max-w-[calc(100%-2rem)] gap-3 overflow-y-auto sm:max-w-sm"
           onInteractOutside={(event) => event.preventDefault()}
           onEscapeKeyDown={(event) => event.preventDefault()}
           onOpenAutoFocus={(event) => {
@@ -1093,7 +1180,7 @@ export function ChatView({
             if (previous?.isConnected) previous.focus();
           }}
         >
-          <DialogHeader>
+          <DialogHeader className="flex-row items-center justify-between gap-3">
             <DialogTitle
               ref={approvalTitleRef}
               tabIndex={-1}
@@ -1101,12 +1188,18 @@ export function ChatView({
             >
               Permission required
             </DialogTitle>
-            <DialogDescription>
+            {approvalCalls.length > 1 && (
+              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                1 of {approvalCalls.length} waiting
+              </span>
+            )}
+            <DialogDescription className="sr-only">
               Review this tool request before it runs.
             </DialogDescription>
           </DialogHeader>
           <AIToolApproval
             calls={approvalCalls}
+            compact
             className="max-w-none"
             onRespond={handleApprovalRespond}
           />
@@ -1178,11 +1271,44 @@ export function ChatView({
                   msg.trace,
                   msg.text,
                 );
+                const plan = msg.trace?.find((entry) => entry.type === "plan");
+                const expired = msg.trace?.filter((entry) => entry.type === "pendingApproval") ?? [];
                 return (
                   <div
                     key={`${msg.turnId}-assistant-${idx}`}
                     className="group flex w-full flex-col gap-2"
                   >
+                    {msg.status === "interrupted" && (
+                      <p className="text-xs font-medium text-muted-foreground">
+                        {finalText.trim()
+                          ? "Turn interrupted · Partial reply recovered"
+                          : "Turn interrupted"}
+                      </p>
+                    )}
+                    {plan && plan.steps.length > 0 && (
+                      <details className="text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Plan</summary>
+                        <ul className="mt-1 space-y-1 pl-4">
+                          {plan.steps.map((step, index) => (
+                            <li key={index}>
+                              {step.label} · {step.status === "done" ? "Done" : step.status === "running" ? "In progress when the turn ended" : "Pending"}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
+                    {expired.length > 0 && (
+                      <details className="text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Expired permission requests</summary>
+                        <ul className="mt-1 space-y-1 pl-4">
+                          {expired.map((request) => (
+                            <li key={request.id} className="break-all font-mono">
+                              {request.target || "Tool approval"}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
                     {allCalls.length > 0 && (
                       <AIToolCalls
                         calls={allCalls}
@@ -1261,7 +1387,7 @@ export function ChatView({
             )}
 
             {/* Kokonut UI AI Text Loading while waiting for first tokens */}
-            {isResponding &&
+            {liveTurn &&
               planSteps.length === 0 &&
               activeTimeline.length === 0 &&
               approvalCalls.length === 0 && (
@@ -1269,6 +1395,7 @@ export function ChatView({
                   <AITextLoading
                     className="justify-start text-sm font-medium text-muted-foreground"
                     showElapsed
+                    startedAt={liveTurn.prompt.at}
                     texts={[
                       "Thinking...",
                       "Reading workspace...",
@@ -1299,12 +1426,33 @@ export function ChatView({
           key={sessionId ?? workspace.id}
           className="max-w-none py-2"
           commands={composerCommands}
-          defaultModel={defaultModelName}
           draft={draft}
+          initialText={initialDraft}
           headerText=""
-          models={models}
+          models={modelOptions}
+          modelValue={modelId ?? agentDefaultModel}
+          onModelChange={handlePickModel}
+          providerPicker={
+            <AgentPicker
+              sources={sources}
+              selected={source}
+              label="Chat provider"
+              locked={Boolean(session)}
+              onSelect={(next) => {
+                if (next.key === source?.key) return;
+                setError(null);
+                setDraftSelection({
+                  workspaceId: workspace.id, version: draftVersion, sourceKey: next.key,
+                  modelId: next.profile?.kind === "openCodeCatalog"
+                    ? loadChatProviderModel(next.profile.id, next.profile.model)
+                    : next.profile?.model ?? (next.key === defaultSourceKey ? defaultModelId : null),
+                });
+              }}
+            />
+          }
           onStop={handleStop}
           onSubmit={handleSubmit}
+          onTextChange={saveDraft}
           placeholder={`Ask anything about ${workspace.name}. Type / for commands`}
           responding={isResponding}
           slashMenu

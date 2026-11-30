@@ -13,7 +13,7 @@ use super::{
     permissions::{
         self, PermissionMode, PermissionScope, PermissionView, RuleAction, ToolCategory,
     },
-    providers::{Provider, ProviderSettings, ProviderState},
+    providers::{AgentDefault, Provider, ProviderSettings, ProviderState},
     sessions::{self, RevertResult},
     workspaces::{self, Workspace, WorkspaceCatalog},
 };
@@ -32,6 +32,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         list_providers,
         save_provider,
         select_provider,
+        set_default_agent,
         remove_provider,
         provider_has_api_key,
         set_provider_api_key,
@@ -40,6 +41,8 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         local::install_runtime,
         local::start_runtime_sign_in,
         ide::list_provider_models,
+        local::list_runtime_models,
+        ide::set_session_model,
         ide::create_session,
         ide::list_sessions,
         ide::get_session_history,
@@ -188,13 +191,29 @@ async fn save_provider(
     backend: State<'_, Backend>,
     id: Option<Uuid>,
     settings: ProviderSettings,
+    key: Option<String>,
 ) -> Result<Provider> {
-    run(backend, move |backend| backend.providers.save(id, settings)).await
+    run(backend, move |backend| {
+        backend
+            .providers
+            .verify_and_save(id, settings, key.as_deref(), |binding| {
+                super::agents::test_connection(&backend.store, binding)
+            })
+    })
+    .await
 }
 
 #[tauri::command]
 async fn select_provider(backend: State<'_, Backend>, id: Option<Uuid>) -> Result<()> {
     run(backend, move |backend| backend.providers.select(id)).await
+}
+
+#[tauri::command]
+async fn set_default_agent(backend: State<'_, Backend>, selection: AgentDefault) -> Result<()> {
+    run(backend, move |backend| {
+        backend.providers.set_default_agent(selection)
+    })
+    .await
 }
 
 #[tauri::command]

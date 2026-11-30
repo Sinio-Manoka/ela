@@ -28,6 +28,7 @@ import {
   useState,
 } from "react";
 import { cn } from "@/lib/utils";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /**
  * The same states the AI SDK gives a tool part, so a part can be passed
@@ -49,6 +50,8 @@ export interface ToolCall {
   title: string;
   /** A command or text shows as code; an object shows as fields. */
   input: string | Record<string, string | number | boolean>;
+  /** Short command preview for the compact dialog. */
+  preview?: string;
   /** Why the agent wants this, shown under the input. */
   reason?: string;
   /** Destructive calls need a press and hold, and are never auto-approved. */
@@ -71,6 +74,7 @@ interface AIToolApprovalProps {
    * chose to stop asking for this tool.
    */
   onRespond?: (id: string, approved: boolean, always: boolean) => void;
+  compact?: boolean;
   className?: string;
 }
 
@@ -288,6 +292,59 @@ function ToolInput({ input }: { input: ToolCall["input"] }) {
   );
 }
 
+function CompactToolInput({ call }: { call: ToolCall }) {
+  const { input, preview } = call;
+  const [expanded, setExpanded] = useState(false);
+  const detailId = useId();
+  const detail = typeof input === "string"
+    ? input
+    : Object.entries(input).map(([key, value]) => `${key}: ${value}`).join("\n");
+  const label = preview ?? inputSummary(input)?.split("\n")[0] ?? "Tool details";
+  return (
+    <>
+      <Tooltip disableHoverableContent>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-controls={detailId}
+            onClick={() => setExpanded((previous) => !previous)}
+            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md border border-primary/20 bg-primary/8 px-2.5 py-1.5 text-left text-xs text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <code className="min-w-0 flex-1 truncate font-mono">
+              {label || "Tool details"}
+            </code>
+            <ChevronRight
+              aria-hidden="true"
+              className={cn("size-3 shrink-0 text-primary", expanded && "rotate-90")}
+            />
+          </button>
+        </TooltipTrigger>
+        {!expanded && (
+          <TooltipContent
+            side="top"
+            sideOffset={6}
+            className="max-h-[min(20rem,55vh)] max-w-[min(36rem,85vw)] overflow-auto"
+          >
+            <pre className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono">
+              {detail}
+            </pre>
+          </TooltipContent>
+        )}
+      </Tooltip>
+      {expanded && (
+        <pre
+          id={detailId}
+          tabIndex={0}
+          className="mt-1.5 max-h-[35vh] overflow-auto rounded-md bg-background/70 p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
+        >
+          {detail}
+        </pre>
+      )}
+    </>
+  );
+}
+
 /**
  * Allow for destructive calls. The red fill wipes across while held and
  * runs back quickly when let go early, so a slip never confirms.
@@ -370,10 +427,12 @@ function HoldToAllow({ onConfirm }: { onConfirm: () => void }) {
 
 function ApprovalCard({
   call,
+  compact,
   showAlways,
   onRespond,
 }: {
   call: ToolCall;
+  compact: boolean;
   showAlways: boolean;
   onRespond: (approved: boolean, always: boolean) => void;
 }) {
@@ -387,7 +446,7 @@ function ApprovalCard({
     <section
       aria-hidden={!isPresent || undefined}
       aria-labelledby={titleId}
-      className="rounded-xl border border-border bg-card p-3 outline-hidden"
+      className={cn("min-w-0 outline-hidden", !compact && "rounded-xl border border-border bg-card p-3")}
       data-call-id={call.id}
       inert={!isPresent}
       onKeyDown={(event) => {
@@ -398,35 +457,37 @@ function ApprovalCard({
       // Focus target when the previous card is decided from the keyboard.
       tabIndex={-1}
     >
-      <header className="mb-2.5 flex items-center gap-2">
+      <header className={cn("flex items-center gap-2", compact ? "mb-1.5" : "mb-2.5")}>
         <span
           className={cn(
             "flex size-4 shrink-0 items-center justify-center",
             call.destructive
               ? "text-red-600 dark:text-red-400"
-              : toolTint(call.tool)
+              : compact ? "text-primary" : toolTint(call.tool)
           )}
         >
           <ToolIcon call={call} />
         </span>
         <h2
-          className="font-medium text-sm text-zinc-900 dark:text-zinc-100"
+          className="min-w-0 truncate text-sm font-medium text-foreground"
           id={titleId}
         >
           {call.title}
         </h2>
-        <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
-          {call.tool}
-        </span>
+        {!compact && (
+          <span className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
+            {call.tool}
+          </span>
+        )}
         {call.destructive && (
-          <span className="ml-auto rounded-full bg-red-50 px-2 py-0.5 font-medium text-[11px] text-red-600 dark:bg-red-500/10 dark:text-red-400">
+          <span className="ml-auto shrink-0 rounded-full bg-red-50 px-2 py-0.5 font-medium text-[11px] text-red-600 dark:bg-red-500/10 dark:text-red-400">
             Destructive
           </span>
         )}
       </header>
-      <ToolInput input={call.input} />
+      {compact ? <CompactToolInput call={call} /> : <ToolInput input={call.input} />}
       {call.reason && (
-        <p className="mt-2 text-xs text-zinc-500 leading-relaxed dark:text-zinc-400">
+        <p className="mt-2 break-words text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           {call.reason}
         </p>
       )}
@@ -677,6 +738,7 @@ function TraceLine({ call }: { call: ToolCall }) {
 export default function AIToolApproval({
   calls: callsProp,
   onRespond,
+  compact = false,
   className,
 }: AIToolApprovalProps) {
   const demo = useDemoCalls(callsProp === undefined);
@@ -738,7 +800,7 @@ export default function AIToolApproval({
   return (
     <MotionConfig reducedMotion="user">
       <div className={cn("w-full max-w-md", className)} ref={rootRef}>
-        <div className="rounded-2xl bg-black/5 p-1.5 dark:bg-white/5">
+        <div className={cn(!compact && "rounded-2xl bg-black/5 p-1.5 dark:bg-white/5")}>
           {decided.length > 0 && (
             <div className="px-2.5 pt-1 pb-1.5">
               {decided.map((call) => (
@@ -764,13 +826,14 @@ export default function AIToolApproval({
                 key={current.id}
                 transition={{ duration: 0.22, ease: EASE_OUT }}
               >
-                {pending.length > 1 && (
+                {!compact && pending.length > 1 && (
                   <p className="px-2.5 pb-1.5 text-xs text-zinc-500 tabular-nums dark:text-zinc-400">
                     1 of {pending.length} waiting
                   </p>
                 )}
                 <ApprovalCard
                   call={current}
+                  compact={compact}
                   showAlways={callsProp === undefined}
                   onRespond={(approved, always) =>
                     respond(current.id, approved, always)

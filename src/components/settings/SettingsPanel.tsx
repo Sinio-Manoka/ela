@@ -23,6 +23,9 @@ import { ACCENT_PRESETS, useTheme } from "@/lib/themes";
 import { cn } from "@/lib/utils";
 import { SETTINGS_TABS, type SettingsTabId } from "./SettingsNav";
 import { PermissionsSettings } from "./PermissionsSettings";
+import { ProvidersSettings } from "./ProvidersSettings";
+import { RuntimeSettings } from "./RuntimeSettings";
+import type { AgentCatalog } from "@/lib/agent-catalog";
 
 interface SettingsPanelProps {
   activeTab: SettingsTabId | null;
@@ -31,6 +34,7 @@ interface SettingsPanelProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onResetZoom: () => void;
+  agentCatalog: AgentCatalog;
 }
 
 const SLIDE_EASE = [0.22, 1, 0.36, 1] as const;
@@ -42,6 +46,7 @@ export function SettingsPanel({
   onZoomIn,
   onZoomOut,
   onResetZoom,
+  agentCatalog,
 }: SettingsPanelProps) {
   const {
     theme,
@@ -57,6 +62,7 @@ export function SettingsPanel({
 
   const [fonts, setFonts] = useState<AvailableFont[]>(() => [...BUNDLED_FONTS]);
   const [fontQuery, setFontQuery] = useState("");
+  const [providerToEdit, setProviderToEdit] = useState<string>();
 
   useEffect(() => {
     let active = true;
@@ -92,7 +98,10 @@ export function SettingsPanel({
           <>
             <button
               type="button"
-              onClick={() => onSelectTab(null)}
+              onClick={() => {
+                setProviderToEdit(undefined);
+                onSelectTab(null);
+              }}
               aria-label="Back to Settings"
               className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-0.5 text-[11px] leading-none font-semibold tracking-[0.1em] text-muted-foreground uppercase transition-colors hover:text-foreground"
             >
@@ -402,6 +411,25 @@ export function SettingsPanel({
               className="flex h-full flex-col overflow-y-auto pt-3"
             >
               <PermissionsSettings />
+            </motion.div>
+          ) : currentTab.id === "providers" || currentTab.id === "runtimes" ? (
+            <motion.div
+              key={`settings-${currentTab.id}`}
+              initial={{ opacity: 0, x: slideOffset }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: slideOffset }}
+              transition={{ duration: 0.16, ease: SLIDE_EASE }}
+              className="flex h-full min-h-0 flex-col overflow-y-auto pt-3"
+            >
+              {currentTab.id === "providers"
+                ? <ProvidersSettings catalog={agentCatalog} initialProviderId={providerToEdit} onOpenRuntimes={() => {
+                    setProviderToEdit(undefined);
+                    onSelectTab("runtimes");
+                  }} />
+                : <RuntimeSettings catalog={agentCatalog} onOpenProviders={(id) => {
+                    setProviderToEdit(id);
+                    onSelectTab("providers");
+                  }} />}
             </motion.div>
           ) : (
             <motion.div

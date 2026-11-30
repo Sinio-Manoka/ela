@@ -35,6 +35,10 @@ function prompt(message) {
   const entries = codex ? message.params.input : message.params.prompt;
   assert.equal(entries[0].type, "text");
   if (scenario === "profile") assert.equal(selectedModel, "openrouter/org/example");
+  if (scenario === "profile-model-change") {
+    assert.equal(resumed, true);
+    assert.equal(selectedModel, "openrouter/org/alternate");
+  }
   if (scenario === "model-mismatch") assert.fail("A prompt must not use the fallback model");
   if (scenario === "memory") {
     const graph = JSON.parse(entries[0].text.split("\n")[1]);
@@ -117,12 +121,24 @@ io.on("line", (line) => {
       break;
     case "initialized":
       break;
+    case "model/list": {
+      assert.equal(scenario, "model-choice");
+      const secondPage = message.params.cursor === "next";
+      reply(message.id, {
+        data: [secondPage
+          ? { model: "alternate", displayName: "Alternate" }
+          : { model: "default", displayName: "Default", isDefault: true }],
+        nextCursor: secondPage ? null : "next",
+      });
+      break;
+    }
     case "thread/resume":
       assert.equal(message.params.threadId, session);
       assert.equal(message.params.excludeTurns, true);
       resumed = true;
       // fall through
     case "thread/start":
+      if (scenario === "model-choice") assert.equal(message.params.model, "alternate");
       assert.equal(message.params.sandbox, "read-only");
       assert.equal(message.params.approvalPolicy, approvalPolicy);
       assert.equal(message.params.approvalsReviewer, "user");
@@ -130,6 +146,7 @@ io.on("line", (line) => {
         thread: { id: session }, approvalPolicy,
         approvalsReviewer: scenario === "unexpected-reviewer" ? "auto_review" : "user",
         sandbox: { type: "readOnly" },
+        model: message.params.model,
       });
       break;
     case "session/load":
@@ -139,6 +156,17 @@ io.on("line", (line) => {
       reply(message.id, {});
       break;
     case "session/new":
+      if (scenario === "model-choice") {
+        reply(message.id, { sessionId: session, configOptions: [{
+          id: "engine", category: "model", type: "select", currentValue: "default",
+          options: [{ group: "available", name: "Available", options: [
+            { value: "default", name: "Default" },
+            { value: "alternate", name: "Alternate" },
+            { value: "alternate", name: "Duplicate" },
+          ] }],
+        }] });
+        break;
+      }
       reply(message.id, { sessionId: session });
       break;
     case "session/set_mode":
@@ -146,8 +174,14 @@ io.on("line", (line) => {
       reply(message.id, {});
       break;
     case "session/set_config_option":
+      if (scenario === "model-choice") {
+        assert.equal(message.params.configId, "engine");
+        assert.equal(message.params.value, "alternate");
+        reply(message.id, { configOptions: [{ id: "engine", category: "model", currentValue: "alternate" }] });
+        break;
+      }
       assert.equal(message.params.configId, "model");
-      assert.equal(message.params.value, "openrouter/org/example");
+      assert.equal(message.params.value, scenario === "profile-model-change" ? "openrouter/org/alternate" : "openrouter/org/example");
       selectedModel = message.params.value;
       reply(message.id, { configOptions: [{
         id: "model", currentValue: scenario === "model-mismatch" ? "fallback/model" : selectedModel,

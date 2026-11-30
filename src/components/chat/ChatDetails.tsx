@@ -13,6 +13,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { approvalCommandName } from "@/lib/approval-command";
 import type { ApprovalRecord } from "@/lib/backend/agents";
 import { startWorkspaceWatch, stopWorkspaceWatch } from "@/lib/backend/files";
 import {
@@ -43,16 +44,7 @@ function permissionLabel({ title, target }: ApprovalRecord) {
     return firstLine.split(/[\\/]/).pop() || title;
   }
   if (title !== "Run a command") return title;
-  const match = /^(?:"([^"]+)"|'([^']+)'|(\S+))(.*)$/.exec(firstLine);
-  if (!match) return title;
-  const executable = (match[1] ?? match[2] ?? match[3]).split(/[\\/]/).pop();
-  if (/^(pwsh|powershell|cmd|bash|sh)(\.exe)?$/i.test(executable ?? "")) {
-    const wrapped = /(?:^|\s)(?:-command|-c|\/c)\s+["']?([\w.-]+)/i.exec(
-      match[4],
-    );
-    if (wrapped) return wrapped[1];
-  }
-  return executable || title;
+  return approvalCommandName(firstLine) ?? title;
 }
 
 function CardSummary({

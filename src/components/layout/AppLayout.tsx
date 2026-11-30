@@ -5,6 +5,8 @@ import { Copy, Minus, Square, X } from "lucide-react";
 import { ChatView } from "@/components/chat/ChatView";
 import type { SettingsTabId } from "@/components/settings/SettingsNav";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
+import { ProvidersSettings } from "@/components/settings/ProvidersSettings";
+import { RuntimeSettings } from "@/components/settings/RuntimeSettings";
 import { ThemeMenu } from "@/components/theme/ThemeMenu";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,11 +38,14 @@ import {
   useWebviewZoom,
 } from "@/lib/desktop";
 import { useIconPack } from "@/lib/icon-packs";
+import { saveComposerDraft } from "@/lib/chat-drafts";
+import { useAgentCatalog } from "@/lib/agent-catalog";
 import { cn } from "@/lib/utils";
 
 const SIDEBAR_OPEN_KEY = "ela:layout-sidebar-open:v1";
 const SIDEBAR_WIDTH_KEY = "ela:layout-sidebar-width:v1";
 const UNREAD_CHATS_KEY = "ela:unread-chats:v1";
+const LAST_CHAT_KEY = "ela:last-chat:v1";
 
 const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
@@ -143,6 +148,7 @@ function RailButton({
 }
 
 export function AppLayout() {
+  const agentCatalog = useAgentCatalog();
   const desktop = useDesktopWindow();
   const { zoom, hudVisible, zoomIn, zoomOut, resetZoom } = useWebviewZoom(
     desktop.platform,
@@ -158,6 +164,7 @@ export function AppLayout() {
   const [seamHoverY, setSeamHoverY] = useState<number | null>(null);
   const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const [chatDraftVersion, setChatDraftVersion] = useState(0);
 
   // Workspaces & chat sessions state
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -167,7 +174,13 @@ export function AppLayout() {
   const [sessionsByWorkspace, setSessionsByWorkspace] = useState<
     Record<string, Session[]>
   >({});
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(LAST_CHAT_KEY) || null;
+    } catch {
+      return null;
+    }
+  });
   const [unreadChats, setUnreadChats] = useState(loadUnreadChats);
   const viewedSessionRef = useRef<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
@@ -224,6 +237,15 @@ export function AppLayout() {
       // Keep unread decisions available for this window.
     }
   }, [unreadChats]);
+
+  useEffect(() => {
+    try {
+      if (activeSessionId) localStorage.setItem(LAST_CHAT_KEY, activeSessionId);
+      else localStorage.removeItem(LAST_CHAT_KEY);
+    } catch {
+      // Chat selection still works in this window.
+    }
+  }, [activeSessionId]);
 
   const refreshSessionsFor = useCallback(async (workspaceId: string) => {
     if (!isTauri()) return;
@@ -330,6 +352,7 @@ export function AppLayout() {
       runtime: AgentRuntime,
       customTitle: string,
       providerId?: string,
+      modelId?: string,
     ): Promise<Session | null> => {
       if (!isTauri()) return null;
       setWorkspaceError(null);
@@ -357,6 +380,7 @@ export function AppLayout() {
           runtime,
           title,
           providerId,
+          modelId,
         );
         await refreshSessionsFor(workspaceId);
         setActiveSessionId(created.id);
@@ -401,6 +425,7 @@ export function AppLayout() {
     async (workspaceId: string, sessionId: string) => {
       if (!isTauri()) return;
       await deleteSession(sessionId);
+      saveComposerDraft(sessionId, "");
       markChatRead(sessionId);
       if (activeSessionId === sessionId) {
         setActiveSessionId(null);
@@ -663,6 +688,7 @@ export function AppLayout() {
                         setActiveWorkspaceId(id);
                       }
                       setActiveSessionId(null);
+                      setChatDraftVersion((version) => version + 1);
                       setWorkspaceError(null);
                     } catch (cause) {
                       setWorkspaceError(
@@ -678,6 +704,7 @@ export function AppLayout() {
 
               {activeSection === "settings" && (
                 <SettingsPanel
+                  agentCatalog={agentCatalog}
                   activeTab={settingsTab}
                   onSelectTab={setSettingsTab}
                   zoom={zoom}
@@ -685,6 +712,12 @@ export function AppLayout() {
                   onZoomOut={zoomOut}
                   onResetZoom={resetZoom}
                 />
+              )}
+              {activeSection === "agents" && (
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-2">
+                  <RuntimeSettings catalog={agentCatalog} />
+                  <ProvidersSettings catalog={agentCatalog} />
+                </div>
               )}
             </aside>
           </div>
@@ -758,10 +791,20 @@ export function AppLayout() {
                 <ChatView
                   workspace={activeWorkspace}
                   session={activeSession}
+                  draftVersion={chatDraftVersion}
+                  agentCatalog={agentCatalog}
                   onSessionReply={handleSessionReply}
-                  onEnsureSession={(firstPrompt, runtime, providerId) =>
-                    handleCreateChat(activeWorkspace.id, runtime, firstPrompt, providerId)
+                  onEnsureSession={(firstPrompt, runtime, providerId, modelId) =>
+                    handleCreateChat(activeWorkspace.id, runtime, firstPrompt, providerId, modelId)
                   }
+                  onSessionModelChanged={(updated) => {
+                    setSessionsByWorkspace((previous) => ({
+                      ...previous,
+                      [updated.workspaceId]: (previous[updated.workspaceId] ?? []).map(
+                        (item) => item.id === updated.id ? updated : item,
+                      ),
+                    }));
+                  }}
                   onSessionTitleUpdated={(workspaceId, sessionId, title) => {
                     setSessionsByWorkspace((prev) => {
                       const list = prev[workspaceId];

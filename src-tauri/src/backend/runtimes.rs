@@ -17,9 +17,10 @@ use super::{
     terminal::TerminalLaunch,
 };
 
-const KINDS: [RuntimeKind; 5] = [
+const KINDS: [RuntimeKind; 6] = [
     RuntimeKind::Codex,
     RuntimeKind::Claude,
+    RuntimeKind::Gemini,
     RuntimeKind::Antigravity,
     RuntimeKind::Copilot,
     RuntimeKind::OpenCode,
@@ -40,6 +41,7 @@ pub(super) struct RuntimeInfo {
     pub executable: &'static str,
     pub available: bool,
     pub source: Option<Source>,
+    pub needs_adapter: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +57,12 @@ pub(super) struct RuntimeProbe {
 
 pub(super) fn inventory(store: &Store) -> Vec<RuntimeInfo> {
     KINDS.into_iter().map(|kind| info(store, kind)).collect()
+}
+
+pub(super) fn models(store: &Store, kind: RuntimeKind) -> Result<Vec<agents::RuntimeModel>> {
+    let root = setup_directory(store)?;
+    let mut process = command(store, kind, &root)?;
+    agents::runtime_models(kind, &root, &mut process)
 }
 
 pub(super) fn probe(store: &Store, kind: RuntimeKind) -> Result<RuntimeProbe> {
@@ -124,7 +132,7 @@ pub(super) fn install(store: &Store, kind: RuntimeKind) -> Result<RuntimeInfo> {
     }
     let stage = root.join(format!("install-{}-{}", kind.program(), Uuid::new_v4()));
     fs::create_dir(&stage)?;
-    let _temporary = InstallDirectory(stage.clone());
+    let mut temporary = InstallDirectory(Some(stage.clone()));
     fs::write(
         stage.join("package.json"),
         serde_json::to_vec(&package_manifest(kind))?,
@@ -141,13 +149,32 @@ pub(super) fn install(store: &Store, kind: RuntimeKind) -> Result<RuntimeInfo> {
             "Runtime installation failed. Check Bun and access to the package registry.".into(),
         ));
     }
-    let binary = managed_binary(&stage, kind.program()).ok_or(Error::Unavailable(
+    if kind == RuntimeKind::OpenCode {
+        // OpenCode ships platform binaries as optional dependencies. Run only
+        // its own launcher setup, after installing with lifecycle scripts disabled.
+        let package = stage.join("node_modules").join("@opencode").join("cli");
+        let mut bun = process::command("bun", &package)?;
+        let output = process::output(bun.args(["run", "postinstall"]), "OpenCode setup", 4096)?;
+        if output.code != Some(0) || output.truncated {
+            return Err(Error::Runtime(
+                "OpenCode could not prepare its platform binary.".into(),
+            ));
+        }
+    }
+    managed_binary(&stage, kind.program()).ok_or(Error::Unavailable(
         "The official package did not install a runnable runtime for this platform.".into(),
     ))?;
-    let mut command = process::at(&binary, &stage);
-    bind_claude_cli(&mut command, kind, managed_binary(&stage, "claude"));
-    agents::probe_runtime(kind, &mut command)?;
+    // Windows can keep a runtime's executable or working directory open after
+    // a shim exits. Publish the package before launching its handshake.
     fs::rename(&stage, &destination)?;
+    temporary.0 = Some(destination.clone());
+    let binary = managed_binary(&destination, kind.program()).ok_or(Error::Unavailable(
+        "The installed runtime binary could not be found.".into(),
+    ))?;
+    let mut command = process::at(&binary, &root);
+    bind_claude_cli(&mut command, kind, claude_cli(store));
+    agents::probe_runtime(kind, &mut command)?;
+    temporary.0 = None;
     Ok(info(store, kind))
 }
 
@@ -195,6 +222,9 @@ fn info(store: &Store, kind: RuntimeKind) -> RuntimeInfo {
         executable: kind.program(),
         available: source.is_some(),
         source,
+        needs_adapter: kind == RuntimeKind::Claude
+            && source.is_none()
+            && claude_cli(store).is_some(),
     }
 }
 
@@ -204,18 +234,36 @@ fn resolve(store: &Store, kind: RuntimeKind) -> Option<(PathBuf, Source)> {
         kind.program(),
     )
     .map(|path| (path, Source::Managed))
+    .or_else(|| {
+        (kind == RuntimeKind::OpenCode)
+            .then(|| process::executable("opencode2"))
+            .flatten()
+            .map(|path| (path, Source::Path))
+    })
     .or_else(|| process::executable(kind.program()).map(|path| (path, Source::Path)))
     .or_else(|| {
-        (kind == RuntimeKind::Antigravity)
-            .then(antigravity_install)
-            .flatten()
-            .map(|path| (path, Source::LocalInstall))
+        let path = match kind {
+            RuntimeKind::Antigravity => antigravity_install(),
+            RuntimeKind::OpenCode => {
+                let home = std::env::home_dir()?;
+                [
+                    home.join(".opencode").join("bin"),
+                    home.join(".bun").join("bin"),
+                ]
+                .iter()
+                .find_map(|path| process::executable_in(path, "opencode"))
+            }
+            _ => None,
+        };
+        path.map(|path| (path, Source::LocalInstall))
     })
 }
 
 fn antigravity_install() -> Option<PathBuf> {
     #[cfg(windows)]
-    let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy").join("bin");
+    let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("agy")
+        .join("bin");
     #[cfg(unix)]
     let directory = std::env::home_dir()?.join(".local").join("bin");
     directory
@@ -225,18 +273,33 @@ fn antigravity_install() -> Option<PathBuf> {
 }
 
 fn managed_binary(directory: &Path, program: &str) -> Option<PathBuf> {
+    if program == RuntimeKind::OpenCode.program() {
+        let bin = directory
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin");
+        if let Some(binary) = process::executable_in(&bin, program) {
+            return Some(binary);
+        }
+    }
     process::executable_in(&directory.join("node_modules").join(".bin"), program)
 }
 
 fn claude_cli(store: &Store) -> Option<PathBuf> {
-    managed_binary(
-        &store
-            .directory()
-            .join("runtimes")
-            .join(RuntimeKind::Claude.program()),
-        "claude",
-    )
-    .or_else(|| process::executable("claude"))
+    process::executable("claude")
+        .or_else(|| {
+            process::executable_in(&std::env::home_dir()?.join(".local").join("bin"), "claude")
+        })
+        .or_else(|| {
+            managed_binary(
+                &store
+                    .directory()
+                    .join("runtimes")
+                    .join(RuntimeKind::Claude.program()),
+                "claude",
+            )
+        })
 }
 
 fn bind_claude_cli(command: &mut Command, kind: RuntimeKind, claude: Option<PathBuf>) {
@@ -307,11 +370,13 @@ fn package_manifest(kind: RuntimeKind) -> Value {
     json!({"name":"ela-managed-runtime","private":true,"dependencies":packages})
 }
 
-struct InstallDirectory(PathBuf);
+struct InstallDirectory(Option<PathBuf>);
 
 impl Drop for InstallDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -319,6 +384,19 @@ impl Drop for InstallDirectory {
 mod tests {
     use super::*;
     use crate::backend::tests::TestDirectory;
+
+    #[test]
+    #[ignore = "downloads the official runtime packages"]
+    fn installs_and_probes_managed_runtimes() {
+        let temp = TestDirectory::new();
+        let claude = temp.store();
+        assert!(install(&claude, RuntimeKind::Claude).unwrap().available);
+        assert!(!models(&claude, RuntimeKind::Claude).unwrap().is_empty());
+
+        let opencode = temp.store();
+        assert!(install(&opencode, RuntimeKind::OpenCode).unwrap().available);
+        assert!(!agents::catalog(&opencode, &temp.0).unwrap().is_empty());
+    }
 
     #[test]
     #[ignore = "requires Gemini CLI on PATH"]

@@ -30,7 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -75,6 +75,8 @@ export interface PromptAttachment {
 
 export interface PromptModel {
   name: string;
+  label?: string;
+  icon?: ReactNode;
   /** One line under the name in the menu. */
   description?: string;
   /**
@@ -95,6 +97,9 @@ export interface PromptToggleOption {
 
 interface AIPromptProps {
   models?: PromptModel[];
+  modelValue?: string;
+  onModelChange?: (model: string) => void;
+  providerPicker?: ReactNode;
   /** Name of the model selected at first. */
   defaultModel?: string;
   placeholder?: string;
@@ -132,6 +137,8 @@ interface AIPromptProps {
   onAttach?: (files: FileList | File[]) => void;
   /** External responding flag (e.g. when Retry starts a turn outside the composer). */
   responding?: boolean;
+  initialText?: string;
+  onTextChange?: (text: string) => void;
   /** Optional external draft injected into the textarea (e.g. when reverting a message). */
   draft?: { text: string; key: number } | null;
   className?: string;
@@ -715,25 +722,26 @@ function ModelMenu({
   selected: string;
   onSelect: (model: PromptModel) => void;
 }) {
+  const current = models.find((model) => model.name === selected);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button className={cn(ghostButton, "group pr-2")} type="button">
+        <button aria-label="Model" className={cn(ghostButton, "group min-w-0 pr-2")} type="button">
           <span className="flex items-center [&_svg]:size-3.5">
-            {getModelIcon(selected)}
+            {current?.icon ?? getModelIcon(selected)}
           </span>
           {/* Only the name swaps; the chevron stays put. */}
-          <span className="relative inline-grid">
+          <span className="relative inline-grid min-w-0 max-w-36">
             <AnimatePresence initial={false} mode="popLayout">
               <motion.span
                 animate={{ opacity: 1, filter: "blur(0px)" }}
-                className="col-start-1 row-start-1 whitespace-nowrap font-medium"
+                className="col-start-1 row-start-1 truncate font-medium"
                 exit={{ opacity: 0, filter: "blur(2px)" }}
                 initial={{ opacity: 0, filter: "blur(2px)" }}
                 key={selected}
                 transition={{ duration: 0.15, ease: EASE_OUT }}
               >
-                {selected}
+                {current?.label ?? selected}
               </motion.span>
             </AnimatePresence>
           </span>
@@ -747,7 +755,7 @@ function ModelMenu({
           grows out of its trigger. */}
       <DropdownMenuContent
         align="start"
-        className={cn(menuPanel, "w-72")}
+        className={cn(menuPanel, "max-h-72 w-72 overflow-y-auto")}
         side="top"
         sideOffset={8}
       >
@@ -761,11 +769,11 @@ function ModelMenu({
             onSelect={() => onSelect(model)}
           >
             <span className="flex size-4 shrink-0 items-center justify-center [&_svg]:size-3.5">
-              {getModelIcon(model.name)}
+              {model.icon ?? getModelIcon(model.name)}
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-xs text-foreground">
-                {model.name}
+                {model.label ?? model.name}
               </span>
               {model.description && (
                 <span className="block truncate text-[11px] text-muted-foreground">
@@ -861,6 +869,9 @@ function EffortMenu({
 
 export default function AI_Prompt({
   models = DEFAULT_MODELS,
+  modelValue,
+  onModelChange,
+  providerPicker,
   defaultModel = "Claude Opus 5.5",
   placeholder = "Ask anything…",
   headerText = "Claude Fable 5.1 is free this weekend",
@@ -873,10 +884,16 @@ export default function AI_Prompt({
   slashMenu = false,
   toggles = [],
   responding: respondingProp,
+  initialText = "",
+  onTextChange,
   draft,
   className,
 }: AIPromptProps) {
-  const [value, setValue] = useState("");
+  const [value, setValue] = useState(initialText);
+  const updateText = useCallback((text: string) => {
+    setValue(text);
+    onTextChange?.(text);
+  }, [onTextChange]);
   const [command, setCommand] = useState<PromptCommand | null>(null);
   const [activeSubCommandId, setActiveSubCommandId] = useState<string | null>(
     null
@@ -904,11 +921,11 @@ export default function AI_Prompt({
       ? defaultModel
       : (models[0]?.name ?? defaultModel)
   );
-  const selectedModel = models.some((model) => model.name === preferredModel)
+  const selectedModel = modelValue ?? (models.some((model) => model.name === preferredModel)
     ? preferredModel
     : models.some((model) => model.name === defaultModel)
       ? defaultModel
-      : (models[0]?.name ?? defaultModel);
+      : (models[0]?.name ?? defaultModel));
   const currentModel = models.find((m) => m.name === selectedModel);
   const [effort, setEffort] = useState(() => startEffort(currentModel));
   const textareaId = useId();
@@ -921,7 +938,7 @@ export default function AI_Prompt({
       return;
     }
     lastDraftKeyRef.current = draft.key;
-    setValue(draft.text);
+    updateText(draft.text);
     setCommand(null);
     setActiveSubCommandId(null);
     setMenuDismissed(true);
@@ -931,11 +948,12 @@ export default function AI_Prompt({
       el?.focus();
       el?.setSelectionRange(draft.text.length, draft.text.length);
     });
-  }, [draft, adjustHeight, textareaRef]);
+  }, [draft, adjustHeight, textareaRef, updateText]);
 
   const pickModel = (next: PromptModel) => {
     setEffort(carryEffort(currentModel, next, effort));
     setSelectedModel(next.name);
+    onModelChange?.(next.name);
   };
 
   const addFiles = (files: FileList | File[]) => {
@@ -992,7 +1010,7 @@ export default function AI_Prompt({
     }
     setCommand(picked);
     setActiveSubCommandId(null);
-    setValue("");
+    updateText("");
     setMenuIndex(0);
     adjustHeight(true);
     textareaRef.current?.focus();
@@ -1001,7 +1019,7 @@ export default function AI_Prompt({
   const pickSubOption = (option: PromptSubOption) => {
     option.onSelect();
     setActiveSubCommandId(null);
-    setValue("");
+    updateText("");
     setMenuIndex(0);
     setMenuDismissed(false);
     adjustHeight(true);
@@ -1021,7 +1039,7 @@ export default function AI_Prompt({
     const files = attachments.map((a) => a.file);
     const sentCommand = command;
     lastSentRef.current = value;
-    setValue("");
+    updateText("");
     setAttachments([]);
     setCommand(null);
     setActiveSubCommandId(null);
@@ -1085,7 +1103,7 @@ export default function AI_Prompt({
 
   // ↑ in an empty prompt brings the last message back to edit.
   const recallLast = () => {
-    setValue(lastSentRef.current);
+    updateText(lastSentRef.current);
     // After React writes the value: grow to fit, caret at the end.
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -1267,7 +1285,7 @@ export default function AI_Prompt({
               setActiveSubCommandId(null);
             }}
             onChange={(e) => {
-              setValue(e.target.value);
+              updateText(e.target.value);
               setActiveSubCommandId(null);
               setMenuDismissed(false);
               setMenuIndex(0);
@@ -1390,6 +1408,7 @@ export default function AI_Prompt({
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
+            {providerPicker}
             <ModelMenu
               models={models}
               onSelect={pickModel}

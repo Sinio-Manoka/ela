@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { AgentRuntime } from "./agents";
 
 export type ProviderKind = "openAi" | "anthropic" | "google" | "ollama" | "openAiCompatible" | "openCodeCatalog";
 
@@ -16,6 +17,17 @@ export interface Provider extends ProviderSettings {
 export interface ProviderCatalog {
   selectedProviderId: string | null;
   providers: Provider[];
+  defaultAgent?: AgentDefault | null;
+}
+
+export interface AgentDefault {
+  runtime: AgentRuntime;
+  providerId: string | null;
+  modelId: string | null;
+}
+
+export function setDefaultAgent(selection: AgentDefault) {
+  return invoke<void>("set_default_agent", { selection });
 }
 
 export interface ProviderModel {
@@ -32,8 +44,8 @@ export function listProviders() {
   return invoke<ProviderCatalog>("list_providers");
 }
 
-export function saveProvider(settings: ProviderSettings, id: string | null = null) {
-  return invoke<Provider>("save_provider", { id, settings });
+export function saveProvider(settings: ProviderSettings, id: string | null, key: string | null) {
+  return invoke<Provider>("save_provider", { id, settings, key });
 }
 
 export function selectProvider(id: string | null) {

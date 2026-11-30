@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 use super::{Backend, Result, run};
 use crate::backend::{
+    agents::RuntimeModel,
     git::{self, Branch, BranchEdit, Change, Commit, Worktree},
     runtimes::{self, RuntimeInfo, RuntimeProbe},
     sessions::{self, RuntimeKind, SearchResults, Session},
@@ -13,6 +14,17 @@ use crate::backend::{
 #[tauri::command]
 pub(super) async fn runtime_inventory(backend: State<'_, Backend>) -> Result<Vec<RuntimeInfo>> {
     run(backend, |backend| Ok(runtimes::inventory(&backend.store))).await
+}
+
+#[tauri::command]
+pub(super) async fn list_runtime_models(
+    backend: State<'_, Backend>,
+    kind: RuntimeKind,
+) -> Result<Vec<RuntimeModel>> {
+    run(backend, move |backend| {
+        runtimes::models(&backend.store, kind)
+    })
+    .await
 }
 
 #[tauri::command]

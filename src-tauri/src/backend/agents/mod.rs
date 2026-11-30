@@ -25,7 +25,8 @@ use super::{
     providers::ProviderService,
     runtimes,
     sessions::{
-        self, ApprovalRecord, Journal, Message, MessageRole, RuntimeKind, TraceEntry, TurnStatus,
+        self, ApprovalRecord, Journal, Message, MessageRole, PlanStep, RuntimeKind, TraceEntry,
+        TurnStatus,
     },
     store::Store,
     workspaces,
@@ -33,7 +34,7 @@ use super::{
 
 use approval::Approval;
 pub(super) use approval::Decision;
-pub(super) use opencode::{CatalogModel, catalog};
+pub(super) use opencode::{CatalogModel, catalog, test_connection};
 
 pub(super) fn probe_runtime(
     kind: RuntimeKind,
@@ -57,11 +58,21 @@ pub(super) fn probe_runtime(
     };
     Ok((capabilities, signed_in))
 }
+pub(super) use protocol::RuntimeModel;
 use protocol::{Driver, LiveTurn};
+
+pub(super) fn runtime_models(
+    kind: RuntimeKind,
+    root: &Path,
+    command: &mut std::process::Command,
+) -> Result<Vec<RuntimeModel>> {
+    Driver::open(kind, command, None)?.models(root)
+}
 
 const MAX_PROMPT: usize = 1024 * 1024;
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,13 +160,19 @@ impl Agents {
         prompt: Prompt,
         emit: impl Fn(AgentEvent) -> bool,
     ) -> Result<TurnStatus> {
-        self.run(store, id, prompt, emit, |runtime, root, provider_id| {
-            let binding = provider_id
-                .map(|id| providers.bind(id, runtime))
-                .transpose()?;
-            let mut command = runtimes::command(store, runtime, root)?;
-            Driver::open(runtime, &mut command, binding)
-        })
+        self.run(
+            store,
+            id,
+            prompt,
+            emit,
+            |runtime, root, provider_id, model_id| {
+                let binding = provider_id
+                    .map(|id| providers.bind(id, runtime, model_id))
+                    .transpose()?;
+                let mut command = runtimes::command(store, runtime, root)?;
+                Driver::open(runtime, &mut command, binding)
+            },
+        )
     }
 
     fn run(
@@ -164,7 +181,7 @@ impl Agents {
         id: Uuid,
         prompt: Prompt,
         emit: impl Fn(AgentEvent) -> bool,
-        spawn: impl FnOnce(RuntimeKind, &Path, Option<Uuid>) -> Result<Driver>,
+        spawn: impl FnOnce(RuntimeKind, &Path, Option<Uuid>, Option<&str>) -> Result<Driver>,
     ) -> Result<TurnStatus> {
         if prompt.text.trim().is_empty() || prompt.text.len() > MAX_PROMPT {
             return Err(Error::InvalidInput(
@@ -180,6 +197,7 @@ impl Agents {
                 "Restore this session before sending a prompt.",
             ));
         }
+        journal.recover_before_prompt()?;
         let root = workspaces::root(store, session.workspace_id)?;
         let input = with_context(store, session.workspace_id, &prompt)?;
         let turn_id = Uuid::new_v4();
@@ -207,16 +225,30 @@ impl Agents {
             text: String::new(),
             trace: Vec::new(),
             needs_separator: false,
+            journal: &journal,
+            last_saved: None,
+            progress_changed: true,
             emit: &emit,
         };
+        output.save_progress(false);
         let result = (|| {
             let mode = permissions::get(
                 store,
                 permissions::PermissionScope::Session { session_id: id },
             )?
             .effective_mode;
-            let driver = spawn(session.runtime, &root, session.provider_id)?;
-            let remote_id = driver.connect(&root, session.runtime_session_id.as_deref(), mode)?;
+            let driver = spawn(
+                session.runtime,
+                &root,
+                session.provider_id,
+                session.model_id.as_deref(),
+            )?;
+            let remote_id = driver.connect(
+                &root,
+                session.runtime_session_id.as_deref(),
+                mode,
+                session.model_id.as_deref(),
+            )?;
             sessions::mark_used(store, id, Some(&remote_id))?;
             if active.control.cancelled.load(Ordering::Relaxed) {
                 return Ok(TurnStatus::Cancelled);
@@ -247,6 +279,9 @@ impl Agents {
             status: Some(status),
             trace: output.trace,
         })?;
+        if let Err(error) = journal.clear_progress() {
+            tracing::warn!(?error, "Could not clear saved turn progress");
+        }
         emit(AgentEvent::Finished { turn_id, status });
         if status == TurnStatus::Cancelled {
             Ok(status)
@@ -339,16 +374,43 @@ struct TurnOutput<'a> {
     text: String,
     trace: Vec<TraceEntry>,
     needs_separator: bool,
+    journal: &'a Journal,
+    last_saved: Option<Instant>,
+    progress_changed: bool,
     emit: &'a dyn Fn(AgentEvent) -> bool,
 }
 
 impl TurnOutput<'_> {
+    fn save_progress(&mut self, force: bool) {
+        if !self.progress_changed
+            || (!force
+                && self
+                    .last_saved
+                    .is_some_and(|last| last.elapsed() < PROGRESS_INTERVAL))
+        {
+            return;
+        }
+        self.last_saved = Some(Instant::now());
+        match self.journal.save_progress(&Message {
+            turn_id: self.turn_id,
+            role: MessageRole::Assistant,
+            text: self.text.clone(),
+            at: sessions::now(),
+            status: None,
+            trace: self.trace.clone(),
+        }) {
+            Ok(()) => self.progress_changed = false,
+            Err(error) => tracing::warn!(?error, "Could not save turn progress"),
+        }
+    }
+
     fn record_approval(
         &mut self,
         approval: &Approval,
         decision: Decision,
         automatic: bool,
     ) -> ApprovalRecord {
+        self.close_pending_approval(approval.public_id);
         let request = approval.permission_request();
         let title = match request.tool {
             permissions::ToolCategory::Command => "Run a command",
@@ -370,7 +432,53 @@ impl TurnOutput<'_> {
         self.trace.push(TraceEntry::Approval {
             record: record.clone(),
         });
+        self.progress_changed = true;
         record
+    }
+
+    fn record_pending_approval(&mut self, approval: &Approval) {
+        self.trace.push(TraceEntry::PendingApproval {
+            id: approval.public_id,
+            target: approval.permission_request().targets.join("\n"),
+        });
+        self.progress_changed = true;
+    }
+
+    fn close_pending_approval(&mut self, id: Uuid) {
+        self.trace.retain(|entry| !matches!(entry, TraceEntry::PendingApproval { id: pending, .. } if *pending == id));
+        self.progress_changed = true;
+    }
+
+    fn record_plan(&mut self, method: &str, params: &Value) {
+        let entries = match method {
+            "turn/plan/updated" => params["plan"].as_array(),
+            "session/update" if params["update"]["sessionUpdate"] == "plan" => {
+                params["update"]["entries"].as_array()
+            }
+            _ => None,
+        };
+        let Some(entries) = entries else { return };
+        let steps = entries
+            .iter()
+            .filter_map(|entry| {
+                let label = entry["step"]
+                    .as_str()
+                    .or_else(|| entry["content"].as_str())?;
+                let status = match entry["status"].as_str() {
+                    Some("completed") => "done",
+                    Some("inProgress" | "in_progress") => "running",
+                    _ => "pending",
+                };
+                Some(PlanStep {
+                    label: label.into(),
+                    status: status.into(),
+                })
+            })
+            .collect();
+        self.trace
+            .retain(|entry| !matches!(entry, TraceEntry::Plan { .. }));
+        self.trace.push(TraceEntry::Plan { steps });
+        self.progress_changed = true;
     }
 
     fn mark_tool_boundary(&mut self) {
@@ -383,6 +491,7 @@ impl TurnOutput<'_> {
         let Some(entry) = parse_tool_trace(method, params) else {
             return;
         };
+        self.progress_changed = true;
         if let TraceEntry::Tool {
             ref id,
             ref running,
@@ -418,9 +527,11 @@ impl TurnOutput<'_> {
     }
 
     fn finalize_tools(&mut self, status: TurnStatus) {
+        self.trace
+            .retain(|entry| !matches!(entry, TraceEntry::PendingApproval { .. }));
         let fallback = match status {
             TurnStatus::Completed => "output-available",
-            TurnStatus::Cancelled | TurnStatus::Failed => "output-error",
+            TurnStatus::Cancelled | TurnStatus::Failed | TurnStatus::Interrupted => "output-error",
         };
         for entry in &mut self.trace {
             if let TraceEntry::Tool { state, .. } = entry {
@@ -450,6 +561,7 @@ impl TurnOutput<'_> {
         self.text.push_str(separator);
         self.text.push_str(text);
         if !text.is_empty() {
+            self.progress_changed = true;
             if let Some(TraceEntry::Text { text: last }) = self.trace.last_mut() {
                 last.push_str(text);
             } else {
@@ -596,11 +708,13 @@ fn drive(
     let mut acp_completion = None;
     let mut interrupt = None;
     loop {
+        output.save_progress(false);
         if control.cancelled.load(Ordering::Relaxed) {
             if interrupt.is_none() {
                 let cancelled_at = Instant::now();
                 for (_, approval) in approvals.drain() {
                     approval.reply(&driver.rpc, None)?;
+                    output.close_pending_approval(approval.public_id);
                     close_approval(control, output, approval.public_id, None);
                 }
                 driver.interrupt(turn)?;
@@ -685,6 +799,8 @@ fn drive(
                                     decision: None,
                                 },
                             );
+                            output.record_pending_approval(&approval);
+                            output.save_progress(true);
                             let shown = (output.emit)(AgentEvent::Approval {
                                 turn_id: output.turn_id,
                                 approval_id: id,
@@ -707,6 +823,7 @@ fn drive(
                 .find_map(|(id, entry)| entry.matches(&params["requestId"]).then_some(*id))
             {
                 approvals.remove(&id);
+                output.close_pending_approval(id);
                 close_approval(control, output, id, None);
             }
         } else if method == "turn/completed" && driver.kind == RuntimeKind::Codex {
@@ -744,6 +861,7 @@ fn drive(
                 control.cancelled.store(true, Ordering::Relaxed);
             }
         } else if reviewable_update(method, params) {
+            output.record_plan(method, params);
             let item = &params["item"];
             if driver.kind == RuntimeKind::Codex
                 && item["type"] == "fileChange"
@@ -829,6 +947,7 @@ fn respond_to_approvals(
         if let Some(approval) = approvals.remove(&id) {
             approval.reply(&driver.rpc, Some(decision))?;
             let record = output.record_approval(&approval, decision, false);
+            output.save_progress(true);
             close_approval(control, output, id, Some(record));
         }
     }

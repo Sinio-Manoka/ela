@@ -21,9 +21,30 @@ pub(super) async fn create_session(
     runtime: RuntimeKind,
     title: String,
     provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
+    run(backend, move |backend| match model_id {
+        None => sessions::create(&backend.store, workspace_id, runtime, title, provider_id),
+        Some(model_id) => sessions::create_with_model(
+            &backend.store,
+            workspace_id,
+            runtime,
+            title,
+            provider_id,
+            Some(model_id),
+        ),
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn set_session_model(
+    backend: State<'_, Backend>,
+    id: Uuid,
+    model_id: Option<String>,
 ) -> Result<Session> {
     run(backend, move |backend| {
-        sessions::create(&backend.store, workspace_id, runtime, title, provider_id)
+        sessions::set_model(&backend.store, id, model_id)
     })
     .await
 }

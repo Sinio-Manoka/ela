@@ -6,12 +6,12 @@ export type AgentRuntime = "codex" | "claude" | "gemini" | "antigravity" | "copi
 export const agentRuntimeLabels: Record<AgentRuntime, string> = {
   codex: "Codex",
   claude: "Claude",
-  gemini: "Gemini CLI (legacy)",
+  gemini: "Gemini CLI",
   antigravity: "Google Antigravity",
   copilot: "GitHub Copilot",
   openCode: "OpenCode",
 };
-export type TurnStatus = "completed" | "cancelled" | "failed";
+export type TurnStatus = "completed" | "cancelled" | "failed" | "interrupted";
 export type ApprovalDecision = "allowOnce" | "deny";
 
 export interface RuntimeInfo {
@@ -19,6 +19,14 @@ export interface RuntimeInfo {
   executable: string;
   available: boolean;
   source: "managed" | "path" | "localInstall" | null;
+  needsAdapter?: boolean;
+}
+
+export interface RuntimeModel {
+  id: string;
+  name: string;
+  description: string | null;
+  isDefault: boolean;
 }
 
 export interface RuntimeProbe {
@@ -35,6 +43,7 @@ export interface Session {
   workspaceId: string;
   runtime: AgentRuntime;
   providerId?: string;
+  modelId?: string;
   title: string;
   createdAt: number;
   lastUsedAt: number;
@@ -53,6 +62,8 @@ export interface ApprovalRecord {
 export type MessageTraceEntry =
   | { type: "text"; text: string }
   | { type: "approval"; record: ApprovalRecord }
+  | { type: "plan"; steps: { label: string; status: "done" | "running" | "pending" }[] }
+  | { type: "pendingApproval"; id: string; target: string }
   | {
       type: "tool";
       id: string;
@@ -110,6 +121,10 @@ export function runtimeInventory() {
   return invoke<RuntimeInfo[]>("runtime_inventory");
 }
 
+export function listRuntimeModels(kind: AgentRuntime) {
+  return invoke<RuntimeModel[]>("list_runtime_models", { kind });
+}
+
 export function probeRuntime(kind: AgentRuntime) {
   return invoke<RuntimeProbe>("probe_runtime", { kind });
 }
@@ -122,8 +137,12 @@ export function startRuntimeSignIn(kind: AgentRuntime, cols: number, rows: numbe
   return invoke<string>("start_runtime_sign_in", { kind, cols, rows, events: new Channel(onEvent) });
 }
 
-export function createSession(workspaceId: string, runtime: AgentRuntime, title: string, providerId: string | null = null) {
-  return invoke<Session>("create_session", { workspaceId, runtime, title, providerId });
+export function createSession(workspaceId: string, runtime: AgentRuntime, title: string, providerId: string | null = null, modelId: string | null = null) {
+  return invoke<Session>("create_session", { workspaceId, runtime, title, providerId, modelId });
+}
+
+export function setSessionModel(id: string, modelId: string | null) {
+  return invoke<Session>("set_session_model", { id, modelId });
 }
 
 export function listSessions(workspaceId: string, includeArchived = false) {

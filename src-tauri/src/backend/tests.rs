@@ -11,7 +11,8 @@ use super::{
     credentials::CredentialVault,
     error::{Error, Result},
     memory::{self, Edit, Graph, Node, NodeKind, Scope},
-    providers::{ProviderKind, ProviderService, ProviderSettings},
+    providers::{AgentDefault, ProviderKind, ProviderService, ProviderSettings},
+    sessions::{self, RuntimeKind},
     store::Store,
     workspaces,
 };
@@ -248,6 +249,44 @@ fn provider_profiles_persist_without_api_keys() {
     assert!(state.selected_provider_id.is_none());
     assert!(state.providers.is_empty());
     assert!(!vault.has_key(provider.id).unwrap());
+}
+
+#[test]
+fn default_agent_and_chat_model_survive_reopening_the_store() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let service = ProviderService::with_vault(store.clone(), Arc::new(FakeVault::default()));
+    service
+        .set_default_agent(AgentDefault {
+            runtime: RuntimeKind::Codex,
+            model_id: Some("native-model".into()),
+            provider_id: None,
+        })
+        .unwrap();
+    let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+    let session = sessions::create_with_model(
+        &store,
+        workspace.id,
+        RuntimeKind::Codex,
+        "Test chat".into(),
+        None,
+        Some("native-model".into()),
+    )
+    .unwrap();
+    sessions::set_model(&store, session.id, Some("chat-model".into())).unwrap();
+
+    let reopened = temp.store();
+    let service = ProviderService::with_vault(reopened.clone(), Arc::new(FakeVault::default()));
+    let default = service.list().unwrap().default_agent.unwrap();
+    assert_eq!(default.runtime, RuntimeKind::Codex);
+    assert_eq!(default.model_id.as_deref(), Some("native-model"));
+    assert_eq!(
+        sessions::get(&reopened, session.id)
+            .unwrap()
+            .model_id
+            .as_deref(),
+        Some("chat-model")
+    );
 }
 
 #[test]

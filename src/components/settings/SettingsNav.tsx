@@ -52,7 +52,7 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
     id: "runtimes",
     label: "Runtimes",
     description:
-      "Probe, install, and sign in to local agent runtimes (Codex, Claude, OpenCode).",
+      "Detect, install, and connect local agents such as Codex, Claude Code, and OpenCode.",
     icon: Cpu,
   },
   {

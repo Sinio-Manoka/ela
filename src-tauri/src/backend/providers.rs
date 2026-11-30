@@ -43,6 +43,16 @@ pub(super) struct Provider {
 pub(super) struct ProviderState {
     pub selected_provider_id: Option<Uuid>,
     pub providers: Vec<Provider>,
+    #[serde(default)]
+    pub default_agent: Option<AgentDefault>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentDefault {
+    pub runtime: RuntimeKind,
+    pub provider_id: Option<Uuid>,
+    pub model_id: Option<String>,
 }
 
 impl ProviderState {
@@ -83,7 +93,19 @@ impl ProviderService {
     }
 
     pub fn save(&self, id: Option<Uuid>, settings: ProviderSettings) -> Result<Provider> {
+        self.save_with_key(id, settings, None)
+    }
+
+    pub fn save_with_key(
+        &self,
+        id: Option<Uuid>,
+        settings: ProviderSettings,
+        key: Option<&str>,
+    ) -> Result<Provider> {
         let settings = settings.validate()?;
+        if let Some(key) = key {
+            validate_key(key, settings.endpoint()?.as_ref())?;
+        }
         self.store.update(|data| {
             let state = &mut data.providers;
             let provider = if let Some(id) = id {
@@ -97,6 +119,9 @@ impl ProviderService {
                         "Clear the saved API key before changing the provider or endpoint.",
                     ));
                 }
+                if let Some(key) = key {
+                    self.vault.store_key(id, key)?;
+                }
                 profile.settings = settings;
                 profile.clone()
             } else {
@@ -104,11 +129,30 @@ impl ProviderService {
                     id: Uuid::new_v4(),
                     settings,
                 };
+                if let Some(key) = key {
+                    self.vault.store_key(profile.id, key)?;
+                }
                 state.providers.push(profile.clone());
                 profile
             };
             Ok(provider)
         })
+    }
+
+    pub fn verify_and_save(
+        &self,
+        id: Option<Uuid>,
+        settings: ProviderSettings,
+        key: Option<&str>,
+        verify: impl FnOnce(ProviderBinding) -> Result<()>,
+    ) -> Result<Provider> {
+        let key = key.map(str::trim).filter(|key| !key.is_empty());
+        let binding = self.draft_binding(id, settings.clone(), key.map(str::to_owned))?;
+        verify(binding)?;
+        match key {
+            Some(key) => self.save_with_key(id, settings, Some(key)),
+            None => self.save(id, settings),
+        }
     }
 
     pub fn select(&self, id: Option<Uuid>) -> Result<()> {
@@ -117,6 +161,24 @@ impl ProviderService {
                 data.providers.index_of(id)?;
             }
             data.providers.selected_provider_id = id;
+            data.providers.default_agent = None;
+            Ok(())
+        })
+    }
+
+    pub fn set_default_agent(&self, mut selection: AgentDefault) -> Result<()> {
+        selection.model_id = validate_model_id(selection.model_id)?;
+        self.store.update(|data| {
+            if let Some(id) = selection.provider_id {
+                data.providers
+                    .get(id)?
+                    .settings
+                    .kind
+                    .ensure_runtime(selection.runtime)?;
+                selection.model_id = None;
+            }
+            data.providers.selected_provider_id = selection.provider_id;
+            data.providers.default_agent = Some(selection);
             Ok(())
         })
     }
@@ -129,6 +191,13 @@ impl ProviderService {
             state.providers.remove(index);
             if state.selected_provider_id == Some(id) {
                 state.selected_provider_id = None;
+            }
+            if state
+                .default_agent
+                .as_ref()
+                .is_some_and(|selection| selection.provider_id == Some(id))
+            {
+                state.default_agent = None;
             }
             Ok(())
         })
@@ -156,10 +225,18 @@ impl ProviderService {
         })
     }
 
-    pub fn bind(&self, id: Uuid, runtime: RuntimeKind) -> Result<ProviderBinding> {
+    pub fn bind(
+        &self,
+        id: Uuid,
+        runtime: RuntimeKind,
+        model: Option<&str>,
+    ) -> Result<ProviderBinding> {
         self.store.read(|data| {
-            let profile = data.providers.get(id)?.clone();
+            let mut profile = data.providers.get(id)?.clone();
             profile.settings.kind.ensure_runtime(runtime)?;
+            if let Some(model) = model {
+                profile.settings.model = profile.settings.chat_model(model)?;
+            }
             let endpoint = profile.settings.endpoint()?;
             let key = self.vault.load_key(id)?;
             if let Some(key) = &key {
@@ -168,6 +245,50 @@ impl ProviderService {
             Ok(ProviderBinding { profile, key })
         })
     }
+
+    pub fn draft_binding(
+        &self,
+        id: Option<Uuid>,
+        settings: ProviderSettings,
+        key: Option<String>,
+    ) -> Result<ProviderBinding> {
+        let settings = settings.validate()?;
+        let endpoint = settings.endpoint()?;
+        let saved_key = if let Some(id) = id {
+            self.store.read(|data| {
+                let saved = &data.providers.get(id)?.settings;
+                let key = self.vault.load_key(id)?;
+                if key.is_some() && (saved.kind != settings.kind || saved.endpoint()? != endpoint) {
+                    return Err(Error::Conflict(
+                        "Clear the saved API key before changing the provider or endpoint.",
+                    ));
+                }
+                Ok(key)
+            })?
+        } else {
+            None
+        };
+        let key = key
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .or(saved_key);
+        if let Some(key) = &key {
+            validate_key(key, endpoint.as_ref())?;
+        }
+        let profile = Provider {
+            id: id.unwrap_or_else(Uuid::new_v4),
+            settings,
+        };
+        Ok(ProviderBinding { profile, key })
+    }
+}
+
+pub(super) fn validate_model_id(value: Option<String>) -> Result<Option<String>> {
+    let Some(value) = value else { return Ok(None) };
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(Error::InvalidInput("Enter a valid model ID."));
+    }
+    Ok(Some(value))
 }
 
 impl ProviderKind {
@@ -182,8 +303,35 @@ impl ProviderKind {
 }
 
 impl ProviderSettings {
+    pub fn chat_model(&self, model: &str) -> Result<String> {
+        if self.kind != ProviderKind::OpenCodeCatalog {
+            return Err(Error::InvalidInput(
+                "This provider profile has a fixed model.",
+            ));
+        }
+        let (provider, _) = catalog_model(&self.model)?;
+        let (selected_provider, model) = canonical_catalog_model(model)?;
+        if selected_provider != provider {
+            return Err(Error::InvalidInput(
+                "Choose a model from the chat's API provider.",
+            ));
+        }
+        Ok(format!("{provider}/{model}"))
+    }
+
     pub fn endpoint(&self) -> Result<Option<Url>> {
-        let (default, version) = match self.kind {
+        let kind = if self.kind == ProviderKind::OpenCodeCatalog && self.base_url.is_none() {
+            match catalog_model(&self.model)?.0 {
+                "openai" => ProviderKind::OpenAi,
+                "anthropic" => ProviderKind::Anthropic,
+                "google" => ProviderKind::Google,
+                "ollama" => ProviderKind::Ollama,
+                _ => ProviderKind::OpenCodeCatalog,
+            }
+        } else {
+            self.kind
+        };
+        let (default, version) = match kind {
             ProviderKind::OpenAi => ("https://api.openai.com/v1", "/v1"),
             ProviderKind::Anthropic => ("https://api.anthropic.com/v1", "/v1"),
             ProviderKind::Google => (
@@ -225,7 +373,8 @@ impl ProviderSettings {
             ));
         }
         if self.kind == ProviderKind::OpenCodeCatalog {
-            catalog_model(&self.model)?;
+            let (provider, model) = canonical_catalog_model(&self.model)?;
+            self.model = format!("{provider}/{model}");
         }
         self.base_url = self
             .base_url
@@ -241,6 +390,16 @@ impl ProviderSettings {
         }
         Ok(self)
     }
+}
+
+pub(super) fn canonical_catalog_model(value: &str) -> Result<(&str, &str)> {
+    let (provider, model) = catalog_model(value)?;
+    // DeepSeek serves both retired Flash IDs through the active Flash model.
+    let model = match (provider, model) {
+        ("deepseek", "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp") => "deepseek-flash",
+        _ => model,
+    };
+    Ok((provider, model))
 }
 
 pub(super) fn catalog_model(value: &str) -> Result<(&str, &str)> {

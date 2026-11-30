@@ -1,5 +1,6 @@
-use std::{path::Path, process::Command, sync::mpsc};
+use std::{collections::HashSet, path::Path, process::Command, sync::mpsc};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{
@@ -23,6 +24,15 @@ pub(super) struct LiveTurn {
     pub remote_session: String,
     pub native_turn: Option<String>,
     pub acp_prompt: Option<Call>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::backend) struct RuntimeModel {
+    id: String,
+    name: String,
+    description: Option<String>,
+    is_default: bool,
 }
 
 impl Driver {
@@ -95,6 +105,7 @@ impl Driver {
         root: &Path,
         existing: Option<&str>,
         mode: PermissionMode,
+        model: Option<&str>,
     ) -> Result<String> {
         let init = self.initialize()?;
         if self.kind == RuntimeKind::Codex {
@@ -105,6 +116,9 @@ impl Driver {
                 "approvalsReviewer":"user",
                 "sandbox":"read-only"
             });
+            if let Some(model) = model {
+                params["model"] = json!(model);
+            }
             let method = if let Some(id) = existing {
                 params["threadId"] = json!(id);
                 params["excludeTurns"] = json!(true);
@@ -121,23 +135,18 @@ impl Driver {
                     "Codex did not confirm Ela's approval and sandbox settings.".into(),
                 ));
             }
+            if model.is_some_and(|model| response["model"] != model) {
+                return Err(Error::Runtime(
+                    "Codex did not select the requested model.".into(),
+                ));
+            }
             return required_id(
                 &response["thread"]["id"],
                 "The Codex thread ID was missing.",
             );
         }
 
-        let mut params = json!({"cwd":root, "mcpServers":[]});
-        if self.kind == RuntimeKind::Claude {
-            params["_meta"] = json!({"claudeCode":{"options":{
-                "allowDangerouslySkipPermissions":false,
-                "settingSources":[],
-                "strictMcpConfig":true,
-                "settings":{"permissions":{"ask":[
-                    "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"
-                ]}}
-            }}});
-        }
+        let mut params = self.acp_session_params(root);
         if let Some(id) = existing {
             params["sessionId"] = json!(id);
             let method = if init["agentCapabilities"]["sessionCapabilities"]["resume"].is_object() {
@@ -149,17 +158,75 @@ impl Driver {
                     "This ACP runtime cannot resume a saved session.".into(),
                 ));
             };
-            self.rpc.request(method, params)?;
+            let response = self.rpc.request(method, params)?;
             self.clear_replay()?;
             self.configure_mode(id)?;
-            self.select_profile_model(id)?;
+            self.select_model(id, model, &response)?;
             return Ok(id.to_owned());
         }
         let response = self.rpc.request("session/new", params)?;
         let id = required_id(&response["sessionId"], "The ACP session ID was missing.")?;
         self.configure_mode(&id)?;
-        self.select_profile_model(&id)?;
+        self.select_model(&id, model, &response)?;
         Ok(id)
+    }
+
+    fn acp_session_params(&self, root: &Path) -> Value {
+        let mut params = json!({"cwd":root, "mcpServers":[]});
+        if self.kind == RuntimeKind::Claude {
+            params["_meta"] = json!({"claudeCode":{"options":{
+                "allowDangerouslySkipPermissions":false,
+                "settingSources":[],
+                "strictMcpConfig":true,
+                "settings":{"permissions":{"ask":[
+                    "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"
+                ]}}
+            }}});
+        }
+        params
+    }
+
+    pub(super) fn models(&self, root: &Path) -> Result<Vec<RuntimeModel>> {
+        self.initialize()?;
+        let mut models = if self.kind == RuntimeKind::Codex {
+            let mut cursor = Value::Null;
+            let mut models = Vec::new();
+            for _ in 0..20 {
+                let response = self.rpc.request(
+                    "model/list",
+                    json!({
+                        "limit":100,"cursor":cursor,"includeHidden":false
+                    }),
+                )?;
+                models.extend(
+                    response["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| {
+                            Some(RuntimeModel {
+                                id: item["model"].as_str()?.into(),
+                                name: item["displayName"].as_str()?.into(),
+                                description: item["description"].as_str().map(str::to_owned),
+                                is_default: item["isDefault"] == true,
+                            })
+                        }),
+                );
+                if !response["nextCursor"].is_string() || response["nextCursor"] == cursor {
+                    break;
+                }
+                cursor = response["nextCursor"].clone();
+            }
+            models
+        } else {
+            let response = self
+                .rpc
+                .request("session/new", self.acp_session_params(root))?;
+            acp_models(&response)
+        };
+        let mut seen = HashSet::new();
+        models.retain(|model| seen.insert(model.id.clone()));
+        Ok(models)
     }
 
     pub fn initialize(&self) -> Result<Value> {
@@ -193,21 +260,40 @@ impl Driver {
         Ok(())
     }
 
-    fn select_profile_model(&self, id: &str) -> Result<()> {
-        if let Some(profile) = &self.profile {
+    fn select_model(&self, id: &str, requested: Option<&str>, setup: &Value) -> Result<()> {
+        if let Some(model) = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.model.as_str())
+            .or(requested)
+        {
+            let option = model_option(setup);
+            if let Some(option) = option {
+                if option["currentValue"] == model {
+                    return Ok(());
+                }
+            } else if setup["models"]["availableModels"].is_array() {
+                if setup["models"]["currentModelId"] != model {
+                    self.rpc.request(
+                        "session/set_model",
+                        json!({"sessionId":id, "modelId":model}),
+                    )?;
+                }
+                return Ok(());
+            }
+            let config_id = option
+                .and_then(|option| option["id"].as_str())
+                .unwrap_or("model");
             let response = self.rpc.request(
                 "session/set_config_option",
                 json!({
-                    "sessionId":id, "configId":"model", "value":profile.model,
+                    "sessionId":id, "configId":config_id, "value":model,
                 }),
             )?;
-            let actual = response["configOptions"]
-                .as_array()
-                .and_then(|options| options.iter().find(|option| option["id"] == "model"))
-                .and_then(|option| option["currentValue"].as_str());
-            if actual != Some(profile.model.as_str()) {
+            let actual = model_option(&response).and_then(|option| option["currentValue"].as_str());
+            if actual != Some(model) {
                 return Err(Error::Runtime(
-                    "OpenCode did not select the saved profile's model.".into(),
+                    "The agent did not select the requested model.".into(),
                 ));
             }
         }
@@ -278,6 +364,46 @@ fn codex_approval_policy(mode: PermissionMode) -> &'static str {
         PermissionMode::Auto => "on-request",
         PermissionMode::Ask | PermissionMode::AllowAll => "untrusted",
     }
+}
+
+fn model_option(response: &Value) -> Option<&Value> {
+    response["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["category"] == "model" || option["id"] == "model")
+}
+
+fn acp_models(response: &Value) -> Vec<RuntimeModel> {
+    let make = |option: &Value, key: &str, current: &Value| {
+        let id = option[key].as_str()?;
+        Some(RuntimeModel {
+            id: id.into(),
+            name: option["name"].as_str().unwrap_or(id).into(),
+            description: option["description"].as_str().map(str::to_owned),
+            is_default: current == id,
+        })
+    };
+    if let Some(option) = model_option(response) {
+        return option["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|choice| {
+                choice["options"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(choice))
+            })
+            .filter_map(|choice| make(choice, "value", &option["currentValue"]))
+            .collect();
+    }
+    let legacy = &response["models"];
+    legacy["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| make(item, "modelId", &legacy["currentModelId"]))
+        .collect()
 }
 
 impl LiveTurn {

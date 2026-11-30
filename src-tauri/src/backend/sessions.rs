@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,6 +47,8 @@ pub(super) struct Session {
     pub runtime: RuntimeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     pub title: String,
     pub created_at: u64,
     pub last_used_at: u64,
@@ -69,7 +71,7 @@ impl SessionCatalog {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum MessageRole {
     User,
@@ -82,6 +84,7 @@ pub(super) enum TurnStatus {
     Completed,
     Cancelled,
     Failed,
+    Interrupted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -92,6 +95,12 @@ pub(super) struct ApprovalRecord {
     pub target: String,
     pub allowed: bool,
     pub automatic: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct PlanStep {
+    pub label: String,
+    pub status: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -112,9 +121,16 @@ pub(super) enum TraceEntry {
     Approval {
         record: ApprovalRecord,
     },
+    Plan {
+        steps: Vec<PlanStep>,
+    },
+    PendingApproval {
+        id: Uuid,
+        target: String,
+    },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Message {
     pub turn_id: Uuid,
@@ -133,22 +149,38 @@ pub(super) fn create(
     title: String,
     provider_id: Option<Uuid>,
 ) -> Result<Session> {
+    create_with_model(store, workspace_id, runtime, title, provider_id, None)
+}
+
+pub(super) fn create_with_model(
+    store: &Store,
+    workspace_id: Uuid,
+    runtime: RuntimeKind,
+    title: String,
+    provider_id: Option<Uuid>,
+    model_id: Option<String>,
+) -> Result<Session> {
     let title = validate_title(&title)?;
+    let model_id = super::providers::validate_model_id(model_id)?;
     store.update(|data| {
         data.workspaces.get(workspace_id)?;
-        if let Some(provider_id) = provider_id {
-            data.providers
-                .get(provider_id)?
-                .settings
-                .kind
-                .ensure_runtime(runtime)?;
-        }
+        let model_id = if let Some(provider_id) = provider_id {
+            let settings = &data.providers.get(provider_id)?.settings;
+            settings.kind.ensure_runtime(runtime)?;
+            model_id
+                .as_deref()
+                .map(|model| settings.chat_model(model))
+                .transpose()?
+        } else {
+            model_id
+        };
         let timestamp = now();
         let session = Session {
             id: Uuid::new_v4(),
             workspace_id,
             runtime,
             provider_id,
+            model_id,
             title: title.to_owned(),
             created_at: timestamp,
             last_used_at: timestamp,
@@ -158,6 +190,32 @@ pub(super) fn create(
         };
         data.sessions.0.push(session.clone());
         Ok(session)
+    })
+}
+
+pub(super) fn set_model(store: &Store, id: Uuid, model_id: Option<String>) -> Result<Session> {
+    let model_id = super::providers::validate_model_id(model_id)?;
+    let _lock = Journal::new(store, id).reserve_turn()?;
+    store.update(|data| {
+        let session = data
+            .sessions
+            .0
+            .iter_mut()
+            .find(|session| session.id == id && !session.deleted)
+            .ok_or(Error::NotFound("Session not found."))?;
+        data.workspaces.get(session.workspace_id)?;
+        session.model_id =
+            if let (Some(provider_id), Some(model)) = (session.provider_id, model_id.as_deref()) {
+                Some(
+                    data.providers
+                        .get(provider_id)?
+                        .settings
+                        .chat_model(model)?,
+                )
+            } else {
+                model_id
+            };
+        Ok(session.clone())
     })
 }
 
@@ -375,6 +433,7 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    journal.clear_progress()?;
     checkpoints::remove_session(store, id);
     store.update(|data| {
         data.sessions.0.retain(|session| session.id != id);
@@ -458,6 +517,82 @@ impl Journal {
         Ok(())
     }
 
+    pub fn save_progress(&self, message: &Message) -> Result<()> {
+        let path = self.progress_path();
+        let temporary = self
+            .base
+            .join(format!("{}-{}.progress.tmp", self.id, Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            let mut file = BufWriter::new(File::create_new(&temporary)?);
+            serde_json::to_writer(&mut file, message)?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+
+    pub fn clear_progress(&self) -> Result<()> {
+        match fs::remove_file(self.progress_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Call only while holding the turn lock, so a live turn is never finalized here.
+    pub fn recover_progress(&self, messages: &mut Vec<Message>) -> Result<()> {
+        if let Some(prompt) = messages
+            .last()
+            .filter(|message| message.role == MessageRole::User)
+        {
+            let partial = match File::open(self.progress_path()) {
+                Ok(file) => serde_json::from_reader::<_, Message>(BufReader::new(file)).ok(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let mut recovered = partial
+                .filter(|message| {
+                    message.turn_id == prompt.turn_id && message.role == MessageRole::Assistant
+                })
+                .unwrap_or_else(|| Message {
+                    turn_id: prompt.turn_id,
+                    role: MessageRole::Assistant,
+                    text: String::new(),
+                    at: now(),
+                    status: None,
+                    trace: Vec::new(),
+                });
+            recovered.status = Some(TurnStatus::Interrupted);
+            for entry in &mut recovered.trace {
+                if let TraceEntry::Tool { state, .. } = entry
+                    && matches!(state.as_str(), "input-streaming" | "input-available")
+                {
+                    *state = "output-error".into();
+                }
+            }
+            self.append(recovered.clone())?;
+            messages.push(recovered);
+        }
+        self.clear_progress()
+    }
+
+    pub fn recover_before_prompt(&self) -> Result<()> {
+        if self.progress_path().try_exists()? {
+            self.recover_progress(&mut self.read()?)?;
+        }
+        Ok(())
+    }
+
+    fn progress_path(&self) -> PathBuf {
+        self.base.join(format!("{}.progress.json", self.id))
+    }
+
     pub fn replace(&self, messages: &[Message]) -> Result<()> {
         fs::create_dir_all(&self.base)?;
         let temp = self
@@ -514,6 +649,7 @@ pub(super) fn revert_turn(
         .collect();
     let remaining: Vec<Message> = existing.into_iter().take(cut_index).collect();
     journal.replace(&remaining)?;
+    journal.clear_progress()?;
     checkpoints::remove_turns(store, id, &dropped_turns);
 
     // Clear the remote runtime session id so the next turn does not resume stale undone context.
@@ -550,7 +686,23 @@ fn truncate_partial_record(file: &mut File) -> Result<()> {
 
 pub(super) fn history(store: &Store, id: Uuid) -> Result<Vec<Message>> {
     get(store, id)?;
-    Journal::new(store, id).read()
+    let journal = Journal::new(store, id);
+    let messages = journal.read()?;
+    if messages
+        .last()
+        .is_none_or(|message| message.role != MessageRole::User)
+    {
+        return Ok(messages);
+    }
+    match journal.reserve_turn() {
+        Ok(_lock) => {
+            let mut messages = journal.read()?;
+            journal.recover_progress(&mut messages)?;
+            Ok(messages)
+        }
+        Err(Error::Conflict(_)) => Ok(messages),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -629,6 +781,77 @@ pub(super) fn now() -> u64 {
 mod tests {
     use super::*;
     use crate::backend::{tests::TestDirectory, workspaces};
+
+    #[test]
+    fn interrupted_turn_recovers_the_latest_checkpoint_once() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+        let session = create(
+            &store,
+            workspace.id,
+            RuntimeKind::Codex,
+            "Chat".into(),
+            None,
+        )
+        .unwrap();
+        let journal = Journal::new(&store, session.id);
+        let turn_id = Uuid::new_v4();
+        let lock = journal.reserve_turn().unwrap();
+        journal
+            .append(Message {
+                turn_id,
+                role: MessageRole::User,
+                text: "Review the project".into(),
+                at: now(),
+                status: None,
+                trace: Vec::new(),
+            })
+            .unwrap();
+        let mut progress = Message {
+            turn_id,
+            role: MessageRole::Assistant,
+            text: "Early reply".into(),
+            at: now(),
+            status: None,
+            trace: vec![
+                TraceEntry::Tool {
+                    id: "tool-1".into(),
+                    tool: "command".into(),
+                    running: "Running command".into(),
+                    done: "Ran command".into(),
+                    detail: None,
+                    state: "input-available".into(),
+                },
+                TraceEntry::Plan {
+                    steps: vec![PlanStep {
+                        label: "Inspect the project".into(),
+                        status: "running".into(),
+                    }],
+                },
+                TraceEntry::PendingApproval {
+                    id: Uuid::new_v4(),
+                    target: "git status".into(),
+                },
+            ],
+        };
+        journal.save_progress(&progress).unwrap();
+        progress.text = "Latest reply".into();
+        journal.save_progress(&progress).unwrap();
+        assert_eq!(history(&temp.store(), session.id).unwrap().len(), 1);
+        drop(lock);
+
+        let restored = history(&temp.store(), session.id).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[1].text, "Latest reply");
+        assert_eq!(restored[1].status, Some(TurnStatus::Interrupted));
+        assert!(
+            matches!(&restored[1].trace[0], TraceEntry::Tool { state, .. } if state == "output-error")
+        );
+        assert_eq!(&restored[1].trace[1..], &progress.trace[1..]);
+        assert!(!journal.progress_path().exists());
+        assert_eq!(history(&temp.store(), session.id).unwrap().len(), 2);
+    }
 
     #[test]
     fn session_management_survives_restart_and_keeps_search_workspace_scoped() {

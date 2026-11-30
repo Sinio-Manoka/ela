@@ -6,6 +6,7 @@ use uuid::Uuid;
 use super::*;
 use crate::backend::{
     memory::Scope,
+    permissions::PermissionMode,
     process,
     providers::{ProviderKind, ProviderService, ProviderSettings},
     tests::{FakeVault, TestDirectory, add_memory_note},
@@ -29,6 +30,42 @@ fn prompt(include_memory: bool) -> Prompt {
         text: "hello".into(),
         include_global_memory: include_memory,
         include_workspace_memory: include_memory,
+    }
+}
+
+#[test]
+fn discovers_and_selects_models_in_codex_and_acp() {
+    let temp = TestDirectory::new();
+    let workspace = temp.workspace("workspace");
+    let root = Path::new(&workspace);
+    for kind in [RuntimeKind::Codex, RuntimeKind::Copilot] {
+        let discovery = fixture(kind, root, "model-choice").unwrap();
+        let models = serde_json::to_value(discovery.models(root).unwrap()).unwrap();
+        assert_eq!(models.as_array().unwrap().len(), 2);
+        assert_eq!(models[0]["id"], "default");
+        assert_eq!(models[0]["isDefault"], true);
+        assert_eq!(models[1]["id"], "alternate");
+        assert_eq!(models[1]["name"], "Alternate");
+        drop(discovery);
+
+        let driver = fixture(kind, root, "model-choice").unwrap();
+        assert_eq!(
+            driver
+                .connect(root, None, PermissionMode::Ask, Some("alternate"))
+                .unwrap(),
+            "fixture-session"
+        );
+        if kind == RuntimeKind::Codex {
+            let driver = fixture(kind, root, "model-choice").unwrap();
+            driver
+                .connect(
+                    root,
+                    Some("fixture-session"),
+                    PermissionMode::Ask,
+                    Some("alternate"),
+                )
+                .unwrap();
+        }
     }
 }
 
@@ -69,15 +106,27 @@ fn saved_catalog_profile_is_selected_on_new_and_resumed_sessions() {
     .unwrap();
     let agents = Agents::default();
 
-    for scenario in ["profile", "profile", "model-mismatch"] {
+    for scenario in [
+        "profile",
+        "profile",
+        "model-mismatch",
+        "profile-model-change",
+    ] {
+        if scenario == "profile-model-change" {
+            assert!(
+                sessions::set_model(&store, session.id, Some("anthropic/other".into())).is_err()
+            );
+            sessions::set_model(&store, session.id, Some("openrouter/org/alternate".into()))
+                .unwrap();
+        }
         let result = agents.run(
             &temp.store(),
             session.id,
             prompt(false),
             |_| true,
-            |kind, root, provider_id| {
+            |kind, root, provider_id, model_id| {
                 assert_eq!(provider_id, Some(profile.id));
-                let binding = providers.bind(provider_id.unwrap(), kind)?;
+                let binding = providers.bind(provider_id.unwrap(), kind, model_id)?;
                 let mut command = process::command("node", root)?;
                 command.args(["--eval", include_str!("fixture.cjs"), "--", "acp", scenario]);
                 Driver::spawn_with_profile(kind, &mut command, Some(binding))
@@ -94,8 +143,13 @@ fn saved_catalog_profile_is_selected_on_new_and_resumed_sessions() {
     assert_eq!(
         sessions::get(&temp.store(), session.id)
             .unwrap()
-            .provider_id,
-        Some(profile.id)
+            .model_id
+            .as_deref(),
+        Some("openrouter/org/alternate")
+    );
+    assert_eq!(
+        providers.list().unwrap().providers[0].settings.model,
+        "openrouter/org/example"
     );
     assert_eq!(
         sessions::history(&temp.store(), session.id).unwrap()[3].text,
@@ -176,7 +230,7 @@ fn codex_streams_and_resumes_with_opted_in_memory() {
             session.id,
             prompt(true),
             |event| send.send(event).is_ok(),
-            |kind, root, _| fixture(kind, root, "memory"),
+            |kind, root, _, _| fixture(kind, root, "memory"),
         )
         .unwrap();
     assert_eq!(status, TurnStatus::Completed);
@@ -202,7 +256,7 @@ fn codex_streams_and_resumes_with_opted_in_memory() {
             session.id,
             prompt(false),
             |_| true,
-            |kind, root, _| fixture(kind, root, "plain"),
+            |kind, root, _, _| fixture(kind, root, "plain"),
         )
         .unwrap();
     assert_eq!(status, TurnStatus::Completed);
@@ -237,7 +291,7 @@ fn acp_resumes_without_persisting_replay() {
                 session.id,
                 prompt(false),
                 |_| true,
-                |kind, root, _| fixture(kind, root, "plain"),
+                |kind, root, _, _| fixture(kind, root, "plain"),
             )
             .unwrap();
     }
@@ -250,9 +304,14 @@ fn codex_persists_completed_messages_with_no_deltas() {
     let temp = TestDirectory::new();
     let store = temp.store();
     let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
-    let session =
-        sessions::create(&store, workspace.id, RuntimeKind::Codex, "Thread".into(), None)
-            .unwrap();
+    let session = sessions::create(
+        &store,
+        workspace.id,
+        RuntimeKind::Codex,
+        "Thread".into(),
+        None,
+    )
+    .unwrap();
     let (send, receive) = mpsc::channel();
     Agents::default()
         .run(
@@ -260,7 +319,7 @@ fn codex_persists_completed_messages_with_no_deltas() {
             session.id,
             prompt(false),
             |event| send.send(event).is_ok(),
-            |kind, root, _| fixture(kind, root, "completed-message"),
+            |kind, root, _, _| fixture(kind, root, "completed-message"),
         )
         .unwrap();
     let streamed: String = receive
@@ -271,7 +330,10 @@ fn codex_persists_completed_messages_with_no_deltas() {
         })
         .collect();
     assert_eq!(streamed, "first reply\nFinal answer.");
-    assert_eq!(sessions::history(&store, session.id).unwrap()[1].text, streamed);
+    assert_eq!(
+        sessions::history(&store, session.id).unwrap()[1].text,
+        streamed
+    );
 }
 
 #[test]
@@ -299,7 +361,7 @@ fn approvals_are_scoped_to_the_active_turn_and_answered_once() {
                     session.id,
                     prompt(false),
                     |event| send.send(event).is_ok(),
-                    |kind, root, _| fixture(kind, root, scenario),
+                    |kind, root, _, _| fixture(kind, root, scenario),
                 )
             });
             assert!(matches!(
@@ -445,7 +507,7 @@ fn codex_file_creation_obeys_ela_approval_modes_and_deny_rules() {
                     }
                     true
                 },
-                |kind, root, _| fixture(kind, root, scenario),
+                |kind, root, _, _| fixture(kind, root, scenario),
             )
             .unwrap();
         assert_eq!(status, TurnStatus::Completed);
@@ -485,7 +547,7 @@ fn codex_refuses_to_prompt_if_the_server_keeps_automatic_review() {
         session.id,
         prompt(false),
         |_| true,
-        |kind, root, _| fixture(kind, root, "unexpected-reviewer"),
+        |kind, root, _, _| fixture(kind, root, "unexpected-reviewer"),
     );
     assert!(matches!(result, Err(Error::Runtime(message)) if message.contains("did not confirm")));
 }
@@ -505,6 +567,10 @@ fn cancellation_and_runtime_disconnect_record_the_correct_status() {
     .unwrap();
     let agents = Agents::default();
     let (send, receive) = mpsc::channel();
+    let progress_path = store
+        .directory()
+        .join("sessions")
+        .join(format!("{}.progress.json", session.id));
     std::thread::scope(|threads| {
         let worker = threads.spawn(|| {
             agents.run(
@@ -512,23 +578,43 @@ fn cancellation_and_runtime_disconnect_record_the_correct_status() {
                 session.id,
                 prompt(false),
                 |event| send.send(event).is_ok(),
-                |kind, root, _| fixture(kind, root, "cancel"),
+                |kind, root, _, _| fixture(kind, root, "cancel"),
             )
         });
         receive.recv_timeout(WAIT).unwrap();
         receive.recv_timeout(WAIT).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let saved = loop {
+            let progress = fs::read(&progress_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Message>(&bytes).ok());
+            if progress.is_some_and(|message| message.text == "first") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let visible_history = sessions::history(&store, session.id);
         assert!(matches!(
             agents.run(
                 &store,
                 session.id,
                 prompt(false),
                 |_| true,
-                |kind, root, _| fixture(kind, root, "plain")
+                |kind, root, _, _| fixture(kind, root, "plain")
             ),
             Err(Error::Conflict(_))
         ));
         agents.cancel(session.id).unwrap();
         assert_eq!(worker.join().unwrap().unwrap(), TurnStatus::Cancelled);
+        assert!(
+            saved,
+            "The runtime must checkpoint text before the turn finishes."
+        );
+        assert_eq!(visible_history.unwrap().len(), 1);
+        assert!(!progress_path.exists());
     });
     assert!(
         agents
@@ -537,7 +623,7 @@ fn cancellation_and_runtime_disconnect_record_the_correct_status() {
                 session.id,
                 prompt(false),
                 |_| true,
-                |kind, root, _| fixture(kind, root, "disconnect")
+                |kind, root, _, _| fixture(kind, root, "disconnect")
             )
             .is_err()
     );
@@ -566,7 +652,7 @@ fn incomplete_journal_tail_is_recovered_without_losing_the_transcript() {
             session.id,
             prompt(false),
             |_| true,
-            |kind, root, _| fixture(kind, root, "plain"),
+            |kind, root, _, _| fixture(kind, root, "plain"),
         )
         .unwrap();
     let path = store
@@ -586,7 +672,7 @@ fn incomplete_journal_tail_is_recovered_without_losing_the_transcript() {
             session.id,
             prompt(false),
             |_| true,
-            |kind, root, _| fixture(kind, root, "plain"),
+            |kind, root, _, _| fixture(kind, root, "plain"),
         )
         .unwrap();
     assert_eq!(sessions::history(&store, session.id).unwrap().len(), 4);

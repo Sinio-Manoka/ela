@@ -4,21 +4,85 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::protocol::Driver;
 use crate::backend::{
     error::{Error, Result},
+    permissions::PermissionMode,
     process,
-    providers::{ProviderBinding, ProviderKind, catalog_model},
+    providers::{ProviderBinding, ProviderKind, canonical_catalog_model, catalog_model},
     rpc::{Rpc, Wire},
     runtimes,
-    sessions::RuntimeKind,
+    sessions::{RuntimeKind, TurnStatus},
     store::Store,
 };
+
+pub(in crate::backend) fn test_connection(store: &Store, binding: ProviderBinding) -> Result<()> {
+    let model = binding.profile.settings.model.clone();
+    let directory = std::env::temp_dir().join(format!("ela-connection-{}", Uuid::new_v4()));
+    fs::create_dir(&directory)?;
+    let result = (|| {
+        let mut command = runtimes::command(store, RuntimeKind::OpenCode, &directory)?;
+        command.arg("acp").env(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"permissions":[{"action":"*","resource":"*","effect":"deny"}]}"#,
+        );
+        let driver =
+            Driver::spawn_with_profile(RuntimeKind::OpenCode, &mut command, Some(binding))?;
+        check_reply(&driver, &directory, &model)
+    })();
+    let _ = fs::remove_dir(&directory);
+    result
+}
+
+fn check_reply(driver: &Driver, directory: &Path, model: &str) -> Result<()> {
+    let session = driver
+        .connect(directory, None, PermissionMode::Ask, None)
+        .map_err(|_| {
+            Error::Runtime(format!(
+                "OpenCode could not start a session with {model}. Check that this model is available in OpenCode."
+            ))
+        })?;
+    let turn = driver.prompt(session, "Reply with OK.".into(), PermissionMode::Ask)?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut received_text = false;
+    while Instant::now() < deadline {
+        if let Ok(event) = driver.events.recv_timeout(Duration::from_millis(20)) {
+            if let Some(id) = event.get("id") {
+                if event["method"] == "session/request_permission" {
+                    driver
+                        .rpc
+                        .respond(id.clone(), json!({"outcome":{"outcome":"cancelled"}}))?;
+                } else {
+                    driver.rpc.unsupported(id.clone())?;
+                }
+            } else if event["method"] == "session/update" && turn.matches(&event["params"]) {
+                let update = &event["params"]["update"];
+                received_text |= update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty());
+            }
+            continue;
+        }
+        if let Some(result) = turn.acp_status() {
+            return if received_text && matches!(result, Ok(TurnStatus::Completed)) {
+                Ok(())
+            } else {
+                Err(Error::Runtime(
+                    "The model did not return a reply. Check the API key, endpoint, and model access.".into(),
+                ))
+            };
+        }
+    }
+    Err(Error::Runtime("The model took too long to respond.".into()))
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +136,7 @@ impl Launch {
         let settings = &binding.profile.settings;
         let (provider, model) = match settings.kind {
             ProviderKind::OpenCodeCatalog => {
-                let (provider, model) = catalog_model(&settings.model)?;
+                let (provider, model) = canonical_catalog_model(&settings.model)?;
                 (provider.to_owned(), model)
             }
             ProviderKind::OpenAi => ("openai".to_owned(), settings.model.as_str()),
@@ -201,6 +265,118 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    #[ignore = "installs OpenCode and runs a model request against a local fixture"]
+    fn connection_probe_checks_model_and_credentials_before_persisting() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        runtimes::install(&store, RuntimeKind::OpenCode).unwrap();
+        let mut upstream = process::command("node", &temp.0).unwrap();
+        upstream.args(["--eval", r#"
+            const http = require("node:http");
+            const server = http.createServer(async (request, response) => {
+              if (request.url !== "/v1/chat/completions" || request.headers.authorization !== "Bearer fixture-key") {
+                response.writeHead(401).end('{"error":{"message":"Unauthorized"}}');
+                return;
+              }
+              const chunks = [];
+              for await (const chunk of request) chunks.push(chunk);
+              const input = JSON.parse(Buffer.concat(chunks));
+              if (!["fixture-model", "deepseek-flash", "deepseek-v4-pro"].includes(input.model) || !JSON.stringify(input.messages).includes("Reply with OK.")) {
+                response.writeHead(400).end('{"error":{"message":"Unexpected request"}}');
+                return;
+              }
+              response.writeHead(200, {"content-type":"text/event-stream"});
+              const send = (delta, finish_reason) => response.write("data: " + JSON.stringify({
+                id:"fixture", model:input.model, object:"chat.completion.chunk", created:1,
+                choices:[{index:0,delta,finish_reason}]
+              }) + "\n\n");
+              send({role:"assistant",content:"OK from " + input.model}, null);
+              send({}, "stop");
+              response.end("data: [DONE]\n\n");
+            });
+            require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+              const {id} = JSON.parse(line);
+              server.listen(0, "127.0.0.1", () => console.log(JSON.stringify({
+                id, result: "http://127.0.0.1:" + server.address().port + "/v1"
+              })));
+            });
+        "#]);
+        let (upstream, _events) =
+            Rpc::start(&mut upstream, "Fixture provider", Wire::JsonRpcLines).unwrap();
+        let url = upstream.request("start", json!({})).unwrap();
+        let service = ProviderService::with_vault(store.clone(), Arc::new(FakeVault::default()));
+        let settings = ProviderSettings {
+            kind: ProviderKind::OpenAiCompatible,
+            name: "Fixture".into(),
+            base_url: Some(url.as_str().unwrap().into()),
+            model: "fixture-model".into(),
+        };
+        let verify = |binding| test_connection(&store, binding);
+        assert!(
+            service
+                .verify_and_save(None, settings.clone(), Some("wrong"), verify)
+                .is_err()
+        );
+        assert!(service.list().unwrap().providers.is_empty());
+        let saved = service
+            .verify_and_save(None, settings.clone(), Some("fixture-key"), verify)
+            .unwrap();
+        assert_eq!(service.list().unwrap().providers[0].id, saved.id);
+        assert!(service.has_key(saved.id).unwrap());
+
+        let deepseek = ProviderSettings {
+            kind: ProviderKind::OpenCodeCatalog,
+            name: "DeepSeek".into(),
+            model: "deepseek/deepseek-v4-flash".into(),
+            ..settings
+        };
+        let saved = service
+            .verify_and_save(None, deepseek, Some("fixture-key"), verify)
+            .unwrap();
+        assert_eq!(saved.settings.model, "deepseek/deepseek-flash");
+        assert!(service.has_key(saved.id).unwrap());
+
+        let workspace =
+            crate::backend::workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+        let session = crate::backend::sessions::create_with_model(
+            &store,
+            workspace.id,
+            RuntimeKind::OpenCode,
+            "Model switch".into(),
+            Some(saved.id),
+            Some("deepseek/deepseek-v4-pro".into()),
+        )
+        .unwrap();
+        let agents = super::super::Agents::default();
+        let prompt = || super::super::Prompt {
+            text: "Reply with OK.".into(),
+            include_global_memory: false,
+            include_workspace_memory: false,
+        };
+        assert_eq!(
+            agents
+                .send(&store, &service, session.id, prompt(), |_| true)
+                .unwrap(),
+            TurnStatus::Completed
+        );
+        crate::backend::sessions::set_model(
+            &store,
+            session.id,
+            Some("deepseek/deepseek-flash".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            agents
+                .send(&store, &service, session.id, prompt(), |_| true)
+                .unwrap(),
+            TurnStatus::Completed
+        );
+        let history = crate::backend::sessions::history(&store, session.id).unwrap();
+        assert_eq!(history[1].text, "OK from deepseek-v4-pro");
+        assert_eq!(history[3].text, "OK from deepseek-flash");
+    }
+
+    #[test]
     fn catalog_preserves_model_paths_from_any_provider() {
         let models = parse_catalog(
             "openai/one\nopenrouter/team/model\nopenai/one\nstatus: ready\ngoogle/two",
@@ -268,7 +444,9 @@ mod tests {
         let mut model_process = process::command("node", &temp.0).unwrap();
         let launch = Launch::configure(
             &mut model_process,
-            service.bind(profile.id, RuntimeKind::OpenCode).unwrap(),
+            service
+                .bind(profile.id, RuntimeKind::OpenCode, None)
+                .unwrap(),
         )
         .unwrap();
         let provider = format!("ela-{}", profile.id.simple());

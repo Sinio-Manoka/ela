@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { Copy, Minus, Square, X } from "lucide-react";
 
@@ -17,7 +17,6 @@ import {
 } from "@/components/ui/tooltip";
 import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
 import { KnowledgePanel } from "@/components/knowledge/KnowledgePanel";
-import { KnowledgeView } from "@/components/knowledge/KnowledgeView";
 import {
   createStandaloneSession,
   createSession,
@@ -48,8 +47,15 @@ import {
 } from "@/lib/desktop";
 import { useIconPack } from "@/lib/icon-packs";
 import { saveComposerDraft } from "@/lib/chat-drafts";
+import { chatTitleFromPrompt } from "@/lib/chat-title";
 import { useAgentCatalog } from "@/lib/agent-catalog";
 import { cn } from "@/lib/utils";
+
+const KnowledgeView = lazy(() =>
+  import("@/components/knowledge/KnowledgeView").then((module) => ({
+    default: module.KnowledgeView,
+  })),
+);
 
 const SIDEBAR_OPEN_KEY = "ela:layout-sidebar-open:v1";
 const SIDEBAR_WIDTH_KEY = "ela:layout-sidebar-width:v1";
@@ -173,6 +179,7 @@ export function AppLayout() {
   const [seamHoverY, setSeamHoverY] = useState<number | null>(null);
   const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const [appearanceTarget, setAppearanceTarget] = useState<"themes" | "icons" | null>(null);
   const [chatDraftVersion, setChatDraftVersion] = useState(0);
   const [knowledgeScope, setKnowledgeScope] = useState<MemoryScope>({
     type: "global",
@@ -426,15 +433,13 @@ export function AppLayout() {
         const usedTitles = new Set(
           existing.map((s) => s.title.trim().toLowerCase()),
         );
-        let title = customTitle.trim();
+        let title = chatTitleFromPrompt(customTitle);
         if (!title) {
           let nextNumber = 1;
           while (usedTitles.has(`new chat ${nextNumber}`)) {
             nextNumber += 1;
           }
           title = `New chat ${nextNumber}`;
-        } else if (title.length > 48) {
-          title = `${title.slice(0, 47).trimEnd()}…`;
         }
         const created = await createSession(
           workspaceId,
@@ -451,7 +456,7 @@ export function AppLayout() {
         setWorkspaceError(
           cause instanceof Error ? cause.message : "Could not create chat.",
         );
-        return null;
+        throw cause;
       }
     },
     [
@@ -547,13 +552,11 @@ export function AppLayout() {
         const existingTitles = new Set(
           standaloneSessions.map((session) => session.title.trim().toLowerCase()),
         );
-        let nextTitle = title.trim();
+        let nextTitle = chatTitleFromPrompt(title);
         if (!nextTitle) {
           let number = 1;
           while (existingTitles.has(`new chat ${number}`)) number += 1;
           nextTitle = `New chat ${number}`;
-        } else if (nextTitle.length > 48) {
-          nextTitle = `${nextTitle.slice(0, 47).trimEnd()}…`;
         }
         const created = await createStandaloneSession(
           runtime,
@@ -570,7 +573,7 @@ export function AppLayout() {
         setWorkspaceError(
           cause instanceof Error ? cause.message : "Could not create chat.",
         );
-        return null;
+        throw cause;
       }
     },
     [refreshStandaloneSessions, standaloneSessions],
@@ -880,7 +883,12 @@ export function AppLayout() {
             </div>
 
             <div className="flex flex-col items-center gap-1">
-              <ThemeMenu />
+              <ThemeMenu onOpenSettings={(section) => {
+                setAppearanceTarget(section);
+                setSettingsTab("appearance");
+                setActiveSection("settings");
+                setSidebarOpen(true);
+              }} />
               {BOTTOM_RAIL_ITEMS.map((item) => (
                 <RailButton
                   key={item.id}
@@ -969,6 +977,8 @@ export function AppLayout() {
                   agentCatalog={agentCatalog}
                   activeTab={settingsTab}
                   onSelectTab={setSettingsTab}
+                  appearanceTarget={appearanceTarget}
+                  onAppearanceTargetHandled={() => setAppearanceTarget(null)}
                   zoom={zoom}
                   onZoomIn={zoomIn}
                   onZoomOut={zoomOut}
@@ -1119,19 +1129,22 @@ export function AppLayout() {
               </div>
 
               {activeSection === "knowledge" && (
-                <KnowledgeView
-                  scope={knowledgeScope}
-                  workspaceName={
-                    knowledgeScope.type === "workspace"
-                      ? workspaces.find(
-                          (workspace) =>
-                            workspace.id === knowledgeScope.workspaceId,
-                        )?.name ?? null
-                      : null
-                  }
-                  onTalkToAI={(scope) => void handleTalkToAI(scope)}
-                  refreshKey={knowledgeRefreshKey}
-                />
+                <Suspense fallback={<div className="p-5 text-xs text-muted-foreground">Loading knowledge…</div>}>
+                  <KnowledgeView
+                    key={knowledgeScope.type === "global" ? "global" : knowledgeScope.workspaceId}
+                    scope={knowledgeScope}
+                    workspaceName={
+                      knowledgeScope.type === "workspace"
+                        ? workspaces.find(
+                            (workspace) =>
+                              workspace.id === knowledgeScope.workspaceId,
+                          )?.name ?? null
+                        : null
+                    }
+                    onTalkToAI={(scope) => void handleTalkToAI(scope)}
+                    refreshKey={knowledgeRefreshKey}
+                  />
+                </Suspense>
               )}
             </main>
           </div>

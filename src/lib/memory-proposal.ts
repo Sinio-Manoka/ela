@@ -137,6 +137,39 @@ function parseProposal(value: unknown): MemoryProposal {
   return { scope: value.scope, nodes, edges };
 }
 
+const PROPOSAL_FENCE = "```ela-memory-proposal";
+
+/**
+ * Streaming text with any proposal block taken out, even one still being
+ * written, so the JSON is never shown. `generating` is true once a block has
+ * started, so the chat can show a placeholder where the finished graph goes.
+ */
+export function stripStreamingProposal(text: string): {
+  content: string;
+  generating: boolean;
+} {
+  const lower = text.toLowerCase();
+  const start = lower.indexOf(PROPOSAL_FENCE);
+  if (start >= 0) {
+    const closed = text.replace(/```ela-memory-proposal[ \t]*\r?\n[\s\S]*?\r?\n```/gi, "");
+    const open = closed.toLowerCase().indexOf(PROPOSAL_FENCE);
+    return {
+      content: (open >= 0 ? closed.slice(0, open) : closed).trim(),
+      generating: true,
+    };
+  }
+  // The fence itself may still be arriving: "```", "```ela-me", ...
+  const tail = /`{1,3}[a-z-]*$/i.exec(text);
+  if (tail) {
+    const partial = tail[0].toLowerCase();
+    // Shorter prefixes could be an ordinary code fence, so they are left alone.
+    if (partial.length >= 6 && PROPOSAL_FENCE.startsWith(partial)) {
+      return { content: text.slice(0, tail.index).trim(), generating: true };
+    }
+  }
+  return { content: text, generating: false };
+}
+
 export function parseMemoryProposal(text: string): ParsedMemoryProposal {
   const expression = /```ela-memory-proposal[ \t]*\r?\n([\s\S]*?)\r?\n```/gi;
   const matches = [...text.matchAll(expression)];

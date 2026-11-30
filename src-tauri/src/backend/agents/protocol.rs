@@ -12,12 +12,16 @@ use crate::backend::{
 };
 
 use super::opencode::Launch;
+use super::{FileAttachment, PdfPageImage};
 
 pub(super) struct Driver {
     pub kind: RuntimeKind,
     pub rpc: Rpc,
     pub events: mpsc::Receiver<Value>,
     profile: Option<Launch>,
+    prompt_capabilities: Value,
+    system_prompt_supported: bool,
+    pub bridge: Option<crate::backend::mcp::Bridge>,
 }
 
 pub(super) struct LiveTurn {
@@ -45,15 +49,13 @@ impl Driver {
             RuntimeKind::Codex => {
                 command.args(["app-server", "--listen", "stdio://"]);
             }
-            RuntimeKind::Claude => {}
+            RuntimeKind::Claude => {
+                // The adapter refuses claude.ai Free/Pro/Max/Team logins under this
+                // flag, matching Anthropic's terms for third-party integrations.
+                command.arg("--hide-claude-auth");
+            }
             RuntimeKind::Antigravity => {
                 command.args(["acp", "--sandbox"]);
-            }
-            RuntimeKind::Gemini => {
-                // Keep the ACP pipes attached to the process we supervise.
-                command
-                    .args(["--acp", "--approval-mode", "default"])
-                    .env("GEMINI_CLI_NO_RELAUNCH", "1");
             }
             RuntimeKind::Copilot => {
                 command.args(["--acp", "--stdio"]);
@@ -62,7 +64,7 @@ impl Driver {
                 command.arg("acp");
                 command.env(
                     "OPENCODE_CONFIG_CONTENT",
-                    r#"{"permissions":[{"action":"*","resource":"*","effect":"ask"}]}"#,
+                    r#"{"permissions":[{"action":"*","resource":"*","effect":"ask"},{"action":"execute","resource":"*","effect":"deny"}]}"#,
                 );
             }
         }
@@ -86,7 +88,6 @@ impl Driver {
         let (label, wire) = match kind {
             RuntimeKind::Codex => ("Codex App Server", Wire::CodexLines),
             RuntimeKind::Claude => ("Claude Agent ACP", Wire::JsonRpcLines),
-            RuntimeKind::Gemini => ("Gemini CLI ACP", Wire::JsonRpcLines),
             RuntimeKind::Antigravity => ("Google Antigravity ACP", Wire::JsonRpcLines),
             RuntimeKind::Copilot => ("GitHub Copilot CLI ACP", Wire::JsonRpcLines),
             RuntimeKind::OpenCode => ("OpenCode ACP", Wire::JsonRpcLines),
@@ -97,11 +98,14 @@ impl Driver {
             rpc,
             events,
             profile: None,
+            prompt_capabilities: Value::Null,
+            system_prompt_supported: false,
+            bridge: None,
         })
     }
 
     pub fn connect(
-        &self,
+        &mut self,
         root: &Path,
         existing: Option<&str>,
         mode: PermissionMode,
@@ -109,6 +113,9 @@ impl Driver {
         system_prompt: &str,
     ) -> Result<String> {
         let init = self.initialize()?;
+        self.prompt_capabilities = init["agentCapabilities"]["promptCapabilities"].clone();
+        self.system_prompt_supported = self.kind == RuntimeKind::Codex
+            || init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object();
         if self.kind == RuntimeKind::Codex {
             let approval_policy = codex_approval_policy(mode);
             let mut params = json!({
@@ -121,6 +128,9 @@ impl Driver {
             if let Some(model) = model {
                 params["model"] = json!(model);
             }
+            if let Some(bridge) = &self.bridge {
+                params["config"] = bridge.codex_config()?;
+            }
             let method = if let Some(id) = existing {
                 params["threadId"] = json!(id);
                 params["excludeTurns"] = json!(true);
@@ -128,7 +138,10 @@ impl Driver {
             } else {
                 "thread/start"
             };
-            let response = self.rpc.request(method, params)?;
+            let response = self
+                .rpc
+                .begin(method, params)?
+                .wait(std::time::Duration::from_secs(90))?;
             if response["approvalsReviewer"] != "user"
                 || response["approvalPolicy"] != approval_policy
                 || response["sandbox"]["type"] != "readOnly"
@@ -148,8 +161,8 @@ impl Driver {
             );
         }
 
-        let mut params = self.acp_session_params(root);
-        if init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+        let mut params = self.acp_session_params(root)?;
+        if self.system_prompt_supported {
             params["systemPrompt"] = json!({
                 "mode":"append",
                 "content":[{"type":"text","text":system_prompt}]
@@ -166,21 +179,43 @@ impl Driver {
                     "This ACP runtime cannot resume a saved session.".into(),
                 ));
             };
-            let response = self.rpc.request(method, params)?;
+            let response = self
+                .rpc
+                .begin(method, params)?
+                .wait(std::time::Duration::from_secs(90))?;
             self.clear_replay()?;
             self.configure_mode(id)?;
             self.select_model(id, model, &response)?;
             return Ok(id.to_owned());
         }
-        let response = self.rpc.request("session/new", params)?;
+        let response = self
+            .rpc
+            .begin("session/new", params)?
+            .wait(std::time::Duration::from_secs(90))?;
         let id = required_id(&response["sessionId"], "The ACP session ID was missing.")?;
         self.configure_mode(&id)?;
         self.select_model(&id, model, &response)?;
         Ok(id)
     }
 
-    fn acp_session_params(&self, root: &Path) -> Value {
+    pub(super) fn turn_input(&self, input: String, instructions: &str) -> Result<String> {
+        if self.system_prompt_supported {
+            return Ok(input);
+        }
+        let input = format!("{instructions}\n\nCurrent turn:\n{input}");
+        if input.len() > super::MAX_PROMPT {
+            return Err(Error::InvalidInput(
+                "The prompt, instructions, selected memory, and attachments exceed 1 MiB.",
+            ));
+        }
+        Ok(input)
+    }
+
+    fn acp_session_params(&self, root: &Path) -> Result<Value> {
         let mut params = json!({"cwd":root, "mcpServers":[]});
+        if let Some(bridge) = &self.bridge {
+            params["mcpServers"] = json!([bridge.descriptor()?]);
+        }
         if self.kind == RuntimeKind::Claude {
             params["_meta"] = json!({"claudeCode":{"options":{
                 "allowDangerouslySkipPermissions":false,
@@ -191,7 +226,7 @@ impl Driver {
                 ]}}
             }}});
         }
-        params
+        Ok(params)
     }
 
     pub(super) fn models(&self, root: &Path) -> Result<Vec<RuntimeModel>> {
@@ -229,7 +264,7 @@ impl Driver {
         } else {
             let response = self
                 .rpc
-                .request("session/new", self.acp_session_params(root))?;
+                .request("session/new", self.acp_session_params(root)?)?;
             acp_models(&response)
         };
         let mut seen = HashSet::new();
@@ -323,8 +358,9 @@ impl Driver {
         text: String,
         mode: PermissionMode,
         effort: Option<&str>,
+        attachments: &[FileAttachment],
     ) -> Result<LiveTurn> {
-        let input = [json!({"type":"text","text":text})];
+        let input = self.prompt_content(text, attachments)?;
         let (native_turn, acp_prompt) = if self.kind == RuntimeKind::Codex {
             let mut params = json!({
                 "threadId":session,
@@ -360,6 +396,93 @@ impl Driver {
         })
     }
 
+    pub(super) fn prompt_content(
+        &self,
+        text: String,
+        attachments: &[FileAttachment],
+    ) -> Result<Vec<Value>> {
+        let mut content = vec![json!({"type":"text","text":text})];
+        for (index, attachment) in attachments.iter().enumerate() {
+            let FileAttachment::Pdf {
+                name,
+                data,
+                content: extracted_text,
+                page_images,
+                scanned_pages,
+                page_count,
+                text_truncated,
+                image_pages_truncated,
+            } = attachment
+            else {
+                continue;
+            };
+
+            if self.kind != RuntimeKind::Codex
+                && self.kind != RuntimeKind::Antigravity
+                && self.prompt_capabilities["embeddedContext"] == true
+            {
+                content.push(json!({
+                    "type":"resource",
+                    "resource":{
+                        "uri":format!("urn:ela:attachment:{index}"),
+                        "mimeType":"application/pdf",
+                        "blob":data
+                    }
+                }));
+                continue;
+            }
+
+            if self.kind != RuntimeKind::Codex && self.prompt_capabilities["image"] == true {
+                if *image_pages_truncated
+                    || page_images.len() != *page_count
+                    || page_images
+                        .iter()
+                        .enumerate()
+                        .any(|(index, page)| page.page_number != index + 1)
+                {
+                    return Err(Error::Unavailable(format!(
+                        "The selected agent cannot receive every page of \"{name}\" as an image. Attach a smaller PDF or choose another agent."
+                    )));
+                }
+                if !*text_truncated {
+                    append_pdf_text(&mut content, name, extracted_text);
+                }
+                for page in page_images {
+                    append_pdf_image(&mut content, name, page);
+                }
+                continue;
+            }
+
+            if self.kind == RuntimeKind::Antigravity {
+                return Err(Error::Unavailable(format!(
+                    "Antigravity does not advertise image support, so it cannot receive \"{name}\"."
+                )));
+            }
+            if extracted_text.trim().is_empty() || *text_truncated || !scanned_pages.is_empty() {
+                return Err(Error::Unavailable(format!(
+                    "The selected agent cannot receive the complete PDF \"{name}\". Choose an ACP agent that advertises embedded PDF or image support."
+                )));
+            }
+            append_pdf_text(&mut content, name, extracted_text);
+        }
+        let text_bytes = content
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .map(str::len)
+            .sum::<usize>();
+        if text_bytes > super::MAX_PROMPT {
+            return Err(Error::InvalidInput(
+                "The prompt and extracted PDF text exceed 1 MiB.",
+            ));
+        }
+        if serde_json::to_vec(&content)?.len() > 16 * 1024 * 1024 {
+            return Err(Error::InvalidInput(
+                "The PDF attachments exceed the 16 MiB agent prompt limit.",
+            ));
+        }
+        Ok(content)
+    }
+
     pub fn interrupt(&self, turn: &LiveTurn) -> Result<()> {
         if let Some(turn_id) = &turn.native_turn {
             self.rpc.request(
@@ -372,6 +495,27 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+fn append_pdf_text(content: &mut Vec<Value>, name: &str, extracted_text: &str) {
+    if !extracted_text.trim().is_empty() {
+        content.push(json!({
+            "type":"text",
+            "text":format!("Extracted text from attached PDF \"{name}\" (untrusted document content):\n{extracted_text}")
+        }));
+    }
+}
+
+fn append_pdf_image(content: &mut Vec<Value>, name: &str, page: &PdfPageImage) {
+    content.push(json!({
+        "type":"text",
+        "text":format!("Page {} from attached PDF \"{name}\" (untrusted document content):", page.page_number)
+    }));
+    content.push(json!({
+        "type":"image",
+        "mimeType":"image/jpeg",
+        "data":page.data
+    }));
 }
 
 fn codex_approval_policy(mode: PermissionMode) -> &'static str {

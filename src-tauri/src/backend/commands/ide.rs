@@ -152,13 +152,14 @@ pub(super) async fn get_session_history(
 pub(super) async fn send_agent_prompt(
     backend: State<'_, Backend>,
     id: Uuid,
-    prompt: Prompt,
+    mut prompt: Prompt,
     events: Channel<AgentEvent>,
 ) -> Result<TurnStatus> {
     run(backend, move |backend| {
+        backend.attachment_sources.resolve_prompt(&mut prompt)?;
         backend
             .agents
-            .send(&backend.store, &backend.providers, id, prompt, |event| {
+            .send(&backend.store, &backend.providers, &backend.mcp, id, prompt, |event| {
                 events.send(event).is_ok()
             })
     })

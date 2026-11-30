@@ -22,7 +22,6 @@ pub(super) const MAX_PROVIDER_HANDOFF_BYTES: usize = 1024 * 1024;
 pub(super) enum RuntimeKind {
     Codex,
     Claude,
-    Gemini,
     Antigravity,
     Copilot,
     OpenCode,
@@ -33,7 +32,6 @@ impl RuntimeKind {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude-agent-acp",
-            Self::Gemini => "gemini",
             Self::Antigravity => "agy",
             Self::Copilot => "copilot",
             Self::OpenCode => "opencode",
@@ -139,12 +137,24 @@ pub(super) enum TraceEntry {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct MessageAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Message {
     pub turn_id: Uuid,
     pub role: MessageRole,
     pub text: String,
     pub at: u64,
     pub status: Option<TurnStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<TraceEntry>,
 }
@@ -616,6 +626,9 @@ pub(super) fn delete(store: &Store, id: Uuid) -> Result<()> {
     store.update(|data| {
         data.sessions.0.retain(|session| session.id != id);
         data.permissions.sessions.remove(&id);
+        let prefix = format!("{id}:");
+        data.attachment_links
+            .retain(|key, _| !key.starts_with(&prefix));
         Ok(())
     })
 }
@@ -744,6 +757,7 @@ impl Journal {
                     text: String::new(),
                     at: now(),
                     status: None,
+                    attachments: Vec::new(),
                     trace: Vec::new(),
                 });
             recovered.status = Some(TurnStatus::Interrupted);
@@ -838,6 +852,14 @@ pub(super) fn revert_turn(
     edit(store, id, |s| {
         s.runtime_session_id = None;
         s.last_used_at = now();
+    })?;
+    store.update(|data| {
+        for turn in &dropped_turns {
+            let prefix = format!("{id}:{turn}:");
+            data.attachment_links
+                .retain(|key, _| !key.starts_with(&prefix));
+        }
+        Ok(())
     })?;
 
     Ok(RevertResult {
@@ -1013,6 +1035,7 @@ mod tests {
                 text: "Keep this context".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1023,6 +1046,7 @@ mod tests {
                 text: "I will carry it forward".into(),
                 at: now(),
                 status: Some(TurnStatus::Completed),
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1087,6 +1111,7 @@ mod tests {
                 text: "Find this standalone phrase".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1147,6 +1172,7 @@ mod tests {
                 text: "Review the project".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1156,6 +1182,7 @@ mod tests {
             text: "Early reply".into(),
             at: now(),
             status: None,
+            attachments: Vec::new(),
             trace: vec![
                 TraceEntry::Tool {
                     id: "tool-1".into(),
@@ -1235,6 +1262,7 @@ mod tests {
                 text: "Searchable fixture text".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1308,6 +1336,7 @@ mod tests {
                 text: "first".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1318,6 +1347,7 @@ mod tests {
                 text: "first reply".into(),
                 at: now(),
                 status: Some(TurnStatus::Completed),
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1331,6 +1361,7 @@ mod tests {
                 text: "second".into(),
                 at: now(),
                 status: None,
+                attachments: Vec::new(),
                 trace: Vec::new(),
             })
             .unwrap();
@@ -1343,6 +1374,7 @@ mod tests {
                 text: "second reply".into(),
                 at: now(),
                 status: Some(TurnStatus::Completed),
+                attachments: Vec::new(),
                 trace: vec![TraceEntry::Tool {
                     id: "t1".into(),
                     tool: "edit_file".into(),

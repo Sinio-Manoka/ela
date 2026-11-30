@@ -33,15 +33,15 @@ pub(in crate::backend) fn test_connection(store: &Store, binding: ProviderBindin
             "OPENCODE_CONFIG_CONTENT",
             r#"{"permissions":[{"action":"*","resource":"*","effect":"deny"}]}"#,
         );
-        let driver =
+        let mut driver =
             Driver::spawn_with_profile(RuntimeKind::OpenCode, &mut command, Some(binding))?;
-        check_reply(&driver, &directory, &model)
+        check_reply(&mut driver, &directory, &model)
     })();
     let _ = fs::remove_dir(&directory);
     result
 }
 
-fn check_reply(driver: &Driver, directory: &Path, model: &str) -> Result<()> {
+fn check_reply(driver: &mut Driver, directory: &Path, model: &str) -> Result<()> {
     let session = driver
         .connect(
             directory,
@@ -55,7 +55,13 @@ fn check_reply(driver: &Driver, directory: &Path, model: &str) -> Result<()> {
                 "OpenCode could not start a session with {model}. Check that this model is available in OpenCode."
             ))
         })?;
-    let turn = driver.prompt(session, "Reply with OK.".into(), PermissionMode::Ask, None)?;
+    let turn = driver.prompt(
+        session,
+        "Reply with OK.".into(),
+        PermissionMode::Ask,
+        None,
+        &[],
+    )?;
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut received_text = false;
     while Instant::now() < deadline {
@@ -354,17 +360,20 @@ mod tests {
         )
         .unwrap();
         let agents = super::super::Agents::default();
+        let mcp = crate::backend::mcp::Hub::new(store.clone(), crate::backend::memory::Search::default());
         let prompt = || super::super::Prompt {
             text: "Reply with OK.".into(),
             include_global_memory: false,
             include_workspace_memory: false,
             attachments: Vec::new(),
+            attachment_source_ids: Vec::new(),
+            resolved_sources: Vec::new(),
             effort: None,
             read_only_workspace: false,
         };
         assert_eq!(
             agents
-                .send(&store, &service, session.id, prompt(), |_| true)
+                .send(&store, &service, &mcp, session.id, prompt(), |_| true)
                 .unwrap(),
             TurnStatus::Completed
         );
@@ -376,7 +385,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             agents
-                .send(&store, &service, session.id, prompt(), |_| true)
+                .send(&store, &service, &mcp, session.id, prompt(), |_| true)
                 .unwrap(),
             TurnStatus::Completed
         );

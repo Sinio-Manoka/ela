@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, LoaderCircle, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -6,10 +6,12 @@ import {
   applyMemoryGraphEdits,
   getMemoryGraph,
   type MemoryEdit,
+  type MemoryGraph,
   type MemoryNode,
   type MemoryScope,
 } from "@/lib/backend/memory";
 import type { MemoryProposal } from "@/lib/memory-proposal";
+import { KnowledgeGraphCanvas } from "./KnowledgeGraphCanvas";
 
 type Decision = "saved" | "dismissed";
 
@@ -40,15 +42,44 @@ function resolveNode(
   return graphNodes.find((node) => node.id === reference)?.id ?? null;
 }
 
+/** Stands in, at the graph's size, while Ela is still writing the proposal. */
+export function ProposalGenerating() {
+  return (
+    <div
+      role="status"
+      aria-label="Generating knowledge proposal"
+      className="relative h-80 w-full overflow-hidden rounded-lg border border-border/70 bg-background"
+    >
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 opacity-40 [background-image:radial-gradient(var(--muted-foreground)_1px,transparent_1px)] [background-size:24px_24px]"
+      />
+      <div aria-hidden="true" className="absolute inset-0 blur-2xl">
+        <span className="proposal-blob absolute top-[18%] left-[12%] size-24 rounded-full bg-primary/40" />
+        <span className="proposal-blob absolute top-[48%] left-[42%] size-28 rounded-full bg-primary/30 [animation-delay:400ms]" />
+        <span className="proposal-blob absolute top-[22%] left-[68%] size-20 rounded-full bg-primary/35 [animation-delay:800ms]" />
+        <span className="proposal-blob absolute top-[62%] left-[20%] size-16 rounded-full bg-primary/25 [animation-delay:1200ms]" />
+      </div>
+      <div aria-hidden="true" className="proposal-shimmer absolute inset-0" />
+      <p className="absolute inset-0 grid place-items-center text-xs font-medium text-muted-foreground">
+        Generating knowledge proposal…
+      </p>
+    </div>
+  );
+}
+
 export function MemoryProposalReview({
   proposal,
   turnId,
+  superseded = false,
   workspaceId,
   allowGlobal,
   allowWorkspace,
 }: {
   proposal: MemoryProposal;
   turnId: string;
+  /** A newer proposal in this chat replaced this one, so it can no longer be approved. */
+  superseded?: boolean;
   workspaceId: string | null;
   allowGlobal: boolean;
   allowWorkspace: boolean;
@@ -64,11 +95,6 @@ export function MemoryProposalReview({
       ? allowGlobal
       : allowWorkspace && workspaceId !== null;
   const targetScope = toScope(proposal, workspaceId);
-  const nodeNames = new Map<string, string>();
-  for (const node of proposal.nodes) {
-    const reference = node.key ?? node.id;
-    if (reference) nodeNames.set(reference, node.title);
-  }
 
   function recordDecision(next: Decision) {
     setDecision(next);
@@ -157,78 +183,71 @@ export function MemoryProposalReview({
   const scopeName =
     proposal.scope === "global" ? "Global knowledge" : "Project knowledge";
 
-  return (
-    <section
-      aria-label="Review knowledge proposal"
-      className="max-w-2xl rounded-lg border border-primary/25 bg-primary/[0.035] p-3"
-    >
-      <header className="flex items-center justify-between gap-3">
-        <div>
-          <p className="text-xs font-medium">Knowledge proposal</p>
-          <p className="mt-0.5 text-[10px] text-muted-foreground">
-            {scopeName} · Review before saving
-          </p>
-        </div>
-        {decision === "saved" ? (
-          <span className="inline-flex items-center gap-1 text-[10px] text-primary">
-            <Check className="size-3" aria-hidden="true" />
-            Saved
-          </span>
-        ) : decision === "dismissed" ? (
-          <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
-            <X className="size-3" aria-hidden="true" />
-            Dismissed
-          </span>
-        ) : null}
-      </header>
+  const graph = useMemo<MemoryGraph>(() => {
+    const items = new Map<string, MemoryProposal["nodes"][number] | null>();
+    for (const node of proposal.nodes) {
+      const reference = node.key ?? node.id;
+      if (reference) items.set(reference, node);
+    }
+    // Links to items already saved in the graph still get a node to attach to.
+    for (const edge of proposal.edges) {
+      for (const reference of [edge.source, edge.target]) {
+        if (!items.has(reference)) items.set(reference, null);
+      }
+    }
+    return {
+      revision: 0,
+      nodes: [...items].map(([id, node]) => ({
+        id,
+        kind: node?.kind ?? "note",
+        title: node?.title ?? "Existing item",
+        content: node?.content ?? "",
+      })),
+      edges: proposal.edges.map((edge, index) => ({ id: String(index), ...edge })),
+    };
+  }, [proposal]);
 
-      <div className="mt-3 space-y-2">
-        {proposal.nodes.map((node) => (
-          <article
-            key={node.id ?? node.key}
-            className="rounded-md border border-border/70 bg-background/70 px-2.5 py-2"
-          >
-            <p className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
-              {node.kind}
-            </p>
-            <h3 className="mt-0.5 text-xs font-medium">{node.title}</h3>
-            {node.content && (
-              <p className="mt-1 whitespace-pre-wrap text-[11px] leading-relaxed text-muted-foreground">
-                {node.content}
-              </p>
-            )}
-          </article>
-        ))}
-        {proposal.edges.map((edge, index) => (
-          <p
-            key={`${edge.source}-${edge.target}-${index}`}
-            className="flex flex-wrap items-center gap-x-1.5 rounded-md border border-border/70 bg-background/70 px-2.5 py-2 text-[11px]"
-          >
-            <span className="font-medium">
-              {nodeNames.get(edge.source) ?? edge.source.slice(0, 8)}
-            </span>
-            <span className="text-primary">{edge.relation}</span>
-            <span className="font-medium">
-              {nodeNames.get(edge.target) ?? edge.target.slice(0, 8)}
-            </span>
-          </p>
-        ))}
-      </div>
+  if (superseded && !decision) {
+    return (
+      <p className="text-[11px] text-muted-foreground">
+        Replaced by a newer knowledge proposal below.
+      </p>
+    );
+  }
+
+  return (
+    <section aria-label="Review knowledge proposal" className="w-full space-y-2">
+      <KnowledgeGraphCanvas
+        graph={graph}
+        layoutKey={`proposal:${turnId}`}
+        readOnly
+        className="relative h-80 w-full overflow-hidden rounded-lg border border-border/70 bg-background"
+      />
 
       {error && (
-        <p role="alert" className="mt-2 text-[11px] text-destructive">
+        <p role="alert" className="text-[11px] text-destructive">
           {error}
         </p>
       )}
       {!scopeAllowed && !decision && (
-        <p className="mt-2 text-[11px] text-destructive">
+        <p className="text-[11px] text-destructive">
           Enable {proposal.scope === "global" ? "global" : "project"} memory in
           this chat to approve this proposal.
         </p>
       )}
 
-      {!decision && (
-        <footer className="mt-3 flex justify-end gap-2">
+      {decision === "saved" ? (
+        <p className="inline-flex items-center gap-1 text-[11px] text-primary">
+          <Check className="size-3" aria-hidden="true" />
+          Saved to {scopeName.toLowerCase()}
+        </p>
+      ) : decision === "dismissed" ? (
+        <p className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+          <X className="size-3" aria-hidden="true" />
+          Dismissed
+        </p>
+      ) : (
+        <div className="flex items-center justify-end gap-2">
           <Button
             type="button"
             variant="ghost"
@@ -253,7 +272,7 @@ export function MemoryProposalReview({
             )}
             {saving ? "Saving…" : "Approve & save"}
           </Button>
-        </footer>
+        </div>
       )}
     </section>
   );

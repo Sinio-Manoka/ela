@@ -1,228 +1,257 @@
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Background,
+  BackgroundVariant,
+  Handle,
+  MarkerType,
+  Position,
+  ReactFlow,
+  applyNodeChanges,
+  useStore,
+  type Edge,
+  type Node,
+  type NodeChange,
+  type NodeProps,
+  type NodeTypes,
+  type ReactFlowInstance,
+  type XYPosition,
+} from "@xyflow/react";
+import { Maximize, Minus, Plus, RotateCcw } from "lucide-react";
+import { toast } from "sonner";
 
-import type { MemoryGraph, MemoryNode } from "@/lib/backend/memory";
+import { Button } from "@/components/ui/button";
+import type { MemoryGraph, MemoryNodeKind } from "@/lib/backend/memory";
+import { useTheme } from "@/lib/themes";
+import { layout, NODE_HEIGHT, NODE_WIDTH, shortLabel } from "./knowledge-layout";
 
-const WIDTH = 900;
-const HEIGHT = 620;
-const CENTER = { x: WIDTH / 2, y: HEIGHT / 2 };
-
-const NODE_COLORS: Record<MemoryNode["kind"], string> = {
-  fact: "var(--primary)",
-  decision: "var(--chart-3)",
-  preference: "var(--chart-2)",
-  convention: "var(--chart-5)",
-  note: "var(--muted-foreground)",
-};
-
-interface Point {
-  x: number;
-  y: number;
-}
-
-function graphPositions(
-  graph: MemoryGraph,
-  selectedNodeId: string | null,
-): Map<string, Point> {
-  const degree = new Map(graph.nodes.map((node) => [node.id, 0]));
-  const neighbors = new Map<string, Set<string>>();
-  for (const edge of graph.edges) {
-    degree.set(edge.source, (degree.get(edge.source) ?? 0) + 1);
-    degree.set(edge.target, (degree.get(edge.target) ?? 0) + 1);
-    neighbors.set(edge.source, (neighbors.get(edge.source) ?? new Set()).add(edge.target));
-    neighbors.set(edge.target, (neighbors.get(edge.target) ?? new Set()).add(edge.source));
+function loadPositions(key: string): Record<string, XYPosition> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return Object.fromEntries(
+      Object.entries(raw).filter((entry): entry is [string, XYPosition] => {
+        const value: unknown = entry[1];
+        return typeof value === "object" && value !== null &&
+          "x" in value && "y" in value &&
+          typeof value.x === "number" && Number.isFinite(value.x) &&
+          typeof value.y === "number" && Number.isFinite(value.y);
+      }),
+    );
+  } catch {
+    return {};
   }
-
-  const focus =
-    graph.nodes.find((node) => node.id === selectedNodeId) ??
-    [...graph.nodes].sort(
-      (left, right) =>
-        (degree.get(right.id) ?? 0) - (degree.get(left.id) ?? 0),
-    )[0];
-  if (!focus) return new Map();
-
-  const adjacent = new Set(neighbors.get(focus.id) ?? []);
-  const firstRing = graph.nodes.filter(
-    (node) => node.id !== focus.id && adjacent.has(node.id),
-  );
-  const outerRing = graph.nodes.filter(
-    (node) => node.id !== focus.id && !adjacent.has(node.id),
-  );
-  const points = new Map<string, Point>([[focus.id, CENTER]]);
-
-  const placeRing = (nodes: MemoryNode[], radius: number, phase: number) => {
-    nodes.forEach((node, index) => {
-      const angle = phase + (2 * Math.PI * index) / Math.max(nodes.length, 1);
-      points.set(node.id, {
-        x: CENTER.x + Math.cos(angle) * radius,
-        y: CENTER.y + Math.sin(angle) * radius,
-      });
-    });
-  };
-
-  placeRing(firstRing, firstRing.length > 10 ? 180 : 145, -Math.PI / 2);
-  placeRing(outerRing, 260, Math.PI / Math.max(outerRing.length, 1));
-  return points;
 }
 
-function edgePath(start: Point, end: Point, offset: number) {
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const length = Math.max(Math.hypot(dx, dy), 1);
-  const curve = {
-    x: (start.x + end.x) / 2 - (dy / length) * offset,
-    y: (start.y + end.y) / 2 + (dx / length) * offset,
-  };
-  const label = {
-    x: start.x * 0.25 + curve.x * 0.5 + end.x * 0.25,
-    y: start.y * 0.25 + curve.y * 0.5 + end.y * 0.25,
-  };
-  return {
-    d: `M ${start.x} ${start.y} Q ${curve.x} ${curve.y} ${end.x} ${end.y}`,
-    label,
-  };
+function savePositions(key: string, positions: Record<string, XYPosition>) {
+  try {
+    localStorage.setItem(key, JSON.stringify(positions));
+  } catch {
+    toast.error("Could not save graph positions. Your changes will last only in this view.");
+  }
 }
 
-function shortLabel(text: string, limit = 22) {
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+/** A card with a connection dot only on the sides that actually have a link. */
+function KnowledgeNode({ data }: NodeProps) {
+  return (
+    <>
+      {data.incoming === true && <Handle type="target" position={Position.Left} isConnectable={false} />}
+      {data.label as ReactNode}
+      {data.outgoing === true && <Handle type="source" position={Position.Right} isConnectable={false} />}
+    </>
+  );
+}
+
+const nodeTypes: NodeTypes = { knowledge: KnowledgeNode };
+
+/** Dots keep one size and spacing on screen however far the graph is zoomed. */
+function GraphDots({ color }: { color: string }) {
+  const zoom = useStore((state) => state.transform[2]);
+  return (
+    <Background
+      variant={BackgroundVariant.Dots}
+      gap={28 / zoom}
+      size={2 / zoom}
+      color={`color-mix(in oklch, ${color} 55%, transparent)`}
+    />
+  );
 }
 
 export function KnowledgeGraphCanvas({
   graph,
-  selectedNodeId,
+  layoutKey,
+  selectedNodeId = null,
   onSelectNode,
+  onOpenNode,
+  readOnly = false,
+  className,
 }: {
   graph: MemoryGraph;
-  selectedNodeId: string | null;
-  onSelectNode: (id: string) => void;
+  layoutKey: string;
+  selectedNodeId?: string | null;
+  onSelectNode?: (id: string | null) => void;
+  onOpenNode?: (id: string) => void;
+  /** A look-only preview: pan to inspect, but no selecting, dragging, zooming or toolbar. */
+  readOnly?: boolean;
+  className?: string;
 }) {
-  const points = useMemo(
-    () => graphPositions(graph, selectedNodeId),
-    [graph, selectedNodeId],
+  const { theme, effectiveAccent } = useTheme();
+  const flow = useRef<ReactFlowInstance | null>(null);
+  const storageKey = `ela:knowledge-layout:v1:${layoutKey}`;
+  const positions = useRef(loadPositions(storageKey));
+  const [nodes, setNodes] = useState<Node[]>([]);
+  const colors = theme.colors;
+  const palette: Record<MemoryNodeKind, string> = useMemo(() => ({
+    fact: effectiveAccent,
+    decision: colors.chart3 ?? colors.primary,
+    preference: colors.chart2 ?? colors.primary,
+    convention: colors.chart5 ?? colors.primary,
+    note: colors.mutedForeground,
+  }), [colors, effectiveAccent]);
+
+  const makeNodes = useCallback((reset = false): Node[] => {
+    const computed = layout(graph);
+    const sources = new Set(graph.edges.map((edge) => edge.source));
+    const targets = new Set(graph.edges.map((edge) => edge.target));
+    return graph.nodes.map((node) => ({
+      id: node.id,
+      type: "knowledge",
+      position: (!reset && positions.current[node.id]) || computed.get(node.id) || { x: 0, y: 0 },
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
+      data: {
+        incoming: targets.has(node.id),
+        outgoing: sources.has(node.id),
+        label: (
+          <div className="flex h-full flex-col justify-center gap-1 text-left">
+            <span className="text-[10px] font-medium uppercase tracking-wide" style={{ color: palette[node.kind] }}>
+              {node.kind}
+            </span>
+            <span className="break-words text-xs font-semibold leading-tight">{shortLabel(node.title)}</span>
+          </div>
+        ),
+      },
+      ariaLabel: `${node.title}, ${node.kind}`,
+      style: {
+        width: NODE_WIDTH,
+        minHeight: NODE_HEIGHT,
+        padding: "10px 14px",
+        border: `1px solid ${colors.border}`,
+        borderRadius: 8,
+        background: colors.card,
+        color: colors.foreground,
+        boxShadow: "0 3px 14px rgba(0,0,0,0.12)",
+      },
+    }));
+  }, [colors, graph, palette]);
+
+  useEffect(() => {
+    setNodes(makeNodes());
+    requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
+  }, [makeNodes]);
+
+  const displayNodes = useMemo<Node[]>(
+    () => nodes.map((node) => ({
+      ...node,
+      selected: node.id === selectedNodeId,
+      style: {
+        ...node.style,
+        borderColor: node.id === selectedNodeId ? effectiveAccent : colors.border,
+      },
+    })),
+    [nodes, selectedNodeId, effectiveAccent, colors.border],
   );
+  const edges = useMemo<Edge[]>(() => graph.edges.map((edge) => {
+    const highlighted = selectedNodeId === edge.source || selectedNodeId === edge.target;
+    const color = highlighted ? effectiveAccent : colors.mutedForeground;
+    return {
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      type: "default",
+      label: highlighted || readOnly ? edge.relation : undefined,
+      labelStyle: { fill: colors.foreground, fontSize: 10 },
+      labelBgStyle: { fill: colors.card },
+      labelBgPadding: [6, 3],
+      labelBgBorderRadius: 4,
+      markerEnd: { type: MarkerType.ArrowClosed, color },
+      style: { stroke: color, strokeWidth: highlighted ? 2 : 1.4, opacity: selectedNodeId && !highlighted ? 0.3 : 0.7 },
+    };
+  }), [graph.edges, selectedNodeId, colors, effectiveAccent, readOnly]);
+
+  const onNodesChange = useCallback((changes: NodeChange<Node>[]) => {
+    setNodes((current) => applyNodeChanges(changes, current));
+    const moved = changes.filter((change) => change.type === "position" && change.position && !change.dragging);
+    if (moved.length) {
+      for (const change of moved) {
+        if (change.type === "position" && change.position) positions.current[change.id] = change.position;
+      }
+      savePositions(storageKey, positions.current);
+    }
+  }, [storageKey]);
+
+  function cleanUp() {
+    for (const node of graph.nodes) delete positions.current[node.id];
+    savePositions(storageKey, positions.current);
+    setNodes(makeNodes(true));
+    requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
+  }
 
   return (
-    <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-border/70 bg-background/45">
-      <svg
-        role="group"
-        aria-label={`Knowledge graph with ${graph.nodes.length} nodes and ${graph.edges.length} relationships`}
-        viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-        className="block h-full min-h-[440px] w-full min-w-[620px]"
+    <div
+      className={className ?? "relative min-h-[360px] min-w-0 flex-1 overflow-hidden bg-background"}
+      aria-label={readOnly ? "Knowledge graph preview" : "Interactive knowledge graph"}
+      onKeyDownCapture={(event) => {
+        if (readOnly || event.key !== "Enter" || !(event.target instanceof HTMLElement)) return;
+        const nodeId = event.target.closest(".react-flow__node")?.getAttribute("data-id");
+        if (nodeId) { event.preventDefault(); event.stopPropagation(); onOpenNode?.(nodeId); }
+      }}
+    >
+      {nodes.length > 0 && <ReactFlow
+        nodes={displayNodes}
+        edges={edges}
+        onNodesChange={onNodesChange}
+        onNodeClick={readOnly ? undefined : (_, node) => onSelectNode?.(node.id)}
+        onNodeDoubleClick={readOnly ? undefined : (_, node) => onOpenNode?.(node.id)}
+        onPaneClick={readOnly ? undefined : () => onSelectNode?.(null)}
+        onInit={(instance) => { flow.current = instance; }}
+        nodesConnectable={false}
+        nodesDraggable={!readOnly}
+        nodesFocusable={!readOnly}
+        elementsSelectable={!readOnly}
+        edgesFocusable={false}
+        panOnDrag
+        zoomOnScroll={!readOnly}
+        zoomOnPinch
+        preventScrolling={!readOnly}
+        deleteKeyCode={null}
+        nodeTypes={nodeTypes}
+        proOptions={{ hideAttribution: true }}
+        fitView
+        fitViewOptions={{ padding: 0.2 }}
+        minZoom={0.1}
+        maxZoom={2}
+        zoomOnDoubleClick={false}
       >
-        <defs>
-          <pattern
-            id="knowledge-grid"
-            width="28"
-            height="28"
-            patternUnits="userSpaceOnUse"
-          >
-            <circle cx="1" cy="1" r="0.8" fill="var(--border)" />
-          </pattern>
-          <marker
-            id="knowledge-arrow"
-            markerWidth="8"
-            markerHeight="8"
-            refX="6"
-            refY="3"
-            orient="auto"
-            markerUnits="strokeWidth"
-          >
-            <path d="M0,0 L0,6 L7,3 z" fill="var(--muted-foreground)" />
-          </marker>
-        </defs>
-        <rect width={WIDTH} height={HEIGHT} fill="url(#knowledge-grid)" />
-
-        <g aria-label="Relationships">
-          {graph.edges.map((edge, index) => {
-            const start = points.get(edge.source);
-            const end = points.get(edge.target);
-            if (!start || !end) return null;
-            const curve = edgePath(start, end, (index % 3 - 1) * 12);
-            const labelWidth = Math.min(150, edge.relation.length * 5.7 + 14);
-            return (
-              <g key={edge.id}>
-                <path
-                  d={curve.d}
-                  fill="none"
-                  stroke="var(--muted-foreground)"
-                  strokeOpacity="0.38"
-                  strokeWidth="1.25"
-                  markerEnd="url(#knowledge-arrow)"
-                />
-                <rect
-                  x={curve.label.x - labelWidth / 2}
-                  y={curve.label.y - 8}
-                  width={labelWidth}
-                  height="16"
-                  rx="4"
-                  fill="var(--background)"
-                  fillOpacity="0.94"
-                />
-                <text
-                  x={curve.label.x}
-                  y={curve.label.y + 3}
-                  textAnchor="middle"
-                  fontSize="9"
-                  fill="var(--muted-foreground)"
-                >
-                  {shortLabel(edge.relation, 24)}
-                </text>
-              </g>
-            );
-          })}
-        </g>
-
-        <g aria-label="Knowledge nodes">
-          {graph.nodes.map((node) => {
-            const point = points.get(node.id);
-            if (!point) return null;
-            const selected = node.id === selectedNodeId;
-            return (
-              <g
-                key={node.id}
-                role="button"
-                aria-label={`${node.kind}: ${node.title}`}
-                aria-pressed={selected}
-                tabIndex={0}
-                onClick={() => onSelectNode(node.id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    onSelectNode(node.id);
-                  }
-                }}
-                className="group cursor-pointer outline-none focus-visible:outline-none"
-              >
-                <circle
-                  cx={point.x}
-                  cy={point.y}
-                  r={selected ? 31 : 26}
-                  fill="var(--card)"
-                  stroke={NODE_COLORS[node.kind]}
-                  strokeOpacity={selected ? 1 : 0.68}
-                  strokeWidth={selected ? 2.5 : 1.5}
-                  className="transition-[r,stroke-opacity] duration-150 group-focus-visible:stroke-foreground"
-                />
-                <circle
-                  cx={point.x}
-                  cy={point.y}
-                  r="3"
-                  fill={NODE_COLORS[node.kind]}
-                />
-                <text
-                  x={point.x}
-                  y={point.y + 43}
-                  textAnchor="middle"
-                  fontSize="11"
-                  fill="var(--foreground)"
-                >
-                  {shortLabel(node.title)}
-                </text>
-                <title>{`${node.kind}: ${node.title}`}</title>
-              </g>
-            );
-          })}
-        </g>
-      </svg>
+        <GraphDots color={colors.mutedForeground} />
+      </ReactFlow>}
+      <div className="absolute top-3 left-3 flex items-center gap-1 rounded-lg border border-border/70 bg-card/95 p-1 shadow-sm">
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom in" title="Zoom in" onClick={() => void flow.current?.zoomIn()}>
+          <Plus className="size-3.5" />
+        </Button>
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom out" title="Zoom out" onClick={() => void flow.current?.zoomOut()}>
+          <Minus className="size-3.5" />
+        </Button>
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Fit graph" title="Fit graph" onClick={() => void flow.current?.fitView({ padding: 0.2 })}>
+          <Maximize className="size-3.5" />
+        </Button>
+        {!readOnly && <>
+          <span className="mx-1 h-4 w-px bg-border" />
+          <Button type="button" variant="ghost" size="xs" className="gap-1.5" onClick={cleanUp}>
+            <RotateCcw className="size-3" />
+            Clean up
+          </Button>
+        </>}
+      </div>
     </div>
   );
 }

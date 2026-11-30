@@ -1,9 +1,12 @@
+mod attachments;
 mod ide;
 mod local;
+mod mcp;
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use tauri::{Runtime, State, ipc::Invoke};
+use tauri::{AppHandle, Runtime, State, ipc::Invoke};
+use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 use super::{
@@ -28,6 +31,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         get_memory_graph,
         view_memory_graphs,
         search_memory_graph,
+        query_memory_graph,
         apply_memory_graph_edits,
         list_providers,
         save_provider,
@@ -41,6 +45,8 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         local::probe_runtime,
         local::install_runtime,
         local::start_runtime_sign_in,
+        local::runtime_has_api_key,
+        local::set_runtime_api_key,
         ide::list_provider_models,
         local::list_runtime_models,
         ide::set_session_model,
@@ -57,6 +63,10 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         local::search_sessions,
         local::search_standalone_sessions,
         ide::send_agent_prompt,
+        attachments::pick_chat_attachments,
+        attachments::read_chat_attachment,
+        attachments::release_chat_attachments,
+        attachments::act_on_pdf_attachment,
         ide::cancel_agent_turn,
         ide::answer_agent_approval,
         ide::list_workspace_files,
@@ -92,7 +102,43 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         add_permission_rule,
         remove_permission_rule,
         revert_session_turn,
+        export_theme_json,
+        mcp::list_mcp_servers,
+        mcp::save_mcp_server,
+        mcp::remove_mcp_server,
+        mcp::check_mcp_server,
+        mcp::set_mcp_token,
+        mcp::sign_in_mcp_server,
+        mcp::cancel_mcp_sign_in,
+        mcp::sign_out_mcp_server,
     ]
+}
+
+#[tauri::command]
+async fn export_theme_json<R: Runtime>(app: AppHandle<R>, json: String) -> Result<bool> {
+    if json.len() > 1024 * 1024 {
+        return Err(Error::InvalidInput("The theme JSON is too large."));
+    }
+    let _: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|_| Error::InvalidInput("The theme JSON is invalid."))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("JSON", &["json"])
+            .set_file_name("ela-theme.json")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file
+            .into_path()
+            .map_err(|error| Error::Unavailable(error.to_string()))?;
+        std::fs::write(path, json)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| Error::Storage(error.to_string()))?
 }
 
 async fn run<T: Send + 'static>(
@@ -170,6 +216,18 @@ async fn search_memory_graph(
 ) -> Result<Graph> {
     run(backend, move |backend| {
         memory::search(&backend.store, scope, &query)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn query_memory_graph(
+    backend: State<'_, Backend>,
+    scope: Scope,
+    query: String,
+) -> Result<memory::Answer> {
+    run(backend, move |backend| {
+        backend.knowledge_search.query(&backend.store, scope, &query)
     })
     .await
 }

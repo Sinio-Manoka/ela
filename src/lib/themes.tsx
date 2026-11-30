@@ -8,6 +8,8 @@ import {
   type ReactNode,
 } from "react";
 import { BUNDLED_FONTS, resolveFontStack } from "@/lib/system-fonts";
+import { recentThemeIds, recordRecentTheme } from "@/lib/recent-themes";
+import { EDITOR_THEMES } from "@/lib/editor-themes";
 
 export type ThemeAppearance = "dark" | "light";
 
@@ -73,6 +75,7 @@ const ACTIVE_THEME_KEY = "ela:theme-active:v1";
 const CUSTOM_THEMES_KEY = "ela:theme-custom:v1";
 const FONT_OVERRIDE_KEY = "ela:font-override:v1";
 const ACCENT_OVERRIDE_KEY = "ela:accent-override:v1";
+const RECENT_THEMES_KEY = "ela:theme-recent:v1";
 
 export const BUILTIN_THEMES: readonly ElaTheme[] = [
   {
@@ -219,6 +222,7 @@ export const BUILTIN_THEMES: readonly ElaTheme[] = [
       chart5: "#059669",
     },
   },
+  ...EDITOR_THEMES,
 ];
 
 const COLOR_VAR_MAP: ReadonlyArray<[keyof ElaThemeColors, string]> = [
@@ -297,9 +301,8 @@ export function applyTheme(
 
   for (const [key, cssVar] of COLOR_VAR_MAP) {
     const value = theme.colors[key];
-    if (value) {
-      root.style.setProperty(cssVar, value);
-    }
+    if (value) root.style.setProperty(cssVar, value);
+    else root.style.removeProperty(cssVar);
   }
 
   const effectivePrimary = accentOverride ?? theme.colors.primary;
@@ -327,6 +330,8 @@ export function applyTheme(
 
   if (theme.radius) {
     root.style.setProperty("--radius", theme.radius);
+  } else {
+    root.style.removeProperty("--radius");
   }
 
   const meta = document.querySelector<HTMLMetaElement>(
@@ -439,6 +444,18 @@ function loadActiveThemeId(): string {
   }
 }
 
+function loadRecentThemes(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_THEMES_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadFontOverride(): FontId | null {
   try {
     const raw = localStorage.getItem(FONT_OVERRIDE_KEY);
@@ -469,12 +486,14 @@ function loadAccentOverride(): string | null {
 interface ThemeContextValue {
   theme: ElaTheme;
   themes: ElaTheme[];
+  recentThemes: ElaTheme[];
   customThemes: ElaTheme[];
   fontOverride: FontId | null;
   effectiveFont: FontId;
   accentOverride: string | null;
   effectiveAccent: string;
   selectTheme: (id: string) => void;
+  previewTheme: (id: string | null) => void;
   importTheme: (json: string) => ElaTheme;
   removeCustomTheme: (id: string) => void;
   setFontOverride: (font: FontId | null) => void;
@@ -486,6 +505,10 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [customThemes, setCustomThemes] = useState<ElaTheme[]>(loadCustomThemes);
   const [activeId, setActiveId] = useState<string>(loadActiveThemeId);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [recentIds, setRecentIds] = useState<string[]>(() =>
+    recordRecentTheme(loadRecentThemes(), loadActiveThemeId()),
+  );
   const [fontOverride, setFontOverrideState] = useState<FontId | null>(
     loadFontOverride,
   );
@@ -504,23 +527,42 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     () => themes.find((t) => t.id === activeId) ?? BUILTIN_THEMES[0],
     [themes, activeId],
   );
+  const recentThemes = useMemo(() => {
+    const ids = recentThemeIds(themes.map((item) => item.id), theme.id, recentIds);
+    return ids.flatMap((id) => {
+      const item = themes.find((candidate) => candidate.id === id);
+      return item ? [item] : [];
+    });
+  }, [themes, theme.id, recentIds]);
 
   const effectiveFont: FontId =
     fontOverride ?? theme.defaultFont ?? "space-grotesk";
   const effectiveAccent = accentOverride ?? theme.colors.primary;
 
   useEffect(() => {
-    applyTheme(theme, fontOverride, accentOverride);
+    const preview = themes.find((item) => item.id === previewId);
+    applyTheme(
+      preview ?? theme,
+      preview ? null : fontOverride,
+      preview ? null : accentOverride,
+    );
+  }, [theme, themes, previewId, fontOverride, accentOverride]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(ACTIVE_THEME_KEY, theme.id);
     } catch {
       // Ignore storage errors.
     }
-  }, [theme, fontOverride, accentOverride]);
+  }, [theme.id]);
 
-  const selectTheme = useCallback((id: string) => {
-    setActiveId(id);
-  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_THEMES_KEY, JSON.stringify(recentIds));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [recentIds]);
 
   const setFontOverride = useCallback((font: FontId | null) => {
     setFontOverrideState(font);
@@ -550,6 +592,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const selectTheme = useCallback((id: string) => {
+    setPreviewId(null);
+    setAccentOverride(null);
+    setFontOverride(null);
+    setActiveId(id);
+    setRecentIds((previous) => recordRecentTheme(previous, id));
+  }, [setAccentOverride, setFontOverride]);
+
   const importTheme = useCallback((json: string): ElaTheme => {
     const parsed = parseThemeJson(json);
     setCustomThemes((prev) => {
@@ -561,9 +611,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       }
       return next;
     });
-    setActiveId(parsed.id);
+    selectTheme(parsed.id);
     return parsed;
-  }, []);
+  }, [selectTheme]);
 
   const removeCustomTheme = useCallback(
     (id: string) => {
@@ -577,22 +627,24 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         return next;
       });
       if (activeId === id) {
-        setActiveId(BUILTIN_THEMES[0].id);
+        selectTheme(BUILTIN_THEMES[0].id);
       }
     },
-    [activeId],
+    [activeId, selectTheme],
   );
 
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
       themes,
+      recentThemes,
       customThemes,
       fontOverride,
       effectiveFont,
       accentOverride,
       effectiveAccent,
       selectTheme,
+      previewTheme: setPreviewId,
       importTheme,
       removeCustomTheme,
       setFontOverride,
@@ -601,6 +653,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     [
       theme,
       themes,
+      recentThemes,
       customThemes,
       fontOverride,
       effectiveFont,

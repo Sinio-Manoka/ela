@@ -4,6 +4,13 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--ela-mcp-stdio") {
+        if let Err(error) = backend::relay_stdio() {
+            eprintln!("Ela MCP bridge: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = tracing_subscriber::fmt().try_init() {
         eprintln!("Failed to initialize application logging: {error}");
     }

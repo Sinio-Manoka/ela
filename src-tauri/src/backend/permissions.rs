@@ -269,6 +269,16 @@ pub(super) fn evaluate(
     request: &PermissionRequest,
 ) -> Result<Verdict> {
     let Some(workspace_id) = workspace_id else {
+        if request.tool == ToolCategory::Mcp {
+            return store.read(|data| {
+                let state = PermissionState {
+                    global: PolicyLevel { mode: Some(PermissionMode::Ask), ..data.permissions.global.clone() },
+                    workspaces: HashMap::new(),
+                    sessions: HashMap::new(),
+                };
+                Ok(evaluate_state(&state, Uuid::nil(), session_id, request))
+            });
+        }
         return Ok(Verdict::Deny);
     };
     store.read(|data| {
@@ -634,5 +644,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn standalone_mcp_uses_global_rules_but_never_inherits_allow_all() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let session = sessions::create_standalone(&store, RuntimeKind::Codex, "MCP".into(), None).unwrap();
+        set_mode(&store, PermissionScope::Global, Some(PermissionMode::AllowAll)).unwrap();
+        let request = PermissionRequest { tool: ToolCategory::Mcp,
+            targets: vec!["mcp:fixture:echo".into()], can_allow: true };
+        assert_eq!(evaluate(&store, None, session.id, &request).unwrap(), Verdict::Ask);
+        store.update(|data| {
+            data.permissions.global.allow.push(PermissionRule { id: Uuid::new_v4(),
+                tool: ToolCategory::Mcp, pattern: Some("mcp:fixture:*".into()), note: None });
+            Ok(())
+        }).unwrap();
+        assert_eq!(evaluate(&store, None, session.id, &request).unwrap(), Verdict::Allow);
+        assert_eq!(evaluate(&store, None, session.id, &cmd("anything")).unwrap(), Verdict::Deny);
+        store.update(|data| {
+            data.permissions.global.deny.push(PermissionRule { id: Uuid::new_v4(),
+                tool: ToolCategory::Mcp, pattern: Some("*".into()), note: None });
+            Ok(())
+        }).unwrap();
+        assert_eq!(evaluate(&store, None, session.id, &request).unwrap(), Verdict::Deny);
     }
 }

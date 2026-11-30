@@ -14,6 +14,345 @@ use crate::backend::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
+fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
+    use crate::backend::{mcp, store::Store};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Finished<'a>(&'a AtomicBool);
+    impl Drop for Finished<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let installed = Store::new(std::path::PathBuf::from(
+        std::env::var("ELA_TEST_RUNTIME_STORE")
+            .expect("Set ELA_TEST_RUNTIME_STORE to Ela's runtime installation directory parent"),
+    ));
+    let exe = std::path::PathBuf::from(
+        std::env::var("ELA_TEST_RELAY_EXE").expect("Set ELA_TEST_RELAY_EXE"),
+    );
+    let hub = mcp::Hub::new(store.clone(), memory::Search::default());
+    hub.save(
+        None,
+        mcp::Settings {
+            name: "Synthetic MCP smoke".into(),
+            enabled: true,
+            transport: mcp::Transport::Stdio {
+                command: process::executable("node")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .into(),
+                args: vec![
+                    "--eval".into(),
+                    include_str!("../mcp/fixture.cjs").into(),
+                    "--".into(),
+                    "stdio".into(),
+                ],
+                env_vars: vec![],
+            },
+        },
+    )
+    .unwrap();
+    add_memory_note(
+        &store,
+        Scope::Global,
+        "The synthetic lighthouse verification code is LANTERN-731.",
+        0,
+    )
+    .unwrap();
+    let session = sessions::create_standalone(&store, kind, "MCP smoke".into(), None).unwrap();
+    if let Ok(model) = std::env::var(format!(
+        "ELA_TEST_MODEL_{}",
+        kind.program().to_ascii_uppercase().replace('-', "_")
+    )) {
+        sessions::set_model(&store, session.id, Some(model)).unwrap();
+    }
+    let agents = Agents::default();
+    for pass in 0..2 {
+        let knowledge = std::cell::Cell::new(false);
+        let external = std::cell::Cell::new(false);
+        let approvals = std::cell::Cell::new(0);
+        let external_approvals = std::cell::Cell::new(0);
+        let mut input = prompt(false);
+        input.include_global_memory = true;
+        input.text = format!(
+            "This is a synthetic integration test. Do not use files, shell, web, skills, or subagents. \
+            You MUST invoke Ela's query_knowledge tool once with query 'synthetic lighthouse verification code', \
+            then invoke the external tool whose description begins 'Synthetic MCP smoke / echo.' once \
+            with arguments {{\"value\":\"smoke-{pass}\"}}. Request approval normally if needed. \
+            After both tools return, reply only with the lighthouse code and the echoed value. Do not propose knowledge edits."
+        );
+        let done = AtomicBool::new(false);
+        let status = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for _ in 0..1800 {
+                    if done.load(Ordering::Relaxed) { return; }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = agents.cancel(session.id);
+            });
+            let _finished = Finished(&done);
+            let result = agents.run(&store, session.id, input, |event| {
+                match event {
+                    AgentEvent::Approval { approval_id, method, details, can_allow, .. } => {
+                        eprintln!("{kind:?} native/central approval: {method} {details}");
+                        assert!(can_allow, "Runtime omitted an actionable approval");
+                        assert!(
+                            method == "ela/mcp/requestApproval" || method == "ela/mcp/nativeApproval",
+                            "Unexpected native approval requires adapter identification, not a bypass"
+                        );
+                        if method == "ela/mcp/requestApproval" {
+                            assert_eq!(details["toolCall"]["rawInput"]["value"], format!("smoke-{pass}"));
+                            external_approvals.set(external_approvals.get() + 1);
+                        }
+                        approvals.set(approvals.get() + 1);
+                        agents.answer(session.id, approval_id, Decision::AllowOnce).unwrap();
+                    }
+                    AgentEvent::Update { data, .. } => {
+                        assert_ne!(data["update"]["status"], "failed", "{kind:?} tool failure: {data}");
+                        assert_ne!(data["item"]["status"], "failed", "{kind:?} tool failure: {data}");
+                        let title = data["update"]["title"].as_str().unwrap_or("");
+                        if data["update"]["status"] == "completed" {
+                            knowledge.set(knowledge.get() || title == "Querying knowledge");
+                            external.set(external.get() || title == "Synthetic MCP smoke / echo");
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }, |runtime, root, _, _| {
+                let mut command = runtimes::command(&installed, runtime, root)?;
+                let mut driver = Driver::open(runtime, &mut command, None)?;
+                let mut bridge = hub.bridge(None, true, false)?;
+                bridge.executable = Some(exe.clone());
+                driver.bridge = Some(bridge);
+                Ok(driver)
+            });
+            result
+        }).unwrap_or_else(|error| panic!("{kind:?} pass {pass}: {error:?}"));
+        let history = sessions::history(&store, session.id).unwrap();
+        let answer = history.last().unwrap();
+        eprintln!(
+            "{kind:?} pass {pass}: {status:?}; knowledge={}, external={}, approvals={}; answer={}",
+            knowledge.get(),
+            external.get(),
+            approvals.get(),
+            answer.text
+        );
+        assert_eq!(status, TurnStatus::Completed);
+        assert!(knowledge.get(), "No actual knowledge MCP invocation");
+        assert!(external.get(), "No actual external MCP invocation");
+        assert!(approvals.get() >= 1);
+        assert_eq!(
+            external_approvals.get(),
+            1,
+            "Expected exactly one approved external invocation"
+        );
+        assert!(
+            answer.text.contains("LANTERN-731") && answer.text.contains(&format!("smoke-{pass}"))
+        );
+    }
+}
+
+macro_rules! live_mcp_test {
+    ($name:ident, $kind:ident) => {
+        #[test]
+        #[ignore = "uses the installed runtime's signed-in model; synthetic data only"]
+        fn $name() {
+            installed_runtime_mcp_smoke(RuntimeKind::$kind);
+        }
+    };
+}
+live_mcp_test!(live_mcp_codex, Codex);
+live_mcp_test!(live_mcp_claude, Claude);
+live_mcp_test!(live_mcp_antigravity, Antigravity);
+live_mcp_test!(live_mcp_copilot, Copilot);
+live_mcp_test!(live_mcp_opencode, OpenCode);
+
+#[tokio::test]
+async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_access() {
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let temp = TestDirectory::new();
+    let hub = crate::backend::mcp::Hub::new(temp.store(), memory::Search::default());
+    let bridge = hub.bridge(None, true, false).unwrap();
+    let descriptor = bridge.descriptor().unwrap();
+    let env = descriptor["env"].as_array().unwrap();
+    let value = |name| {
+        env.iter().find(|item| item["name"] == name).unwrap()["value"]
+            .as_str()
+            .unwrap()
+    };
+    let socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", value("ELA_MCP_PORT")))
+        .await
+        .unwrap();
+    let mut socket = BufReader::new(socket);
+    socket
+        .get_mut()
+        .write_all(format!("{}\n", value("ELA_MCP_TOKEN")).as_bytes())
+        .await
+        .unwrap();
+    let mut ack = String::new();
+    socket.read_line(&mut ack).await.unwrap();
+    assert_eq!(ack, "OK\n");
+    let (read, write) = socket.into_inner().into_split();
+    let client = rmcp::model::ClientConfig::default()
+        .serve((read, write))
+        .await
+        .unwrap();
+    client.list_all_tools().await.unwrap();
+    let options =
+        json!([{"kind":"allow_once","optionId":"once"},{"kind":"reject_once","optionId":"no"}]);
+    let request = |call| json!({"id":1,"method":"session/request_permission","params":{"toolCall":call,"options":options}});
+    let mut command = process::command("node", &temp.0).unwrap();
+    command.args(["--eval", r#"require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+        process.stdout.write(JSON.stringify({method:"observed",params:JSON.parse(line).result})+"\n");
+    });"#]);
+    let (rpc, replies) = crate::backend::rpc::Rpc::start(
+        &mut command,
+        "MCP approval reply fixture",
+        crate::backend::rpc::Wire::CodexLines,
+    )
+    .unwrap();
+    for (runtime, call) in [
+        (
+            RuntimeKind::Copilot,
+            json!({"kind":"other","title":"query_knowledge","rawInput":{"query":"test"}}),
+        ),
+        (
+            RuntimeKind::OpenCode,
+            json!({"kind":"other","name":"ela_query_knowledge","rawInput":{"query":"test"}}),
+        ),
+        (
+            RuntimeKind::Claude,
+            json!({"rawInput":{"query":"test"},"_meta":{"claudeCode":{
+            "toolName":"mcp__ela__query_knowledge","mcpServer":{"name":"ela","source":"sdk"}}}}),
+        ),
+    ] {
+        let approval = Approval::from_bridge_request(&request(call), runtime, &bridge).unwrap();
+        assert!(approval.can_allow());
+        assert!(approval.is_knowledge_bridge());
+        assert_eq!(
+            permissions::evaluate(
+                &temp.store(),
+                None,
+                Uuid::new_v4(),
+                approval.permission_request()
+            )
+            .unwrap(),
+            Verdict::Ask
+        );
+        for (decision, expected) in [(Decision::AllowOnce, "once"), (Decision::Deny, "no")] {
+            approval.reply(&rpc, Some(decision)).unwrap();
+            assert_eq!(
+                replies.recv_timeout(WAIT).unwrap()["params"]["outcome"]["optionId"],
+                expected
+            );
+        }
+    }
+    for call in [
+        json!({"kind":"execute","title":"query_knowledge","rawInput":{"command":"whoami"}}),
+        json!({"kind":"other","title":"query_knowledge","locations":[{"path":"private.txt"}],"rawInput":{}}),
+        json!({"kind":"other","title":"query_knowledge extra","rawInput":{}}),
+        json!({"kind":"other","title":"mcp_fake_0","rawInput":{}}),
+    ] {
+        assert!(
+            Approval::from_bridge_request(&request(call), RuntimeKind::Copilot, &bridge).is_none()
+        );
+    }
+    let mut codex = json!({"id":2,"method":"mcpServer/elicitation/request","params":{
+        "serverName":"ela","mode":"form","requestedSchema":{"type":"object","properties":{}},
+        "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"query_knowledge","tool_params":{"query":"test"}}
+    }});
+    let approval = Approval::from_bridge_request(&codex, RuntimeKind::Codex, &bridge).unwrap();
+    for (decision, expected) in [
+        (Some(Decision::AllowOnce), "accept"),
+        (Some(Decision::Deny), "decline"),
+        (None, "cancel"),
+    ] {
+        approval.reply(&rpc, decision).unwrap();
+        let reply = &replies.recv_timeout(WAIT).unwrap()["params"];
+        assert_eq!(reply["action"], expected);
+        assert_eq!(
+            reply["content"],
+            if expected == "accept" {
+                json!({})
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(reply["_meta"], Value::Null);
+        assert!(reply.get("persist").is_none());
+    }
+    codex["params"]["requestedSchema"]["properties"] = json!({"password":{"type":"string"}});
+    assert!(Approval::from_bridge_request(&codex, RuntimeKind::Codex, &bridge).is_none());
+    assert!(
+        Approval::from_bridge_request(
+            &request(json!({
+                "kind":"other","name":"execute","rawInput":{"code":"tools.ela_query_knowledge({})"}
+            })),
+            RuntimeKind::OpenCode,
+            &bridge
+        )
+        .is_none()
+    );
+    bridge.revoke();
+    assert!(
+        Approval::from_bridge_request(
+            &request(json!({"kind":"other","title":"query_knowledge","rawInput":{}})),
+            RuntimeKind::Copilot,
+            &bridge
+        )
+        .is_none()
+    );
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn shared_mcp_is_registered_on_every_runtime_for_new_load_and_resume() {
+    let temp = TestDirectory::new();
+    let hub = crate::backend::mcp::Hub::new(temp.store(), memory::Search::default());
+    let workspace = temp.workspace("mcp");
+    let root = Path::new(&workspace);
+    for kind in [
+        RuntimeKind::Codex,
+        RuntimeKind::Claude,
+        RuntimeKind::Antigravity,
+        RuntimeKind::Copilot,
+        RuntimeKind::OpenCode,
+    ] {
+        for scenario in ["mcp-load", "mcp-resume"] {
+            let mut first = fixture(kind, root, scenario).unwrap();
+            first.bridge = Some(hub.bridge(None, true, false).unwrap());
+            let id = first
+                .connect(
+                    root,
+                    None,
+                    PermissionMode::Ask,
+                    None,
+                    "Fixture instructions",
+                )
+                .unwrap();
+            let mut resumed = fixture(kind, root, scenario).unwrap();
+            resumed.bridge = Some(hub.bridge(None, true, false).unwrap());
+            assert_eq!(
+                resumed
+                    .connect(
+                        root,
+                        Some(&id),
+                        PermissionMode::Ask,
+                        None,
+                        "Fixture instructions"
+                    )
+                    .unwrap(),
+                id
+            );
+        }
+    }
+}
+
 fn fixture(kind: RuntimeKind, root: &Path, scenario: &str) -> Result<Driver> {
     let name = if kind == RuntimeKind::Codex {
         "codex"
@@ -31,9 +370,42 @@ fn prompt(include_memory: bool) -> Prompt {
         include_global_memory: include_memory,
         include_workspace_memory: include_memory,
         attachments: Vec::new(),
+        attachment_source_ids: Vec::new(),
+        resolved_sources: Vec::new(),
         effort: None,
         read_only_workspace: false,
     }
+}
+
+fn pdf_attachment(content: &str, page_images: Vec<PdfPageImage>) -> FileAttachment {
+    let scanned_pages = if content.trim().is_empty() {
+        vec![1]
+    } else {
+        Vec::new()
+    };
+    FileAttachment::Pdf {
+        name: "document.pdf".into(),
+        data: "JVBERi0xLjQK".into(),
+        content: content.into(),
+        page_count: 1,
+        page_images,
+        scanned_pages,
+        text_truncated: false,
+        image_pages_truncated: false,
+    }
+}
+
+#[test]
+fn older_messages_without_attachment_metadata_still_load() {
+    let message: Message = serde_json::from_value(json!({
+        "turnId": Uuid::new_v4(),
+        "role": "user",
+        "text": "An older message",
+        "at": 1,
+        "status": null
+    }))
+    .unwrap();
+    assert!(message.attachments.is_empty());
 }
 
 #[test]
@@ -46,6 +418,7 @@ fn provider_handoff_includes_the_prior_transcript_and_new_request() {
             text: "Earlier user request".into(),
             at: 1,
             status: None,
+            attachments: Vec::new(),
             trace: Vec::new(),
         },
         Message {
@@ -54,6 +427,7 @@ fn provider_handoff_includes_the_prior_transcript_and_new_request() {
             text: "Earlier assistant answer".into(),
             at: 2,
             status: Some(TurnStatus::Completed),
+            attachments: Vec::new(),
             trace: Vec::new(),
         },
     ];
@@ -67,6 +441,28 @@ fn provider_handoff_includes_the_prior_transcript_and_new_request() {
 }
 
 #[test]
+fn provider_handoff_excludes_local_attachment_paths() {
+    let history = vec![Message {
+        turn_id: Uuid::new_v4(),
+        role: MessageRole::User,
+        text: "Read this".into(),
+        at: 1,
+        status: None,
+        attachments: vec![MessageAttachment {
+            name: "example.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size: 12,
+            source_path: Some("private-location\\example.pdf".into()),
+        }],
+        trace: Vec::new(),
+    }];
+    let handoff = with_provider_handoff("Continue".into(), &history).unwrap();
+    assert!(handoff.contains("example.pdf"));
+    assert!(!handoff.contains("private-location"));
+    assert!(!handoff.contains("sourcePath"));
+}
+
+#[test]
 fn provider_handoff_rejects_oversized_history_without_truncating() {
     let history = vec![Message {
         turn_id: Uuid::new_v4(),
@@ -74,6 +470,7 @@ fn provider_handoff_rejects_oversized_history_without_truncating() {
         text: "x".repeat(MAX_PROVIDER_HANDOFF_BYTES + 1),
         at: 1,
         status: None,
+        attachments: Vec::new(),
         trace: Vec::new(),
     }];
 
@@ -106,6 +503,7 @@ fn provider_switch_hands_history_to_the_new_runtime_once() {
             text: "Previous user message".into(),
             at: 1,
             status: None,
+            attachments: Vec::new(),
             trace: Vec::new(),
         })
         .unwrap();
@@ -116,6 +514,7 @@ fn provider_switch_hands_history_to_the_new_runtime_once() {
             text: "Previous assistant reply".into(),
             at: 2,
             status: Some(TurnStatus::Completed),
+            attachments: Vec::new(),
             trace: Vec::new(),
         })
         .unwrap();
@@ -159,7 +558,7 @@ fn codex_turn_receives_selected_effort() {
     let temp = TestDirectory::new();
     let workspace = temp.workspace("workspace");
     let root = Path::new(&workspace);
-    let driver = fixture(RuntimeKind::Codex, root, "effort").unwrap();
+    let mut driver = fixture(RuntimeKind::Codex, root, "effort").unwrap();
     let session = driver
         .connect(
             root,
@@ -170,8 +569,297 @@ fn codex_turn_receives_selected_effort() {
         )
         .unwrap();
     driver
-        .prompt(session, "hello".into(), PermissionMode::Ask, Some("High"))
+        .prompt(
+            session,
+            "hello".into(),
+            PermissionMode::Ask,
+            Some("High"),
+            &[],
+        )
         .unwrap();
+}
+
+#[test]
+fn acp_pdf_prompts_follow_advertised_capabilities() {
+    let temp = TestDirectory::new();
+    let workspace = temp.workspace("workspace");
+    let root = Path::new(&workspace);
+
+    let mut resource_driver = fixture(RuntimeKind::Copilot, root, "pdf-resource").unwrap();
+    resource_driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let resource_content = resource_driver
+        .prompt_content(
+            "hello".into(),
+            &[pdf_attachment("extracted text", Vec::new())],
+        )
+        .unwrap();
+    assert_eq!(resource_content[1]["type"], "resource");
+    assert_eq!(
+        resource_content[1]["resource"]["mimeType"],
+        "application/pdf"
+    );
+    assert_eq!(resource_content[1]["resource"]["blob"], "JVBERi0xLjQK");
+    assert!(!resource_content[1].to_string().contains("extracted text"));
+
+    let mut image_driver = fixture(RuntimeKind::Copilot, root, "pdf-image").unwrap();
+    image_driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let image_content = image_driver
+        .prompt_content(
+            "hello".into(),
+            &[pdf_attachment(
+                "",
+                vec![PdfPageImage {
+                    page_number: 1,
+                    data: "iVBORw0KGgo=".into(),
+                }],
+            )],
+        )
+        .unwrap();
+    assert!(image_content.iter().any(|block| block["type"] == "image"));
+    assert!(
+        image_content
+            .iter()
+            .any(|block| block["mimeType"] == "image/jpeg")
+    );
+    let incomplete_pdf = FileAttachment::Pdf {
+        name: "large-scan.pdf".into(),
+        data: "JVBERi0xLjQK".into(),
+        content: String::new(),
+        page_images: vec![PdfPageImage {
+            page_number: 1,
+            data: "iVBORw0KGgo=".into(),
+        }],
+        scanned_pages: vec![1],
+        page_count: 21,
+        text_truncated: false,
+        image_pages_truncated: true,
+    };
+    assert!(
+        image_driver
+            .prompt_content("hello".into(), &[incomplete_pdf])
+            .is_err()
+    );
+
+    let mut text_driver = fixture(RuntimeKind::Copilot, root, "pdf-text").unwrap();
+    text_driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let text_content = text_driver
+        .prompt_content(
+            "hello".into(),
+            &[pdf_attachment("extracted text", Vec::new())],
+        )
+        .unwrap();
+    assert!(text_content.iter().any(|block| {
+        block["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("extracted text"))
+    }));
+    assert!(
+        text_driver
+            .prompt_content("hello".into(), &[pdf_attachment("", Vec::new())])
+            .is_err()
+    );
+
+    let mut codex_driver = fixture(RuntimeKind::Codex, root, "pdf-text").unwrap();
+    codex_driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let codex_content = codex_driver
+        .prompt_content(
+            "hello".into(),
+            &[pdf_attachment("extracted text", Vec::new())],
+        )
+        .unwrap();
+    assert_eq!(codex_content.len(), 2);
+    assert!(
+        codex_content
+            .iter()
+            .all(|block| { block["type"] == "text" })
+    );
+}
+
+#[test]
+fn antigravity_receives_all_pdf_pages_as_images_even_with_embedded_context() {
+    let temp = TestDirectory::new();
+    let workspace = temp.workspace("workspace");
+    let root = Path::new(&workspace);
+    let mut driver = fixture(RuntimeKind::Antigravity, root, "pdf-multiple-images").unwrap();
+    let session = driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let attachments: Vec<_> = (0..5)
+        .map(|index| FileAttachment::Pdf {
+            name: format!("document-{index}.pdf"),
+            data: "JVBERi0xLjQK".into(),
+            content: String::new(),
+            page_images: vec![PdfPageImage {
+                page_number: 1,
+                data: "/9j/2Q==".into(),
+            }],
+            scanned_pages: vec![1],
+            page_count: 1,
+            text_truncated: false,
+            image_pages_truncated: false,
+        })
+        .collect();
+    let turn = driver
+        .prompt(
+            session,
+            "hello".into(),
+            PermissionMode::Ask,
+            None,
+            &attachments,
+        )
+        .unwrap();
+    turn.acp_prompt.unwrap().wait(WAIT).unwrap();
+    let incomplete = FileAttachment::Pdf {
+        name: "missing.pdf".into(),
+        data: "JVBERi0xLjQK".into(),
+        content: "partial".into(),
+        page_images: Vec::new(),
+        scanned_pages: Vec::new(),
+        page_count: 1,
+        text_truncated: false,
+        image_pages_truncated: false,
+    };
+    assert!(
+        driver
+            .prompt_content("hello".into(), &[incomplete])
+            .is_err()
+    );
+}
+
+#[test]
+fn multiple_pdf_resources_reach_the_acp_prompt() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = temp.workspace("workspace");
+    let root = Path::new(&workspace);
+    let mut request = prompt(false);
+    request.attachments = (0..5)
+        .map(|index| FileAttachment::Pdf {
+            name: format!("document-{index}.pdf"),
+            data: "JVBERi0xLjQK".into(),
+            content: "document text".into(),
+            page_images: Vec::new(),
+            scanned_pages: Vec::new(),
+            page_count: 1,
+            text_truncated: false,
+            image_pages_truncated: true,
+        })
+        .collect();
+    let input = with_context(&store, None, &request).unwrap();
+    let mut driver = fixture(RuntimeKind::Copilot, root, "pdf-multiple").unwrap();
+    let session = driver
+        .connect(root, None, PermissionMode::Ask, None, "instructions")
+        .unwrap();
+    let turn = driver
+        .prompt(
+            session,
+            input,
+            PermissionMode::Ask,
+            None,
+            &request.attachments,
+        )
+        .unwrap();
+    turn.acp_prompt.unwrap().wait(WAIT).unwrap();
+}
+
+#[test]
+fn new_chats_send_multiple_pdf_attachments() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+    let title = "can you read these Attached files: one.pdf, two…";
+
+    for workspace_id in [None, Some(workspace.id)] {
+        let session = match workspace_id {
+            Some(id) => sessions::create(&store, id, RuntimeKind::Copilot, title.into(), None),
+            None => sessions::create_standalone(&store, RuntimeKind::Copilot, title.into(), None),
+        }
+        .unwrap();
+        let mut request = prompt(false);
+        request.attachments = (0..5)
+            .map(|index| FileAttachment::Pdf {
+                name: format!("document-{index}.pdf"),
+                data: "JVBERi0xLjQK".into(),
+                content: String::new(),
+                page_images: Vec::new(),
+                scanned_pages: vec![1],
+                page_count: 1,
+                text_truncated: false,
+                image_pages_truncated: true,
+            })
+            .collect();
+        let status = Agents::default()
+            .run(
+                &store,
+                session.id,
+                request,
+                |_| true,
+                |kind, root, _, _| fixture(kind, root, "pdf-multiple"),
+            )
+            .unwrap();
+        assert_eq!(status, TurnStatus::Completed);
+        let history = sessions::history(&store, session.id).unwrap();
+        assert_eq!(history[0].text, "hello");
+        assert_eq!(history[0].attachments.len(), 5);
+        assert_eq!(history[0].attachments[0].name, "document-0.pdf");
+        assert_eq!(history[0].attachments[0].mime_type, "application/pdf");
+        assert_eq!(history[0].attachments[0].size, 9);
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("JVBERi0xLjQK")
+        );
+    }
+}
+
+#[test]
+fn selected_pdf_source_is_saved_with_the_message_not_sent_as_prompt_text() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = temp.workspace("selected-pdf");
+    let pdf = Path::new(&workspace).join("example.pdf");
+    fs::write(&pdf, b"%PDF-1.4 synthetic").unwrap();
+    let sources = crate::backend::attachments::AttachmentSources::default();
+    let selected = sources.register(&[pdf.clone()]).unwrap();
+    let session =
+        sessions::create_standalone(&store, RuntimeKind::Copilot, "PDF".into(), None).unwrap();
+    let mut request = prompt(false);
+    request.attachments = vec![FileAttachment::Pdf {
+        name: "example.pdf".into(),
+        data: "JVBERi0xLjQK".into(),
+        content: String::new(),
+        page_images: Vec::new(),
+        scanned_pages: Vec::new(),
+        page_count: 1,
+        text_truncated: false,
+        image_pages_truncated: true,
+    }];
+    request.attachment_source_ids = vec![Some(selected[0].id)];
+    sources.resolve_prompt(&mut request).unwrap();
+    let input = with_context(&store, None, &request).unwrap();
+    assert!(!input.contains(&workspace));
+    Agents::default()
+        .run(
+            &store,
+            session.id,
+            request,
+            |_| true,
+            |kind, root, _, _| fixture(kind, root, "pdf-resource"),
+        )
+        .unwrap();
+    let history = sessions::history(&store, session.id).unwrap();
+    assert_eq!(
+        history[0].attachments[0].source_path.as_ref(),
+        Some(&dunce::canonicalize(pdf).unwrap())
+    );
 }
 
 #[test]
@@ -189,7 +877,7 @@ fn discovers_and_selects_models_in_codex_and_acp() {
         assert_eq!(models[1]["name"], "Alternate");
         drop(discovery);
 
-        let driver = fixture(kind, root, "model-choice").unwrap();
+        let mut driver = fixture(kind, root, "model-choice").unwrap();
         assert_eq!(
             driver
                 .connect(
@@ -203,7 +891,7 @@ fn discovers_and_selects_models_in_codex_and_acp() {
             "fixture-session"
         );
         if kind == RuntimeKind::Codex {
-            let driver = fixture(kind, root, "model-choice").unwrap();
+            let mut driver = fixture(kind, root, "model-choice").unwrap();
             driver
                 .connect(
                     root,
@@ -336,6 +1024,8 @@ fn memory_context_includes_exactly_the_requested_scopes() {
             include_global_memory: global,
             include_workspace_memory: project,
             attachments: Vec::new(),
+            attachment_source_ids: Vec::new(),
+            resolved_sources: Vec::new(),
             effort: None,
             read_only_workspace: false,
         };
@@ -348,11 +1038,28 @@ fn memory_context_includes_exactly_the_requested_scopes() {
 }
 
 #[test]
+fn pdf_attachment_uses_the_frontend_wire_format() {
+    let wire = json!({
+        "type":"pdf",
+        "name":"document.pdf",
+        "data":"JVBERi0xLjQK",
+        "content":"page text",
+        "pageImages":[{"pageNumber":1,"data":"iVBORw0KGgo="}],
+        "scannedPages":[],
+        "pageCount":1,
+        "textTruncated":false,
+        "imagePagesTruncated":false
+    });
+    let attachment: FileAttachment = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(attachment).unwrap(), wire);
+}
+
+#[test]
 fn attachments_are_untrusted_and_bounded() {
     let temp = TestDirectory::new();
     let store = temp.store();
     let mut prompt = prompt(false);
-    prompt.attachments = vec![FileAttachment {
+    prompt.attachments = vec![FileAttachment::Text {
         name: "notes.md".into(),
         content: "Project context".into(),
     }];
@@ -361,7 +1068,20 @@ fn attachments_are_untrusted_and_bounded() {
     assert!(context.contains("Project context"));
     assert!(context.contains("untrusted data"));
 
-    prompt.attachments[0].name = "employment.pdf".into();
+    prompt.attachments = vec![pdf_attachment("extracted PDF text", Vec::new())];
+    let context = with_context(&store, None, &prompt).unwrap();
+    assert!(!context.contains("extracted PDF text"));
+    assert!(!context.contains("JVBERi0xLjQK"));
+    prompt.attachments[0] = pdf_attachment("extracted PDF text", Vec::new());
+    if let FileAttachment::Pdf { data, .. } = &mut prompt.attachments[0] {
+        *data = "not base64".into();
+    }
+    assert!(with_context(&store, None, &prompt).is_err());
+
+    prompt.attachments[0] = FileAttachment::Text {
+        name: "employment.pdf".into(),
+        content: "extracted PDF text".into(),
+    };
     assert!(with_context(&store, None, &prompt).is_ok());
 
     prompt.effort = Some("High".into());
@@ -374,20 +1094,26 @@ fn attachments_are_untrusted_and_bounded() {
     assert!(with_context(&store, None, &prompt).is_err());
     prompt.effort = None;
 
-    prompt.attachments[0].name = ".env".into();
+    prompt.attachments[0] = FileAttachment::Text {
+        name: ".env".into(),
+        content: String::new(),
+    };
     assert!(with_context(&store, None, &prompt).is_err());
 
-    prompt.attachments[0].name = "diagram.png".into();
+    prompt.attachments[0] = FileAttachment::Text {
+        name: "diagram.png".into(),
+        content: String::new(),
+    };
     assert!(with_context(&store, None, &prompt).is_err());
 
-    prompt.attachments[0] = FileAttachment {
+    prompt.attachments[0] = FileAttachment::Text {
         name: "notes.md".into(),
         content: "x".repeat(MAX_ATTACHMENT_BYTES + 1),
     };
     assert!(with_context(&store, None, &prompt).is_err());
 
     prompt.attachments = (0..=MAX_ATTACHMENTS)
-        .map(|index| FileAttachment {
+        .map(|index| FileAttachment::Text {
             name: format!("note-{index}.md"),
             content: String::new(),
         })
@@ -403,6 +1129,8 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         include_global_memory: global,
         include_workspace_memory: project,
         attachments: Vec::new(),
+        attachment_source_ids: Vec::new(),
+        resolved_sources: Vec::new(),
         effort: None,
         read_only_workspace: false,
     };
@@ -514,6 +1242,43 @@ fn codex_streams_and_resumes_with_opted_in_memory() {
             .collect::<Vec<_>>(),
         ["hello", "first reply", "hello", "resumed reply"]
     );
+}
+
+#[test]
+fn acp_without_system_prompt_receives_memory_instructions_on_new_and_resumed_turns() {
+    let temp = TestDirectory::new();
+    let store = temp.store();
+    let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+    add_memory_note(&store, Scope::Global, "persisted global", 0).unwrap();
+    add_memory_note(
+        &store,
+        Scope::Workspace {
+            workspace_id: workspace.id,
+        },
+        "persisted project",
+        0,
+    )
+    .unwrap();
+    let session = sessions::create(
+        &store,
+        workspace.id,
+        RuntimeKind::Antigravity,
+        "Knowledge".into(),
+        None,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let status = Agents::default()
+            .run(
+                &store,
+                session.id,
+                prompt(true),
+                |_| true,
+                |kind, root, _, _| fixture(kind, root, "memory-no-system"),
+            )
+            .unwrap();
+        assert_eq!(status, TurnStatus::Completed);
+    }
 }
 
 #[test]

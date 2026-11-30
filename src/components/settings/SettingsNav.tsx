@@ -16,6 +16,7 @@ export type SettingsTabId =
   | "permissions"
   | "providers"
   | "runtimes"
+  | "mcp"
   | "global"
   | "memory"
   | "keybindings";
@@ -54,6 +55,12 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
     description:
       "Detect, install, and connect local agents such as Codex, Claude Code, and OpenCode.",
     icon: Cpu,
+  },
+  {
+    id: "mcp",
+    label: "MCP servers",
+    description: "Shared local and remote tools for all agents, with secure browser sign-in.",
+    icon: Plug,
   },
   {
     id: "global",

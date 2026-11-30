@@ -4,6 +4,7 @@
 @import "tailwindcss/utilities.css" layer(utilities) source(".");
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "@xyflow/react/dist/style.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -141,13 +142,13 @@
   }
 
   50% {
-    fill: var(--destructive);
+    fill: var(--primary);
   }
 }
 
 .chat-icon-trace :is(path, line, polyline, rect, polygon, ellipse) {
   fill: none;
-  stroke: var(--destructive);
+  stroke: var(--primary);
   stroke-dasharray: 12 120;
   animation: chat-icon-trace 1.4s linear infinite;
 }
@@ -179,8 +180,58 @@
   }
 
   .chat-icon-trace circle {
-    fill: var(--destructive);
+    fill: var(--primary);
   }
+}
+
+@keyframes proposal-blob {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.6;
+  }
+
+  50% {
+    transform: translate(28px, -18px) scale(1.25);
+    opacity: 1;
+  }
+}
+
+@keyframes proposal-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.proposal-blob {
+  animation: proposal-blob 3.2s ease-in-out infinite;
+}
+
+.proposal-shimmer {
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in oklch, var(--primary) 14%, transparent) 50%,
+    transparent 70%
+  );
+  animation: proposal-shimmer 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .proposal-blob,
+  .proposal-shimmer {
+    animation: none;
+  }
+}
+
+/* React Flow marks its own nodes and labels visible, which beats the hidden
+   chat pane's inherited `visibility: hidden`; keep them hidden while inert. */
+[inert] .react-flow * {
+  visibility: hidden !important;
 }
 
 .font-list-scroll {

@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { LoaderCircle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { AgentIcon } from "@/components/chat/AgentPicker";
 import { EffortMeter } from "@/components/chat/EffortMeter";
 import { SettingsChoice, settingsField } from "@/components/settings/SettingsChoice";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   AGENT_EFFORTS,
   backendMessage,
@@ -12,10 +13,86 @@ import {
   type AgentCatalog,
   type AgentSource,
 } from "@/lib/agent-catalog";
-import { installRuntime, type AgentRuntime } from "@/lib/backend/agents";
+import {
+  installRuntime,
+  probeRuntime,
+  runtimeHasApiKey,
+  setRuntimeApiKey,
+  type AgentRuntime,
+} from "@/lib/backend/agents";
 import { setDefaultAgent, setDefaultEffort } from "@/lib/backend/providers";
 
 const defaultModel = "$default";
+const keyInput = "h-7 min-w-0 flex-1 rounded-md border-border/70 bg-background/60 px-2 text-xs md:text-xs";
+
+/**
+ * Claude Code in a third-party app needs an Anthropic API key, a Console login,
+ * a cloud provider, or a Claude Enterprise plan; claude.ai Free/Pro/Max/Team
+ * logins are refused by the adapter. Ela keeps its key in the OS vault.
+ */
+function ClaudeKey() {
+  const [signedIn, setSignedIn] = useState<boolean | null | undefined>(undefined);
+  const [hasKey, setHasKey] = useState(false);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const check = useCallback(async () => {
+    setSignedIn(undefined);
+    try {
+      const [probe, saved] = await Promise.all([probeRuntime("claude"), runtimeHasApiKey("claude")]);
+      setSignedIn(probe.signedIn);
+      setHasKey(saved);
+    } catch (cause) {
+      setSignedIn(null);
+      toast.error("Could not check Claude sign-in.", { description: backendMessage(cause, "The check did not finish.") });
+    }
+  }, []);
+
+  useEffect(() => { void check(); }, [check]);
+
+  async function save(value: string | null) {
+    setBusy(true);
+    try {
+      await setRuntimeApiKey("claude", value);
+      setKey("");
+      toast.success(value ? "Claude API key saved in the system keychain." : "Claude API key removed.");
+      await check();
+    } catch (cause) {
+      toast.error("Could not update the Claude API key.", { description: backendMessage(cause, "The key was not changed.") });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const status = signedIn === undefined ? "Checking sign-in…"
+    : signedIn ? hasKey ? "Signed in with the API key saved in Ela" : "Signed in through Claude Code"
+    : signedIn === false ? "Not signed in. Run `claude auth login` with an Enterprise account, or add an Anthropic API key."
+    : "Sign-in state unknown";
+  return (
+    <form className="space-y-1.5 rounded-md border border-border/60 p-2" onSubmit={(event) => {
+      event.preventDefault();
+      if (key.trim()) void save(key);
+    }}>
+      <p className="font-medium">Claude API key</p>
+      <p className={signedIn === false ? "text-destructive" : "text-muted-foreground"}>{status}</p>
+      <div className="flex gap-1.5">
+        <Input aria-label="Anthropic API key" className={keyInput} type="password" autoComplete="off" value={key}
+          placeholder={hasKey ? "Saved in keychain" : "sk-ant-…"} disabled={busy}
+          onChange={(event) => setKey(event.target.value)} />
+        <Button type="submit" size="xs" disabled={busy || !key.trim()}>
+          {busy && <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />}Save
+        </Button>
+      </div>
+      <p className="text-[11px] text-muted-foreground">
+        Optional with a Claude Enterprise login. Otherwise create a key at console.anthropic.com; claude.ai Pro, Max and Team logins cannot be used by third-party apps.
+      </p>
+      {hasKey && (
+        <button type="button" disabled={busy} className="text-muted-foreground underline"
+          onClick={() => void save(null)}>Remove saved key</button>
+      )}
+    </form>
+  );
+}
 
 export function RuntimeSettings({ catalog, onOpenProviders }: {
   catalog: AgentCatalog;
@@ -189,6 +266,7 @@ export function RuntimeSettings({ catalog, onOpenProviders }: {
           </div>
         );
       })}
+      {sources.some((source) => !source.profile && source.runtime === "claude" && source.available) && <ClaudeKey />}
       </section>
     </div>
   );

@@ -8,6 +8,7 @@ use crate::backend::{
     files,
     permissions::{PermissionRequest, ToolCategory},
     rpc::Rpc,
+    sessions::RuntimeKind,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -27,6 +28,10 @@ pub(super) struct Approval {
 }
 
 enum Kind {
+    CodexMcp,
+    LocalMcp {
+        reply: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    },
     Codex {
         may_accept: bool,
     },
@@ -37,6 +42,116 @@ enum Kind {
 }
 
 impl Approval {
+    pub fn from_bridge_request(
+        message: &Value,
+        runtime: RuntimeKind,
+        bridge: &crate::backend::mcp::Bridge,
+    ) -> Option<Self> {
+        let details = &message["params"];
+        let (name, arguments, kind) = match (runtime, message["method"].as_str()?) {
+            (RuntimeKind::Codex, "mcpServer/elicitation/request")
+                if details["serverName"] == "ela"
+                    && details["mode"] == "form"
+                    && details["_meta"]["codex_approval_kind"] == "mcp_tool_call"
+                    && details["requestedSchema"] == json!({"type":"object","properties":{}}) =>
+            {
+                (
+                    details["_meta"]["tool_name"].as_str()?,
+                    details["_meta"]["tool_params"].clone(),
+                    Kind::CodexMcp,
+                )
+            }
+            (_, "session/request_permission") => {
+                let call = &details["toolCall"];
+                let name = match runtime {
+                    RuntimeKind::Claude
+                        if call["_meta"]["claudeCode"]["mcpServer"]["name"] == "ela" =>
+                    {
+                        call["_meta"]["claudeCode"]["toolName"]
+                            .as_str()?
+                            .strip_prefix("mcp__ela__")?
+                    }
+                    RuntimeKind::OpenCode
+                        if call["kind"] == "other"
+                            && call["locations"]
+                                .as_array()
+                                .is_none_or(|locations| locations.is_empty()) =>
+                    {
+                        call["name"].as_str()?.strip_prefix("ela_")?
+                    }
+                    // This adapter reports the exact tool name in title, not a separate name field.
+                    // Require its "other" kind and an exact name actually advertised by our bridge.
+                    RuntimeKind::Copilot
+                        if call["kind"] == "other"
+                            && call["locations"]
+                                .as_array()
+                                .is_none_or(|locations| locations.is_empty()) =>
+                    {
+                        call["title"].as_str()?
+                    }
+                    _ => return None,
+                };
+                let allow = option(details, "allow_once")?;
+                let reject = option(details, "reject_once");
+                (
+                    name,
+                    call["rawInput"].clone(),
+                    Kind::Acp {
+                        allow: Some(allow),
+                        reject,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        if !bridge.advertises(name) || !arguments.is_object() {
+            return None;
+        }
+        Some(Self {
+            public_id: Uuid::new_v4(),
+            method: "ela/mcp/nativeApproval".into(),
+            details: json!({"toolCall":{"title":format!("Ela / {name} (agent approval)"),"kind":"mcp","rawInput":arguments}}),
+            remote_id: message.get("id")?.clone(),
+            kind,
+            request: PermissionRequest {
+                tool: ToolCategory::Mcp,
+                targets: vec![format!("mcp:ela:{name}")],
+                can_allow: true,
+            },
+        })
+    }
+
+    pub fn is_bridge_permission(&self) -> bool {
+        self.method == "ela/mcp/nativeApproval"
+    }
+
+    pub fn is_knowledge_bridge(&self) -> bool {
+        self.is_bridge_permission() && self.request.targets == ["mcp:ela:query_knowledge"]
+    }
+
+    pub fn mcp(
+        id: Uuid,
+        title: String,
+        target: String,
+        arguments: Value,
+        reply: tokio::sync::oneshot::Sender<bool>,
+    ) -> Self {
+        Self {
+            public_id: id,
+            method: "ela/mcp/requestApproval".into(),
+            details: json!({"toolCall":{"title":title,"kind":"mcp","rawInput":arguments}}),
+            remote_id: Value::Null,
+            kind: Kind::LocalMcp {
+                reply: std::sync::Mutex::new(Some(reply)),
+            },
+            request: PermissionRequest {
+                tool: ToolCategory::Mcp,
+                targets: vec![target],
+                can_allow: true,
+            },
+        }
+    }
+
     pub fn from_request(message: &Value, root: &Path) -> Option<Self> {
         let method = message["method"].as_str()?;
         let details = &message["params"];
@@ -87,6 +202,8 @@ impl Approval {
             _ => return None,
         };
         let can_allow = match &kind {
+            Kind::CodexMcp => true,
+            Kind::LocalMcp { .. } => true,
             Kind::Codex { may_accept } => *may_accept,
             Kind::Acp { allow, .. } => allow.is_some(),
         };
@@ -127,7 +244,23 @@ impl Approval {
         rpc: &Rpc,
         decision: Option<Decision>,
     ) -> crate::backend::error::Result<()> {
+        if let Kind::LocalMcp { reply } = &self.kind {
+            if let Some(sender) = reply.lock().unwrap().take() {
+                let _ = sender.send(matches!(decision, Some(Decision::AllowOnce)));
+            }
+            return Ok(());
+        }
         let result = match &self.kind {
+            Kind::CodexMcp => json!({
+                "action":match decision {
+                    Some(Decision::AllowOnce) => "accept",
+                    Some(Decision::Deny) => "decline",
+                    None => "cancel",
+                },
+                "content":if matches!(decision, Some(Decision::AllowOnce)) { json!({}) } else { Value::Null },
+                "_meta":null,
+            }),
+            Kind::LocalMcp { .. } => unreachable!(),
             Kind::Codex { .. } => json!({
                 "decision": if decision.is_none() { "cancel" }
                 else if matches!(decision, Some(Decision::AllowOnce)) && self.can_allow() { "accept" }

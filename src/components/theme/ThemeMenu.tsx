@@ -1,4 +1,6 @@
 import { useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { toast } from "sonner";
 import {
   Check,
   Copy,
@@ -20,11 +22,11 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
+import { ThemeSwatches } from "@/components/theme/ThemeSwatches";
 import {
   Tooltip,
   TooltipContent,
@@ -37,10 +39,10 @@ import {
   useTheme,
 } from "@/lib/themes";
 
-export function ThemeMenu() {
-  const { theme, themes, selectTheme, importTheme, removeCustomTheme } =
+export function ThemeMenu({ onOpenSettings }: { onOpenSettings: (section: "themes" | "icons") => void }) {
+  const { theme, recentThemes, selectTheme, previewTheme, importTheme, removeCustomTheme } =
     useTheme();
-  const { pack, packs, selectPack } = useIconPack();
+  const { pack, activePack, recentPacks, selectPack, previewPack } = useIconPack();
   const [importOpen, setImportOpen] = useState(false);
   const [draftJson, setDraftJson] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -66,21 +68,34 @@ export function ThemeMenu() {
       await navigator.clipboard.writeText(exportThemeJson(theme));
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      openEditorWithCurrent();
+      toast.success("Theme JSON copied.");
+    } catch (cause) {
+      toast.error("Could not copy theme JSON.", {
+        description: cause instanceof Error ? cause.message : undefined,
+      });
     }
   }
 
-  function handleDownloadJson() {
-    const blob = new Blob([exportThemeJson(theme)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${theme.id}.ela-theme.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+  async function handleDownloadJson() {
+    try {
+      const json = exportThemeJson(theme);
+      if (isTauri()) {
+        const saved = await invoke<boolean>("export_theme_json", { json });
+        if (saved) toast.success("Theme exported.");
+      } else {
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "ela-theme.json";
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (cause) {
+      const message = cause && typeof cause === "object" && "message" in cause
+        && typeof cause.message === "string" ? cause.message : undefined;
+      toast.error("Could not export theme.", { description: message });
+    }
   }
 
   function handleApplyImport() {
@@ -101,13 +116,18 @@ export function ThemeMenu() {
     void file.text().then((text) => {
       setDraftJson(text);
       setError(null);
-    });
+    }).catch(() => setError("Could not read the selected theme file."));
     event.target.value = "";
   }
 
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu onOpenChange={(open) => {
+        if (!open) {
+          previewTheme(null);
+          previewPack(null);
+        }
+      }}>
         <Tooltip>
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
@@ -124,37 +144,25 @@ export function ThemeMenu() {
         </Tooltip>
 
         <DropdownMenuContent side="right" align="end" className="w-60">
-          <DropdownMenuLabel className="text-[11px] text-muted-foreground">
+          <DropdownMenuItem onSelect={() => onOpenSettings("themes")} className="text-xs font-medium">
             Themes
-          </DropdownMenuLabel>
+          </DropdownMenuItem>
 
-          {themes.map((item) => {
+          {recentThemes.map((item) => {
             const isActive = item.id === theme.id;
             const isCustom = !builtinIds.has(item.id);
             return (
               <DropdownMenuItem
                 key={item.id}
                 onSelect={() => selectTheme(item.id)}
+                onPointerEnter={() => previewTheme(item.id)}
+                onPointerLeave={() => previewTheme(null)}
+                onFocus={() => previewTheme(item.id)}
+                onBlur={() => previewTheme(null)}
                 className="flex items-center justify-between gap-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    className="flex shrink-0 items-center -space-x-1"
-                    aria-hidden="true"
-                  >
-                    <span
-                      className="size-2.5 rounded-full ring-1 ring-border"
-                      style={{ background: item.colors.sidebar }}
-                    />
-                    <span
-                      className="size-2.5 rounded-full ring-1 ring-border"
-                      style={{ background: item.colors.background }}
-                    />
-                    <span
-                      className="size-2.5 rounded-full ring-1 ring-border"
-                      style={{ background: item.colors.primary }}
-                    />
-                  </span>
+                  <ThemeSwatches theme={item} />
                   <span className="truncate text-xs">{item.name}</span>
                 </div>
 
@@ -180,17 +188,21 @@ export function ThemeMenu() {
 
           <DropdownMenuSeparator />
 
-          <DropdownMenuLabel className="text-[11px] text-muted-foreground">
+          <DropdownMenuItem onSelect={() => onOpenSettings("icons")} className="text-xs font-medium">
             Icon Set
-          </DropdownMenuLabel>
+          </DropdownMenuItem>
 
-          {packs.map((item) => {
+          {recentPacks.map((item) => {
             const PreviewIcon = item.icons.workspaces;
-            const isSelected = item.id === pack.id;
+            const isSelected = item.id === activePack.id;
             return (
               <DropdownMenuItem
                 key={item.id}
                 onSelect={() => selectPack(item.id)}
+                onPointerEnter={() => previewPack(item.id)}
+                onPointerLeave={() => previewPack(null)}
+                onFocus={() => previewPack(item.id)}
+                onBlur={() => previewPack(null)}
                 className="flex items-center justify-between gap-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
@@ -212,7 +224,7 @@ export function ThemeMenu() {
             <Copy className="size-3.5" />
             <span>{copied ? "Copied JSON!" : "Copy theme JSON"}</span>
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={handleDownloadJson} className="gap-2 text-xs">
+          <DropdownMenuItem onSelect={() => void handleDownloadJson()} className="gap-2 text-xs">
             <Download className="size-3.5" />
             <span>Export .json file</span>
           </DropdownMenuItem>

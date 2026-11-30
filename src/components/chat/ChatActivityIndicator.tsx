@@ -24,7 +24,7 @@ export function ChatActivityIndicator({
           {cloneElement(icon, {
             className: cn(
               icon.props.className,
-              "chat-icon-trace text-destructive opacity-100",
+              "chat-icon-trace text-primary opacity-100",
             ),
           })}
         </span>

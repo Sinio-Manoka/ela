@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{
     agents,
+    credentials::{CredentialVault, SystemVault},
     error::{Error, Result},
     process,
     sessions::RuntimeKind,
@@ -17,10 +18,9 @@ use super::{
     terminal::TerminalLaunch,
 };
 
-const KINDS: [RuntimeKind; 6] = [
+const KINDS: [RuntimeKind; 5] = [
     RuntimeKind::Codex,
     RuntimeKind::Claude,
-    RuntimeKind::Gemini,
     RuntimeKind::Antigravity,
     RuntimeKind::Copilot,
     RuntimeKind::OpenCode,
@@ -190,7 +190,7 @@ pub(super) fn sign_in(store: &Store, kind: RuntimeKind) -> Result<TerminalLaunch
     let args = match kind {
         RuntimeKind::Codex => &["login", "--device-auth"][..],
         RuntimeKind::Claude => &["auth", "login", "--console"],
-        RuntimeKind::Gemini | RuntimeKind::Copilot => &[],
+        RuntimeKind::Copilot => &[],
         RuntimeKind::Antigravity => &["acp", "--login"],
         RuntimeKind::OpenCode => &["auth", "login"],
     };
@@ -212,7 +212,49 @@ pub(super) fn command(store: &Store, kind: RuntimeKind, root: &Path) -> Result<C
     })?;
     let mut command = process::at(&binary, root);
     bind_claude_cli(&mut command, kind, claude_cli(store));
+    if kind == RuntimeKind::Claude {
+        bind_claude_key(&mut command)?;
+    }
     Ok(command)
+}
+
+/// The vault slot for the Anthropic API key Ela passes to Claude Code.
+const CLAUDE_KEY: Uuid = Uuid::from_u128(0x656c_6100_c1a0_4e00_8000_0000_0000_0001);
+
+pub(super) fn has_api_key(kind: RuntimeKind) -> Result<bool> {
+    if kind != RuntimeKind::Claude {
+        return Ok(false);
+    }
+    SystemVault.has_key(CLAUDE_KEY)
+}
+
+pub(super) fn set_api_key(kind: RuntimeKind, key: Option<&str>) -> Result<()> {
+    if kind != RuntimeKind::Claude {
+        return Err(Error::InvalidInput(
+            "Only Claude accepts an API key in Ela.",
+        ));
+    }
+    match key.map(str::trim) {
+        Some(key) => {
+            if !key.starts_with("sk-ant-")
+                || key.len() > 512
+                || !key.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err(Error::InvalidInput(
+                    "Enter an Anthropic API key from console.anthropic.com (it starts with sk-ant-).",
+                ));
+            }
+            SystemVault.store_key(CLAUDE_KEY, key)
+        }
+        None => SystemVault.remove_key(CLAUDE_KEY),
+    }
+}
+
+fn bind_claude_key(command: &mut Command) -> Result<()> {
+    if let Some(key) = SystemVault.load_key(CLAUDE_KEY)? {
+        command.env("ANTHROPIC_API_KEY", key);
+    }
+    Ok(())
 }
 
 fn info(store: &Store, kind: RuntimeKind) -> RuntimeInfo {
@@ -313,6 +355,7 @@ fn bind_claude_cli(command: &mut Command, kind: RuntimeKind, claude: Option<Path
 fn claude_auth(store: &Store, root: &Path) -> Option<bool> {
     let cli = claude_cli(store)?;
     let mut command = process::at(&cli, root);
+    bind_claude_key(&mut command).ok()?;
     let output =
         process::output(command.args(["auth", "status"]), "Claude Code", 32 * 1024).ok()?;
     if output.truncated || !matches!(output.code, Some(0 | 1)) {
@@ -320,7 +363,15 @@ fn claude_auth(store: &Store, root: &Path) -> Option<bool> {
     }
     let status: Value = serde_json::from_slice(&output.bytes).ok()?;
     match status["authMethod"].as_str()? {
-        "none" | "claude.ai" | "oauth_token" => Some(false),
+        // Third-party apps may use a claude.ai login only on an Enterprise plan;
+        // the adapter's --hide-claude-auth guard refuses every other plan.
+        "claude.ai" => Some(
+            status["loggedIn"] == true
+                && status["subscriptionType"]
+                    .as_str()
+                    .is_some_and(|plan| plan.trim().eq_ignore_ascii_case("enterprise")),
+        ),
+        "none" | "oauth_token" => Some(false),
         "api_key" | "api_key_helper" | "third_party" => status["loggedIn"].as_bool(),
         _ => None,
     }
@@ -363,7 +414,6 @@ fn package_manifest(kind: RuntimeKind) -> Value {
             json!({"@agentclientprotocol/claude-agent-acp":"latest","@anthropic-ai/claude-code":"latest"})
         }
         RuntimeKind::OpenCode => json!({"@opencode/cli":"^2.0.0"}),
-        RuntimeKind::Gemini => json!({"@google/gemini-cli":"latest"}),
         RuntimeKind::Copilot => json!({"@github/copilot":"latest"}),
         RuntimeKind::Antigravity => unreachable!("Antigravity uses Google's native installer"),
     };
@@ -399,16 +449,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Gemini CLI on PATH"]
-    fn installed_gemini_completes_the_acp_handshake() {
-        let directory = TestDirectory::new();
-        let store = directory.store();
-        let root = setup_directory(&store).unwrap();
-        let mut cli = command(&store, RuntimeKind::Gemini, &root).unwrap();
-        cli.env("GEMINI_CLI_HOME", &directory.0);
-        let (capabilities, _) = agents::probe_runtime(RuntimeKind::Gemini, &mut cli).unwrap();
-        assert_eq!(capabilities["protocolVersion"], 1);
-        assert_eq!(capabilities["agentCapabilities"]["loadSession"], true);
+    fn claude_api_keys_must_look_like_anthropic_keys() {
+        for key in ["", "sk-proj-abc", "sk-ant-has space", "sk-ant-\u{e9}"] {
+            assert!(set_api_key(RuntimeKind::Claude, Some(key)).is_err());
+        }
+        assert!(set_api_key(RuntimeKind::Codex, None).is_err());
     }
 
     #[test]

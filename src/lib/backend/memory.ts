@@ -47,6 +47,17 @@ export function searchMemoryGraph(scope: MemoryScope, query: string) {
   return invoke<MemoryGraph>("search_memory_graph", { scope, query });
 }
 
+export interface MemoryAnswer {
+  revision: number;
+  model: string;
+  license: string;
+  matches: { nodeId: string; excerpt: string; similarity: number }[];
+}
+
+export function queryMemoryGraph(scope: MemoryScope, query: string) {
+  return invoke<MemoryAnswer>("query_memory_graph", { scope, query });
+}
+
 export async function applyMemoryGraphEdits(
   scope: MemoryScope,
   edits: MemoryEdit[],

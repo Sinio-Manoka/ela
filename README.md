@@ -35,6 +35,10 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 - The interactive terminal uses Node.js and [Microsoft node-pty](https://github.com/microsoft/node-pty). For a source build, Ela detects the module under this project's `node_modules`. With a separately installed module, set `ELA_NODE_PTY_PATH` to its absolute module directory before starting Ela.
 - Install the language server for each language you use. Ela looks for `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `clangd`, and `gopls` on PATH.
 
+## Appearance
+
+The theme menu offers recent themes and icon sets; select either heading to browse and search the full list in Appearance settings. Hover or focus a choice to preview it, then select it to keep it. Selecting a theme restores its own accent and font; you can customize either afterward. Icon sets remain independent. The bundled editor-inspired palettes include Ayu, Catppuccin, Dracula, Nord, and others.
+
 ## Provider profiles and memory
 
 OpenCode 2 supplies the provider engine and catalog. Use `listProviderModels(workspaceId)` to load models available to the configured OpenCode runtime. Save an OpenCode catalog profile with a full `provider/model` ID and pass the profile ID to `createSession`. Ela reselects that model on resume. Codex and Claude sessions use their own runtime sign-in and configuration.
@@ -45,8 +49,40 @@ Use `viewMemoryGraphs(workspaceId)` to load the global graph and the selected pr
 
 Use `searchMemoryGraph` to find matching nodes and adjacent relationships. Prompts can include either graph through `includeGlobalMemory` and `includeWorkspaceMemory`. Ela ranks title and content matches, follows one hop of relationships, and sends a bounded graph excerpt with the prompt.
 
-The Rust suite uses temporary repositories and deterministic agent, language-server, and terminal fixtures. The Windows terminal smoke test also runs against the installed native PTY module.
+In a project chat, `/init` researches the workspace read-only and proposes project knowledge for review. Approve the proposal to save it to the project's graph in Knowledge. Initialization also uses personal memory when it is enabled in the chat.
+
+Knowledge uses a locally rendered React Flow canvas: drag nodes, zoom, fit the graph, or select Clean up to recalculate its layout. Node positions are saved locally for each graph. Select a node to highlight its relationships; double-click it (or focus it and press Enter) to read its Markdown details. Edit and delete are available in that popup; there is no manual add action.
+
+Find knowledge filters partial node names as you type. Select **Query graph**, enter a question, and select **Search** to find matching passages by meaning; select a source title to open its note. These are stored extracts, not generated answers. Search uses the MIT-licensed English [Potion-8M](https://huggingface.co/minishlab/potion-base-8M) model, bundled directly in the Rust binary (about 31 MB of assets). It loads lazily on the CPU, requires no GPU or external tools, and makes no runtime downloads or provider requests. Embeddings are cached in memory per graph and rebuilt for changed nodes; the existing keyword retrieval used for chat context is unchanged. Asset provenance, checksums, and redistribution notices are in `src-tauri/resources/knowledge-model/`.
+
+## Shared MCP tools
+
+Open **Settings > MCP servers** to configure tools once for Codex, Claude, Antigravity, Copilot, and OpenCode, including standalone chats. Changes apply on the next agent turn; saving a server does not launch it.
+
+- **Local process:** select an absolute executable path and supply arguments as a JSON string array. On Windows, use an `.exe` such as `node.exe`, with the server script as an argument, rather than a shell command or `.cmd` wrapper. Optional environment entries name variables inherited from Ela's environment; do not put credentials in arguments.
+- **Remote server:** supply a Streamable HTTP URL using HTTPS (HTTP is allowed only on loopback). Select **Sign in** for browser OAuth, optionally supplying the server's registered client ID, or save a bearer token. Saved credentials use the Windows credential vault, never the settings file or agent prompt. Other operating systems currently report saved-credential support as unavailable.
+- Enable the server, then select **Check connection** to explicitly launch/connect and discover its tools. Sign-out, disable, and removal invalidate cached connections. A misconfigured enabled server blocks tool discovery with an actionable error rather than silently disappearing.
+
+Ela's built-in `query_knowledge` tool needs no external server. Enable Global and/or Project knowledge in chat; an agent can then retrieve relevant passages and cite clickable sources. Standalone chats can access only enabled global knowledge, and project chats cannot select another project's graph. Embeddings stay local, but retrieved passages are sent to the model you selected when you initiate that agent feature.
+
+Each turn exposes an authenticated, temporary stdio bridge; Ela does not rewrite user or repository runtime configuration. External tools follow Ela's approval policy, and native agent approval prompts remain explicit even when the project's mode is Allow all. Unrecognized standalone file/shell actions stay denied. OpenCode's general JavaScript Code Mode wrapper is disabled so individual MCP calls can be approved instead. Cancelling or ending the turn revokes its bridge.
+
+This is a **tools-only** gateway: MCP resources, prompts, sampling, interactive elicitation, and long-running task workflows are not proxied. Server-provided hints cannot grant approval. Model/tool-schema compatibility, runtime sign-in, and provider availability are separate prerequisites; successful registration alone does not establish successful tool execution.
+
+## Verification
+
+The Rust suite uses temporary repositories and deterministic agent, language-server, MCP, and terminal fixtures. MCP checks cover stdio/HTTP, synthetic OAuth, scope isolation, approval/denial/cancellation, legacy-to-modern result translation, and registration on all five runtimes. The Windows terminal smoke test also runs against the installed native PTY module.
 
 ```powershell
 cargo test --locked --manifest-path src-tauri/Cargo.toml native_terminal_returns_powershell_output_after_resize -- --ignored
 ```
+
+Opt-in live MCP tests use installed runtimes and their existing signed-in accounts. They make real model requests using only disposable knowledge and a synthetic echo server. Each must complete both tools on a new and resumed turn, preserve approvals, and echo the exact approved arguments. These tests are not part of the default suite:
+
+```powershell
+$env:ELA_TEST_RELAY_EXE = (Resolve-Path src-tauri\target\debug\ela.exe).Path
+$env:ELA_TEST_RUNTIME_STORE = "$env:LOCALAPPDATA\com.ela.app"
+cargo test --locked --manifest-path src-tauri\Cargo.toml --lib live_mcp_ -- --ignored --nocapture --test-threads=1
+```
+
+Build the executable first. To select an advertised model temporarily, set `ELA_TEST_MODEL_CODEX`, `ELA_TEST_MODEL_CLAUDE_AGENT_ACP`, `ELA_TEST_MODEL_AGY`, `ELA_TEST_MODEL_COPILOT`, or `ELA_TEST_MODEL_OPENCODE`; no runtime/account configuration is changed. Authentication and provider failures are reported as failed live tests, not counted as fixture success.

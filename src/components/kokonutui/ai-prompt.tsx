@@ -29,6 +29,9 @@ import {
   X,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   DropdownMenu,
@@ -47,7 +50,8 @@ import {
 } from "@/components/ui/tooltip";
 import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
 import { EffortMeter } from "@/components/chat/EffortMeter";
-import { cn } from "@/lib/utils";
+import { cn, formatSize } from "@/lib/utils";
+import { pickChatAttachments, readChatAttachment, releaseChatAttachments, type SelectedAttachment } from "@/lib/backend/attachments";
 
 export interface PromptSubOption {
   id: string;
@@ -86,6 +90,7 @@ function findPromptItem(
 export interface PromptAttachment {
   id: string;
   file: File;
+  sourceId?: string;
 }
 
 export interface PromptModel {
@@ -132,6 +137,7 @@ interface AIPromptProps {
       /** The effort level, or null for a model without one. */
       effort: string | null;
       files: File[];
+      sourceIds: (string | null)[];
       signal: AbortSignal;
       command: PromptCommand | null;
     }
@@ -144,6 +150,7 @@ interface AIPromptProps {
   onStop?: () => void;
   /** Called with the files picked, dropped or pasted into the prompt. */
   onAttach?: (files: FileList | File[]) => void;
+  onAttachmentError?: (error: unknown) => void;
   /** External responding flag (e.g. when Retry starts a turn outside the composer). */
   responding?: boolean;
   initialText?: string;
@@ -278,16 +285,6 @@ const getModelIcon = (model: string) =>
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 const DEMO_REPLY_MS = 2400;
 const WHITESPACE = /\s/;
-
-const formatSize = (bytes: number) => {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${Math.round(bytes / 1024)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-};
 
 const waitFor = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
@@ -900,6 +897,7 @@ export default function AI_Prompt({
   onSubmit,
   onStop,
   onAttach,
+  onAttachmentError,
   commands = DEFAULT_COMMANDS,
   slashMenu = false,
   responding: respondingProp,
@@ -921,11 +919,17 @@ export default function AI_Prompt({
   const [menuDismissed, setMenuDismissed] = useState(false);
   const menuId = useId();
   const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const pendingNativeFilesRef = useRef<SelectedAttachment[]>([]);
+  const [addingAttachments, setAddingAttachments] = useState(false);
   const [internalResponding, setInternalResponding] = useState(false);
   const responding = Boolean(respondingProp || internalResponding);
   const [isDragging, setIsDragging] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const preparingAttachmentsRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dropTargetRef = useRef<HTMLDivElement | null>(null);
   const nextIdRef = useRef(0);
   const lastDraftKeyRef = useRef<number | null>(null);
   // The last message sent, for ↑ in an empty prompt (as in a terminal).
@@ -1011,7 +1015,7 @@ export default function AI_Prompt({
     onModelChange?.(next.name);
   };
 
-  const addFiles = (files: FileList | File[]) => {
+  const addFiles = useCallback((files: FileList | File[], sourceIds: (string | undefined)[] = []) => {
     const list = Array.from(files);
     if (list.length === 0) {
       return;
@@ -1019,14 +1023,77 @@ export default function AI_Prompt({
     onAttach?.(files);
     setAttachments((current) => [
       ...current,
-      ...list.map((file) => {
+      ...list.map((file, index) => {
         nextIdRef.current += 1;
-        return { id: `attachment-${nextIdRef.current}`, file };
+        return { id: `attachment-${nextIdRef.current}`, file, sourceId: sourceIds[index] };
       }),
     ]);
-  };
+  }, [onAttach]);
+
+  const addNativeFiles = useCallback(async (selected: SelectedAttachment[]) => {
+    if (!selected.length) return;
+    try {
+      const current = attachmentsRef.current.map(({ file }) => ({ name: file.name, size: file.size }));
+      const all = [...current, ...pendingNativeFilesRef.current, ...selected];
+      const pdfBytes = all.filter((file) => file.name.toLowerCase().endsWith(".pdf"))
+        .reduce((sum, file) => sum + file.size, 0);
+      const textBytes = all.filter((file) => !file.name.toLowerCase().endsWith(".pdf"))
+        .reduce((sum, file) => sum + file.size, 0);
+      if (all.length > 12 || pdfBytes > 10 * 1024 * 1024 || textBytes > 512 * 1024) {
+        throw new Error("Selected attachments exceed the per-message size limit.");
+      }
+      pendingNativeFilesRef.current.push(...selected);
+      setAddingAttachments(true);
+      const files = await Promise.all(selected.map(async ({ id, name }) => {
+        const bytes = await readChatAttachment(id);
+        return new File([bytes], name, { type: name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "text/plain" });
+      }));
+      addFiles(files, selected.map(({ id }) => id));
+    } catch (error) {
+      await releaseChatAttachments(selected.map(({ id }) => id)).catch((releaseError: unknown) => onAttachmentError?.(releaseError));
+      onAttachmentError?.(error);
+    } finally {
+      const ids = new Set(selected.map(({ id }) => id));
+      pendingNativeFilesRef.current = pendingNativeFilesRef.current.filter(({ id }) => !ids.has(id));
+      setAddingAttachments(pendingNativeFilesRef.current.length > 0);
+    }
+  }, [addFiles, onAttachmentError]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenDrag: (() => void) | undefined;
+    const inside = (position: { x: number; y: number }) => {
+      const rect = dropTargetRef.current?.getBoundingClientRect();
+      const x = position.x / window.devicePixelRatio;
+      const y = position.y / window.devicePixelRatio;
+      return !!rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
+    void listen<{ files?: SelectedAttachment[]; error?: unknown; position: { x: number; y: number } }>(
+      "ela://attachment-drop",
+      (event) => {
+        if (!inside(event.payload.position)) {
+          if (event.payload.files) void releaseChatAttachments(event.payload.files.map(({ id }) => id))
+            .catch((error: unknown) => onAttachmentError?.(error));
+          return;
+        }
+        if (event.payload.error) onAttachmentError?.(event.payload.error);
+        else if (event.payload.files) void addNativeFiles(event.payload.files);
+      },
+    ).then((unlisten) => { if (disposed) unlisten(); else unlistenDrop = unlisten; })
+      .catch((error: unknown) => onAttachmentError?.(error));
+    void getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      setIsDragging((payload.type === "enter" || payload.type === "over") && inside(payload.position));
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenDrag = unlisten; })
+      .catch((error: unknown) => onAttachmentError?.(error));
+    return () => { disposed = true; unlistenDrop?.(); unlistenDrag?.(); };
+  }, [addNativeFiles, onAttachmentError]);
 
   const removeAttachment = (id: string) => {
+    const sourceId = attachments.find((attachment) => attachment.id === id)?.sourceId;
+    if (sourceId) void releaseChatAttachments([sourceId]).catch((error: unknown) => onAttachmentError?.(error));
     setAttachments((current) => current.filter((a) => a.id !== id));
     textareaRef.current?.focus();
   };
@@ -1099,7 +1166,8 @@ export default function AI_Prompt({
     (value.trim().length > 0 ||
       attachments.length > 0 ||
       command?.allowEmptySubmit === true) &&
-    !responding;
+    !responding &&
+    !addingAttachments;
 
   const submit = async () => {
     if (!canSend) {
@@ -1109,6 +1177,7 @@ export default function AI_Prompt({
     abortRef.current = controller;
     const sentAttachments = attachments;
     const files = attachments.map((a) => a.file);
+    preparingAttachmentsRef.current = files.length > 0;
     const sentCommand = command;
     lastSentRef.current = value;
     updateText("");
@@ -1122,6 +1191,7 @@ export default function AI_Prompt({
         ? onSubmit(value, selectedModel, {
             effort,
             files,
+            sourceIds: sentAttachments.map((attachment) => attachment.sourceId ?? null),
             signal: controller.signal,
             command: sentCommand,
           })
@@ -1131,10 +1201,14 @@ export default function AI_Prompt({
         setAttachments(sentAttachments);
         setCommand(sentCommand);
         adjustHeight();
+      } else {
+        const ids = sentAttachments.flatMap((attachment) => attachment.sourceId ? [attachment.sourceId] : []);
+        if (ids.length) void releaseChatAttachments(ids).catch((error: unknown) => onAttachmentError?.(error));
       }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
+        preparingAttachmentsRef.current = false;
         setInternalResponding(false);
       }
     }
@@ -1143,6 +1217,7 @@ export default function AI_Prompt({
   const stop = () => {
     abortRef.current?.abort();
     abortRef.current = null;
+    preparingAttachmentsRef.current = false;
     setInternalResponding(false);
     onStop?.();
     textareaRef.current?.focus();
@@ -1229,10 +1304,35 @@ export default function AI_Prompt({
     Array.from(e.dataTransfer.types).includes("Files");
 
   const efforts = availableEfforts;
-  const hasTray = attachments.length > 0 || command !== null;
+  const hasTray = attachments.length > 0 || command !== null || addingAttachments;
 
   return (
-    <div className={cn("w-full max-w-lg py-4", className)}>
+    <div
+      ref={dropTargetRef}
+      className={cn("relative w-full max-w-lg py-4", className)}
+      onDragEnter={(e) => {
+        if (hasFiles(e)) setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsDragging(false);
+        }
+      }}
+      onDragOver={(e) => {
+        if (hasFiles(e)) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setIsDragging(true);
+        }
+      }}
+      onDrop={(e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsDragging(false);
+        addFiles(e.dataTransfer.files);
+      }}
+    >
       <div className="rounded-[14px] border border-border/80 bg-sidebar p-1">
         {(contextPicker || menuOpen) && (
           <div className="relative flex min-w-0 items-center gap-2 px-3 pt-1.5 pb-1">
@@ -1287,25 +1387,6 @@ export default function AI_Prompt({
             "transition-colors duration-150 has-[textarea:focus-visible]:ring-input",
             isDragging && "ring-primary/70"
           )}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setIsDragging(false);
-            }
-          }}
-          onDragOver={(e) => {
-            if (hasFiles(e)) {
-              e.preventDefault();
-              setIsDragging(true);
-            }
-          }}
-          onDrop={(e) => {
-            if (!hasFiles(e)) {
-              return;
-            }
-            e.preventDefault();
-            setIsDragging(false);
-            addFiles(e.dataTransfer.files);
-          }}
         >
           <AnimatePresence initial={false}>
             {hasTray && (
@@ -1342,6 +1423,11 @@ export default function AI_Prompt({
                       />
                     ))}
                   </AnimatePresence>
+                  {addingAttachments && (
+                    <li role="status" className="self-center text-xs text-muted-foreground">
+                      Adding attachments…
+                    </li>
+                  )}
                 </ul>
               </motion.div>
             )}
@@ -1388,7 +1474,11 @@ export default function AI_Prompt({
               }
             }}
             placeholder={
-              responding ? "Replying… Esc to stop, or keep typing" : placeholder
+              internalResponding && !respondingProp && preparingAttachmentsRef.current
+                ? "Preparing attachments… Esc to stop"
+                : responding
+                  ? "Replying… Esc to stop, or keep typing"
+                  : placeholder
             }
             ref={textareaRef}
             value={value}
@@ -1418,7 +1508,13 @@ export default function AI_Prompt({
                     "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
                     "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]",
                   )}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (!isTauri()) {
+                      fileInputRef.current?.click();
+                      return;
+                    }
+                    void pickChatAttachments().then(addNativeFiles).catch((error: unknown) => onAttachmentError?.(error));
+                  }}
                   type="button"
                 >
                   <Plus aria-hidden="true" className="size-4" />
@@ -1452,17 +1548,16 @@ export default function AI_Prompt({
             />
           </div>
 
-          {/* Shown while files are dragged over the prompt. */}
-          <div
-            aria-hidden="true"
-            className={cn(
-              "pointer-events-none absolute inset-0 flex items-center justify-center rounded-[10px] border border-dashed border-primary/60 bg-card/90 text-xs text-foreground transition-opacity duration-150",
-              isDragging ? "opacity-100" : "opacity-0"
-            )}
-          >
-            Drop files to attach
-          </div>
         </div>
+      </div>
+      <div
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute inset-0 flex items-center justify-center rounded-[14px] border border-dashed border-primary/60 bg-card/90 text-xs text-foreground transition-opacity duration-150",
+          isDragging ? "opacity-100" : "opacity-0",
+        )}
+      >
+        Drop files to attach
       </div>
     </div>
   );

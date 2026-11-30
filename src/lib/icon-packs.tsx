@@ -44,6 +44,7 @@ import {
 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import { recentThemeIds, recordRecentTheme } from "@/lib/recent-themes";
 
 export type RailIconKey =
   | "workspaces"
@@ -81,6 +82,7 @@ export interface IconPack {
 }
 
 const ICON_PACK_KEY = "ela:icon-pack:v1";
+const RECENT_ICON_PACKS_KEY = "ela:icon-pack-recent:v1";
 
 /* ---------- Nothing OS Dot-Matrix SVG Icons ---------- */
 
@@ -639,37 +641,74 @@ function loadIconPackId(): IconPackId {
   return "nothing-dot";
 }
 
+function loadRecentIconPacks(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_ICON_PACKS_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 interface IconPackContextValue {
   pack: IconPack;
+  activePack: IconPack;
   packs: readonly IconPack[];
+  recentPacks: IconPack[];
   selectPack: (id: IconPackId) => void;
+  previewPack: (id: IconPackId | null) => void;
 }
 
 const IconPackContext = createContext<IconPackContextValue | null>(null);
 
 export function IconPackProvider({ children }: { children: ReactNode }) {
   const [packId, setPackId] = useState<IconPackId>(loadIconPackId);
+  const [previewId, setPreviewId] = useState<IconPackId | null>(null);
+  const [recentIds, setRecentIds] = useState(() =>
+    recordRecentTheme(loadRecentIconPacks(), loadIconPackId()),
+  );
 
-  const pack = useMemo(
+  const activePack = useMemo(
     () => ICON_PACKS.find((p) => p.id === packId) ?? ICON_PACKS[0],
     [packId],
   );
+  const pack = ICON_PACKS.find((item) => item.id === previewId) ?? activePack;
+  const recentPacks = useMemo(() => {
+    const ids = recentThemeIds(ICON_PACKS.map((item) => item.id), activePack.id, recentIds);
+    return ids.flatMap((id) => {
+      const item = ICON_PACKS.find((candidate) => candidate.id === id);
+      return item ? [item] : [];
+    });
+  }, [activePack.id, recentIds]);
 
   useEffect(() => {
     try {
-      localStorage.setItem(ICON_PACK_KEY, pack.id);
+      localStorage.setItem(ICON_PACK_KEY, activePack.id);
     } catch {
       // Ignore storage errors.
     }
-  }, [pack.id]);
+  }, [activePack.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_ICON_PACKS_KEY, JSON.stringify(recentIds));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [recentIds]);
 
   const selectPack = useCallback((id: IconPackId) => {
+    setPreviewId(null);
     setPackId(id);
+    setRecentIds((previous) => recordRecentTheme(previous, id));
   }, []);
 
   const value = useMemo(
-    () => ({ pack, packs: ICON_PACKS, selectPack }),
-    [pack, selectPack],
+    () => ({ pack, activePack, packs: ICON_PACKS, recentPacks, selectPack, previewPack: setPreviewId }),
+    [pack, activePack, recentPacks, selectPack],
   );
 
   return (

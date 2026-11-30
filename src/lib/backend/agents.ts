@@ -1,12 +1,11 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { TerminalEvent } from "./terminal";
 
-export type AgentRuntime = "codex" | "claude" | "gemini" | "antigravity" | "copilot" | "openCode";
+export type AgentRuntime = "codex" | "claude" | "antigravity" | "copilot" | "openCode";
 
 export const agentRuntimeLabels: Record<AgentRuntime, string> = {
   codex: "Codex",
   claude: "Claude",
-  gemini: "Gemini CLI",
   antigravity: "Google Antigravity",
   copilot: "GitHub Copilot",
   openCode: "OpenCode",
@@ -88,7 +87,14 @@ export interface Message {
   text: string;
   at: number;
   status: TurnStatus | null;
+  attachments?: MessageAttachment[];
   trace?: MessageTraceEntry[];
+}
+
+export interface MessageAttachment {
+  name: string;
+  mimeType: string;
+  size: number;
 }
 
 export interface SessionSearchResults {
@@ -107,14 +113,24 @@ export interface AgentPrompt {
   includeGlobalMemory?: boolean;
   includeWorkspaceMemory?: boolean;
   attachments?: AgentPromptAttachment[];
+  attachmentSourceIds?: (string | null)[];
   effort?: string | null;
   readOnlyWorkspace?: boolean;
 }
 
-export interface AgentPromptAttachment {
-  name: string;
-  content: string;
-}
+export type AgentPromptAttachment =
+  | { type: "text"; name: string; content: string }
+  | {
+      type: "pdf";
+      name: string;
+      data: string;
+      content: string;
+      pageImages: { pageNumber: number; data: string }[];
+      scannedPages: number[];
+      pageCount: number;
+      textTruncated: boolean;
+      imagePagesTruncated: boolean;
+    };
 
 export type AgentEvent = { turnId: string } & (
   | { type: "started" }
@@ -140,6 +156,15 @@ export function probeRuntime(kind: AgentRuntime) {
 
 export function installRuntime(kind: AgentRuntime) {
   return invoke<RuntimeInfo>("install_runtime", { kind });
+}
+
+export function runtimeHasApiKey(kind: AgentRuntime) {
+  return invoke<boolean>("runtime_has_api_key", { kind });
+}
+
+/** Saves the key in the OS credential vault; `null` removes it. */
+export function setRuntimeApiKey(kind: AgentRuntime, key: string | null) {
+  return invoke<void>("set_runtime_api_key", { kind, key });
 }
 
 export function startRuntimeSignIn(kind: AgentRuntime, cols: number, rows: number, onEvent: (event: TerminalEvent) => void) {

@@ -1,8 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy, ExternalLink, FileText } from "lucide-react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import {
@@ -11,10 +11,15 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { knowledgeSource } from "@/lib/knowledge-source";
+import { getMemoryGraph, type MemoryNode } from "@/lib/backend/memory";
+import { backendMessage } from "@/lib/agent-catalog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 interface MarkdownMessageProps {
   content: string;
   workspaceRoot?: string;
+  workspaceId?: string;
   className?: string;
 }
 
@@ -132,8 +137,35 @@ function CodeBlock({
 export function MarkdownMessage({
   content,
   workspaceRoot,
+  workspaceId,
   className,
 }: MarkdownMessageProps) {
+  const [sourceOpen, setSourceOpen] = useState(false);
+  const [sourceNode, setSourceNode] = useState<MemoryNode | null>(null);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const sourceRequest = useRef(0);
+
+  async function showSource(href: string) {
+    const request = ++sourceRequest.current;
+    setSourceNode(null);
+    setSourceError(null);
+    setSourceOpen(true);
+    const source = knowledgeSource(href, workspaceId);
+    if (!source) {
+      setSourceError("This knowledge link is invalid or belongs to a different project.");
+      return;
+    }
+    try {
+      const graph = await getMemoryGraph(source.scope);
+      if (request !== sourceRequest.current) return;
+      const node = graph.nodes.find((item) => item.id === source.nodeId);
+      if (!node) throw new Error("This source note was deleted or is no longer available.");
+      setSourceNode(node);
+    } catch (cause) {
+      if (request === sourceRequest.current) setSourceError(backendMessage(cause, "Could not open this knowledge source."));
+    }
+  }
+
   const components: Components = {
     p: ({ children }) => (
       <p className="my-2.5 leading-relaxed first:mt-0 last:mb-0">{children}</p>
@@ -218,6 +250,10 @@ export function MarkdownMessage({
       if (!href) {
         return <span>{children}</span>;
       }
+      if (/^ela-knowledge:/i.test(href)) {
+        return <button type="button" className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-border bg-secondary/70 px-1.5 py-0.5 text-xs font-medium text-foreground hover:bg-accent"
+          onClick={() => void showSource(href)}><FileText aria-hidden="true" className="size-3" />{children}</button>;
+      }
       if (isLocalFileHref(href)) {
         const resolved = normalizeLocalPath(href, workspaceRoot);
         const labelText = extractText(children).trim();
@@ -278,9 +314,25 @@ export function MarkdownMessage({
         className,
       )}
     >
-      <ReactMarkdown components={components} remarkPlugins={[remarkGfm]}>
+      <ReactMarkdown components={components} remarkPlugins={[remarkGfm]}
+        urlTransform={(url, key) => key === "href" && /^ela-knowledge:/i.test(url) ? url : defaultUrlTransform(url)}>
         {content}
       </ReactMarkdown>
+      <Dialog open={sourceOpen} onOpenChange={(open) => {
+        setSourceOpen(open);
+        if (!open) sourceRequest.current++;
+      }}>
+        <DialogContent className="flex max-h-[85vh] flex-col overflow-hidden sm:max-w-2xl">
+          <DialogHeader className="shrink-0 pr-8">
+            <DialogTitle>{sourceNode?.title ?? "Knowledge source"}</DialogTitle>
+            <DialogDescription>Current saved note. It may have changed since this answer was generated.</DialogDescription>
+          </DialogHeader>
+          {sourceError ? <p role="alert" className="text-sm text-destructive">{sourceError}</p>
+            : sourceNode ? <div className="min-h-0 overflow-y-auto"><MarkdownMessage
+                content={sourceNode.content || "*No additional details.*"} workspaceId={workspaceId} workspaceRoot={workspaceRoot} /></div>
+              : <p role="status" className="text-sm text-muted-foreground">Loading source...</p>}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

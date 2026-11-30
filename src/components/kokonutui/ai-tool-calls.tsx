@@ -82,6 +82,7 @@ export interface AIToolCallsProps {
 
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 const FOLD_DELAY = 650;
+const MAX_STACK_ICONS = 5;
 const DEMO_DURATION = 1000;
 const SEARCH_TOOL = /search|grep|glob|find/i;
 const READ_TOOL = /read|fetch|page|open|cat|view/i;
@@ -150,6 +151,24 @@ const tintFor = (_tool: string) =>
 
 /** Accent tint for tool icons in the open list. */
 const inkFor = (_tool: string) => "text-primary";
+
+const PATH_TOKEN = /^\/?(?:[A-Za-z]:)?[\\/]|^[A-Za-z]:[\\/]/;
+
+/**
+ * Shows files by name only: any absolute path in the text collapses to its
+ * last segment. The caller keeps the full text for the hover title.
+ */
+const shortenPaths = (text: string) =>
+  text
+    .split(/(\s+)/)
+    .map((token) => {
+      if (!PATH_TOKEN.test(token) || token.includes("://")) {
+        return token;
+      }
+      const parts = token.split(/[\\/]+/).filter(Boolean);
+      return parts.length > 1 ? parts[parts.length - 1] : token;
+    })
+    .join("");
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
@@ -468,7 +487,8 @@ function IconStack({
   calls: ToolCallItem[];
   still: boolean;
 }) {
-  return calls.map((call, i) => {
+  const hidden = calls.length - MAX_STACK_ICONS;
+  const stack = calls.slice(0, MAX_STACK_ICONS).map((call, i) => {
     const Icon = iconFor(call.tool);
     return (
       <motion.span
@@ -488,12 +508,26 @@ function IconStack({
       </motion.span>
     );
   });
+  return (
+    <>
+      {stack}
+      {hidden > 0 && (
+        <span
+          className="-ml-1.5 flex h-5 items-center rounded-full bg-primary/12 px-1.5 font-mono text-[10px] text-primary tabular-nums ring-1 ring-primary/25"
+          title={`${hidden} more tool calls`}
+        >
+          +{hidden}
+        </span>
+      )}
+    </>
+  );
 }
 
 function CallRow({ call, elapsed }: { call: ToolCallItem; elapsed?: number }) {
   const Icon = iconFor(call.tool);
   const running = !ended(call.state);
   const error = failed(call.state);
+  const label = running ? runningLabel(call) : (call.done ?? runningLabel(call));
   let trailing: ReactNode = call.result;
   if (running) {
     trailing = elapsed === undefined ? null : seconds(elapsed);
@@ -519,15 +553,20 @@ function CallRow({ call, elapsed }: { call: ToolCallItem; elapsed?: number }) {
         />
         <span
           className={cn(
-            "shrink-0",
+            "min-w-0 truncate",
+            call.detail ? "shrink-0" : "",
             running ? "text-foreground" : "text-muted-foreground"
           )}
+          title={label}
         >
-          {running ? runningLabel(call) : (call.done ?? runningLabel(call))}
+          {shortenPaths(label)}
         </span>
-        {call.detail ? (
-          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground/75">
-            {call.detail}
+        {call.detail && shortenPaths(call.detail) !== shortenPaths(label) ? (
+          <span
+            className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground/75"
+            title={call.detail}
+          >
+            {shortenPaths(call.detail)}
           </span>
         ) : null}
         <span className="ml-auto shrink-0 pl-2 text-[12px] tabular-nums">

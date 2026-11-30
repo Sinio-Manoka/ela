@@ -17,6 +17,24 @@ pub(super) async fn runtime_inventory(backend: State<'_, Backend>) -> Result<Vec
 }
 
 #[tauri::command]
+pub(super) async fn runtime_has_api_key(
+    backend: State<'_, Backend>,
+    kind: RuntimeKind,
+) -> Result<bool> {
+    run(backend, move |_| runtimes::has_api_key(kind)).await
+}
+
+/// Saves the key in the OS credential vault, or removes it when `key` is null.
+#[tauri::command]
+pub(super) async fn set_runtime_api_key(
+    backend: State<'_, Backend>,
+    kind: RuntimeKind,
+    key: Option<String>,
+) -> Result<()> {
+    run(backend, move |_| runtimes::set_api_key(kind, key.as_deref())).await
+}
+
+#[tauri::command]
 pub(super) async fn list_runtime_models(
     backend: State<'_, Backend>,
     kind: RuntimeKind,

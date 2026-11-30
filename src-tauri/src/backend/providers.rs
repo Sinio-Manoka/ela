@@ -322,7 +322,6 @@ fn runtime_key(runtime: RuntimeKind) -> &'static str {
     match runtime {
         RuntimeKind::Codex => "codex",
         RuntimeKind::Claude => "claude",
-        RuntimeKind::Gemini => "gemini",
         RuntimeKind::Antigravity => "antigravity",
         RuntimeKind::Copilot => "copilot",
         RuntimeKind::OpenCode => "openCode",

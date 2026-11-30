@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -28,6 +29,10 @@ pub(super) struct Data {
     pub sessions: SessionCatalog,
     #[serde(default)]
     pub permissions: PermissionState,
+    #[serde(default)]
+    pub attachment_links: HashMap<String, PathBuf>,
+    #[serde(default)]
+    pub mcp_servers: Vec<super::mcp::Server>,
 }
 
 impl Default for Data {
@@ -39,6 +44,8 @@ impl Default for Data {
             providers: ProviderState::default(),
             sessions: SessionCatalog::default(),
             permissions: PermissionState::default(),
+            attachment_links: HashMap::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -13,6 +13,7 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 
 import { Separator } from "@/components/ui/separator";
+import { ThemeSwatches } from "@/components/theme/ThemeSwatches";
 import { useIconPack } from "@/lib/icon-packs";
 import {
   BUNDLED_FONTS,
@@ -25,11 +26,14 @@ import { SETTINGS_TABS, type SettingsTabId } from "./SettingsNav";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { ProvidersSettings } from "./ProvidersSettings";
 import { RuntimeSettings } from "./RuntimeSettings";
+import { McpSettings } from "./McpSettings";
 import type { AgentCatalog } from "@/lib/agent-catalog";
 
 interface SettingsPanelProps {
   activeTab: SettingsTabId | null;
   onSelectTab: (tab: SettingsTabId | null) => void;
+  appearanceTarget: "themes" | "icons" | null;
+  onAppearanceTargetHandled: () => void;
   zoom: number;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -42,6 +46,8 @@ const SLIDE_EASE = [0.22, 1, 0.36, 1] as const;
 export function SettingsPanel({
   activeTab,
   onSelectTab,
+  appearanceTarget,
+  onAppearanceTargetHandled,
   zoom,
   onZoomIn,
   onZoomOut,
@@ -50,6 +56,9 @@ export function SettingsPanel({
 }: SettingsPanelProps) {
   const {
     theme,
+    themes,
+    selectTheme,
+    previewTheme,
     fontOverride,
     effectiveFont,
     accentOverride,
@@ -57,12 +66,34 @@ export function SettingsPanel({
     setFontOverride,
     setAccentOverride,
   } = useTheme();
-  const { pack, packs, selectPack } = useIconPack();
+  const { activePack, packs, selectPack, previewPack } = useIconPack();
   const shouldReduceMotion = useReducedMotion();
 
   const [fonts, setFonts] = useState<AvailableFont[]>(() => [...BUNDLED_FONTS]);
   const [fontQuery, setFontQuery] = useState("");
+  const [themeQuery, setThemeQuery] = useState("");
+  const [iconQuery, setIconQuery] = useState("");
   const [providerToEdit, setProviderToEdit] = useState<string>();
+  const themesSectionRef = useRef<HTMLElement>(null);
+  const iconsSectionRef = useRef<HTMLElement>(null);
+
+  const showAppearanceTarget = useCallback(() => {
+    if (activeTab !== "appearance" || !appearanceTarget) return;
+    const target = appearanceTarget === "themes" ? themesSectionRef.current : iconsSectionRef.current;
+    if (target) {
+      target.scrollIntoView({ block: "start" });
+      onAppearanceTargetHandled();
+    }
+  }, [activeTab, appearanceTarget, onAppearanceTargetHandled]);
+
+  useEffect(() => {
+    showAppearanceTarget();
+  }, [showAppearanceTarget]);
+
+  useEffect(() => () => {
+    previewTheme(null);
+    previewPack(null);
+  }, [activeTab, previewTheme, previewPack]);
 
   useEffect(() => {
     let active = true;
@@ -79,6 +110,12 @@ export function SettingsPanel({
     if (!q) return fonts;
     return fonts.filter((font) => font.name.toLowerCase().includes(q));
   }, [fonts, fontQuery]);
+  const filteredThemes = themes.filter((item) =>
+    item.name.toLowerCase().includes(themeQuery.trim().toLowerCase()),
+  );
+  const filteredPacks = packs.filter((item) =>
+    item.name.toLowerCase().includes(iconQuery.trim().toLowerCase()),
+  );
 
   const themeDefaultFontName =
     BUNDLED_FONTS.find((f) => f.id === (theme.defaultFont ?? "space-grotesk"))
@@ -162,7 +199,56 @@ export function SettingsPanel({
               exit={{ opacity: 0, x: slideOffset }}
               transition={{ duration: 0.16, ease: SLIDE_EASE }}
               className="flex h-full flex-col gap-5 overflow-y-auto pt-3 pb-4"
+              onAnimationComplete={showAppearanceTarget}
             >
+              <section ref={themesSectionRef} className="space-y-2">
+                <h3 className="text-[11px] font-medium text-foreground/85">
+                  Themes
+                </h3>
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2 size-3 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={themeQuery}
+                    onChange={(event) => setThemeQuery(event.target.value)}
+                    placeholder={`Search ${themes.length} themes…`}
+                    aria-label="Search themes"
+                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-2 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
+                  />
+                </div>
+                <div className="flex max-h-[154px] flex-col gap-0.5 overflow-y-auto">
+                  {filteredThemes.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => selectTheme(item.id)}
+                      onPointerEnter={() => previewTheme(item.id)}
+                      onPointerLeave={() => previewTheme(null)}
+                      onFocus={() => previewTheme(item.id)}
+                      onBlur={() => previewTheme(null)}
+                      aria-pressed={item.id === theme.id}
+                      className={cn(
+                        "flex h-[30px] shrink-0 items-center justify-between rounded-md px-2 text-left transition-colors",
+                        item.id === theme.id
+                          ? "bg-accent/70 text-foreground"
+                          : "text-foreground/75 hover:bg-accent/45 hover:text-foreground",
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ThemeSwatches theme={item} />
+                        <span className="truncate text-xs">{item.name}</span>
+                      </span>
+                      {item.id === theme.id && <Check className="size-3.5 text-primary" />}
+                    </button>
+                  ))}
+                  {filteredThemes.length === 0 && (
+                    <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">No matching themes</p>
+                  )}
+                </div>
+              </section>
+
+              <Separator className="bg-border/60" />
+
               {/* Font */}
               <section className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -320,19 +406,35 @@ export function SettingsPanel({
               <Separator className="bg-border/60" />
 
               {/* Icon Set */}
-              <section className="space-y-2">
+              <section ref={iconsSectionRef} className="space-y-2">
                 <h3 className="text-[11px] font-medium text-foreground/85">
                   Icons
                 </h3>
-                <div className="flex flex-col gap-0.5">
-                  {packs.map((item) => {
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2 size-3 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={iconQuery}
+                    onChange={(event) => setIconQuery(event.target.value)}
+                    placeholder={`Search ${packs.length} icon sets…`}
+                    aria-label="Search icon sets"
+                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-2 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
+                  />
+                </div>
+                <div className="flex max-h-[154px] flex-col gap-0.5 overflow-y-auto">
+                  {filteredPacks.map((item) => {
                     const PreviewIcon = item.icons.workspaces;
-                    const isSelected = item.id === pack.id;
+                    const isSelected = item.id === activePack.id;
                     return (
                       <button
                         key={item.id}
                         type="button"
                         onClick={() => selectPack(item.id)}
+                        onPointerEnter={() => previewPack(item.id)}
+                        onPointerLeave={() => previewPack(null)}
+                        onFocus={() => previewPack(item.id)}
+                        onBlur={() => previewPack(null)}
+                        aria-pressed={isSelected}
                         className={cn(
                           "flex items-center justify-between rounded-md px-2 py-1.5 text-left transition-colors",
                           isSelected
@@ -355,6 +457,9 @@ export function SettingsPanel({
                       </button>
                     );
                   })}
+                  {filteredPacks.length === 0 && (
+                    <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">No matching icon sets</p>
+                  )}
                 </div>
               </section>
 
@@ -412,7 +517,7 @@ export function SettingsPanel({
             >
               <PermissionsSettings />
             </motion.div>
-          ) : currentTab.id === "providers" || currentTab.id === "runtimes" ? (
+          ) : currentTab.id === "providers" || currentTab.id === "runtimes" || currentTab.id === "mcp" ? (
             <motion.div
               key={`settings-${currentTab.id}`}
               initial={{ opacity: 0, x: slideOffset }}
@@ -421,7 +526,7 @@ export function SettingsPanel({
               transition={{ duration: 0.16, ease: SLIDE_EASE }}
               className="flex h-full min-h-0 flex-col overflow-y-auto pt-3"
             >
-              {currentTab.id === "providers"
+              {currentTab.id === "mcp" ? <McpSettings /> : currentTab.id === "providers"
                 ? <ProvidersSettings catalog={agentCatalog} initialProviderId={providerToEdit} onOpenRuntimes={() => {
                     setProviderToEdit(undefined);
                     onSelectTab("runtimes");

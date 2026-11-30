@@ -1,5 +1,6 @@
 mod graph;
 mod retrieval;
+mod semantic;
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,9 @@ use super::{
 #[cfg(test)]
 pub(super) use graph::{Edge, Node, NodeKind};
 pub(super) use graph::{Edit, Graph};
+pub(super) use semantic::{Answer, Search};
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",

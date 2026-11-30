@@ -5,7 +5,6 @@ import claudeCodeLogo from "@lobehub/icons-static-svg/icons/claudecode-color.svg
 import codexLogo from "@lobehub/icons-static-svg/icons/codex-color.svg?url";
 import copilotLogo from "@lobehub/icons-static-svg/icons/githubcopilot.svg?url";
 import deepSeekLogo from "@lobehub/icons-static-svg/icons/deepseek-color.svg?url";
-import geminiLogo from "@lobehub/icons-static-svg/icons/gemini-color.svg?url";
 import googleLogo from "@lobehub/icons-static-svg/icons/google-color.svg?url";
 import ollamaLogo from "@lobehub/icons-static-svg/icons/ollama.svg?url";
 import openAiLogo from "@lobehub/icons-static-svg/icons/openai.svg?url";
@@ -22,7 +21,6 @@ import type { AgentSource } from "@/lib/agent-catalog";
 const runtimeLogos = {
   codex: { url: codexLogo },
   claude: { url: claudeCodeLogo },
-  gemini: { url: geminiLogo },
   antigravity: { url: antigravityLogo },
   copilot: { url: copilotLogo, monochrome: true },
   openCode: { url: openCodeLogo, monochrome: true },

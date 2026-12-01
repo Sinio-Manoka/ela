@@ -1,6 +1,7 @@
 mod agents;
 mod attachments;
 mod checkpoints;
+mod code_graph;
 mod commands;
 mod credentials;
 mod error;
@@ -36,7 +37,6 @@ struct Backend {
     watches: watch::Watches,
     attachment_sources: attachments::AttachmentSources,
     references: files::ReferenceIndex,
-    knowledge_search: memory::Search,
     mcp: mcp::Hub,
 }
 
@@ -69,7 +69,6 @@ pub(crate) fn install(app: &mut tauri::App) -> tauri::Result<()> {
 impl Backend {
     fn new(directory: PathBuf) -> Self {
         let store = Store::new(directory);
-        let knowledge_search = memory::Search::default();
         Self {
             providers: ProviderService::new(store.clone()),
             agents: agents::Agents::default(),
@@ -78,8 +77,7 @@ impl Backend {
             watches: watch::Watches::default(),
             attachment_sources: attachments::AttachmentSources::default(),
             references: files::ReferenceIndex::default(),
-            mcp: mcp::Hub::new(store.clone(), knowledge_search.clone()),
-            knowledge_search,
+            mcp: mcp::Hub::new(store.clone()),
             store,
         }
     }

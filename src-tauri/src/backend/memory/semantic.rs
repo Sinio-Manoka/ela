@@ -35,38 +35,6 @@ struct Index {
     scopes: VecDeque<ScopeIndex>,
 }
 
-pub(in crate::backend) struct ModelSession {
-    state: Mutex<ModelSessionState>,
-}
-
-enum ModelSessionState {
-    Open { model: Option<Arc<StaticModel>> },
-    Closed,
-}
-
-impl Default for ModelSession {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(ModelSessionState::Open { model: None }),
-        }
-    }
-}
-
-impl ModelSession {
-    pub fn close(&self) {
-        *self.state.lock().unwrap() = ModelSessionState::Closed;
-    }
-
-    fn hold(&self, selected: &Arc<StaticModel>) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let ModelSessionState::Open { model } = &mut *state else {
-            return Err(Error::Conflict("This knowledge search session has ended."));
-        };
-        *model = Some(Arc::clone(selected));
-        Ok(())
-    }
-}
-
 struct ScopeIndex {
     scope: Scope,
     nodes: HashMap<Uuid, EmbeddedNode>,
@@ -105,23 +73,7 @@ pub(in crate::backend) struct Answer {
 }
 
 impl Search {
-    pub fn clear(&self) {
-        if let Ok(mut index) = self.inner.lock() {
-            index.scopes.clear();
-        }
-    }
-
     pub fn query(&self, store: &Store, scope: Scope, query: &str) -> Result<Answer> {
-        self.query_in_session(&ModelSession::default(), store, scope, query)
-    }
-
-    pub fn query_in_session(
-        &self,
-        session: &ModelSession,
-        store: &Store,
-        scope: Scope,
-        query: &str,
-    ) -> Result<Answer> {
         let query = query.trim();
         if query.is_empty() || query.chars().count() > 2_000 {
             return Err(Error::InvalidInput(
@@ -175,7 +127,6 @@ impl Search {
             );
             model
         };
-        session.hold(&model)?;
         let scopes = &mut index.scopes;
         if let Some(position) = scopes.iter().position(|cached| cached.scope == scope) {
             let cached = scopes.remove(position).ok_or_else(|| {

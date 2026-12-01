@@ -3,6 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { Copy, Minus, Square, X } from "lucide-react";
 
 import { ChatView } from "@/components/chat/ChatView";
+import { ResizeGrip, resizeGripPosition } from "@/components/layout/ResizeGrip";
 import type { SettingsTabId } from "@/components/settings/SettingsNav";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { ThemeMenu } from "@/components/theme/ThemeMenu";
@@ -14,7 +15,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
-import { KnowledgePanel } from "@/components/knowledge/KnowledgePanel";
+import { KnowledgePanel, type ProjectKnowledgeView } from "@/components/knowledge/KnowledgePanel";
 import { SourceControlProjects, SourceControlView } from "@/components/source-control/SourceControlView";
 import {
   createStandaloneSession,
@@ -56,6 +57,9 @@ const KnowledgeView = lazy(() =>
   import("@/components/knowledge/KnowledgeView").then((module) => ({
     default: module.KnowledgeView,
   })),
+);
+const CodeGraphView = lazy(() =>
+  import("@/components/knowledge/CodeGraphView").then((module) => ({ default: module.CodeGraphView })),
 );
 
 const SIDEBAR_OPEN_KEY = "ela:layout-sidebar-open:v1";
@@ -185,6 +189,7 @@ export function AppLayout() {
   const [knowledgeScope, setKnowledgeScope] = useState<MemoryScope>({
     type: "global",
   });
+  const [projectKnowledgeView, setProjectKnowledgeView] = useState<ProjectKnowledgeView>("notes");
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0);
   const [knowledgeSettings, setKnowledgeSettings] = useState<KnowledgeSettingsView | null>(null);
   const globalKnowledge = Boolean(knowledgeSettings?.settings.enabled && knowledgeSettings.settings.global);
@@ -765,12 +770,7 @@ export function AppLayout() {
 
   const handleResizePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      const y = Math.min(
-        rect.height - 16,
-        Math.max(16, event.clientY - rect.top),
-      );
-      setSeamHoverY(y);
+      setSeamHoverY(resizeGripPosition(event));
 
       const start = dragStartRef.current;
       if (!start) return;
@@ -1003,7 +1003,11 @@ export function AppLayout() {
                   globalEnabled={globalKnowledge}
                   projectEnabled={projectKnowledge}
                   activeScope={knowledgeScope}
-                  onSelectScope={setKnowledgeScope}
+                  projectView={projectKnowledgeView}
+                  onSelectScope={(scope, view = "notes") => {
+                    setKnowledgeScope(scope);
+                    setProjectKnowledgeView(view);
+                  }}
                   onClearProject={handleClearProjectKnowledge}
                 />
               )}
@@ -1041,22 +1045,10 @@ export function AppLayout() {
                 onPointerUp={handleResizePointerUp}
                 onPointerCancel={handleResizePointerUp}
                 onPointerLeave={handleResizePointerLeave}
-                className="absolute top-3 bottom-0 left-[-4px] z-20 w-2 cursor-col-resize"
+                data-separator={isDragging ? "active" : undefined}
+                className="group/resize absolute top-3 bottom-0 left-[-4px] z-20 w-2 cursor-col-resize"
               >
-                <span
-                  aria-hidden="true"
-                  style={{
-                    top: seamHoverY !== null ? `${seamHoverY}px` : "50%",
-                  }}
-                  className={cn(
-                    "pointer-events-none absolute left-1/2 h-5 w-1 -translate-x-1/2 -translate-y-1/2 rounded-[2px] transition-opacity duration-150",
-                    isDragging
-                      ? "bg-primary opacity-100"
-                      : seamHoverY !== null
-                        ? "bg-foreground/60 opacity-100"
-                        : "opacity-0",
-                  )}
-                />
+                <ResizeGrip position={seamHoverY} />
               </div>
             )}
 
@@ -1158,20 +1150,22 @@ export function AppLayout() {
 
               {activeSection === "knowledge" && (knowledgeScope.type === "global" ? globalKnowledge : projectKnowledge) && (
                 <Suspense fallback={<div className="p-5 text-xs text-muted-foreground">Loading knowledge…</div>}>
-                  <KnowledgeView
-                    key={knowledgeScope.type === "global" ? "global" : knowledgeScope.workspaceId}
-                    scope={knowledgeScope}
-                    workspaceName={
-                      knowledgeScope.type === "workspace"
-                        ? workspaces.find(
-                            (workspace) =>
-                              workspace.id === knowledgeScope.workspaceId,
-                          )?.name ?? null
-                        : null
-                    }
-                    onTalkToAI={(scope) => void handleTalkToAI(scope)}
-                    refreshKey={knowledgeRefreshKey}
-                  />
+                  {knowledgeScope.type === "workspace" && projectKnowledgeView === "code"
+                    ? <CodeGraphView key={knowledgeScope.workspaceId} workspaceId={knowledgeScope.workspaceId} />
+                    : <KnowledgeView
+                        key={knowledgeScope.type === "global" ? "global" : knowledgeScope.workspaceId}
+                        scope={knowledgeScope}
+                        workspaceName={
+                          knowledgeScope.type === "workspace"
+                            ? workspaces.find(
+                                (workspace) =>
+                                  workspace.id === knowledgeScope.workspaceId,
+                              )?.name ?? null
+                            : null
+                        }
+                        onTalkToAI={(scope) => void handleTalkToAI(scope)}
+                        refreshKey={knowledgeRefreshKey}
+                      />}
                 </Suspense>
               )}
               {activeSection === "knowledge" && !(knowledgeScope.type === "global" ? globalKnowledge : projectKnowledge) && (

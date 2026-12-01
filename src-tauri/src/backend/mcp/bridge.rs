@@ -27,7 +27,6 @@ pub(in crate::backend) struct Bridge {
     port: u16,
     token: String,
     stop: watch::Sender<bool>,
-    gateway: Gateway,
     pub events: mpsc::Receiver<ToolEvent>,
 }
 
@@ -60,7 +59,6 @@ impl Hub {
             events,
         );
         let advertised = gateway.advertised_tools();
-        let bridge_gateway = gateway.clone();
         let expected = token.clone();
         tauri::async_runtime::spawn(async move {
             let listener = match TcpListener::from_std(listener) {
@@ -136,7 +134,6 @@ impl Hub {
                     }
                 });
             }
-            gateway.close_knowledge();
         });
         Ok(Bridge {
             #[cfg(test)]
@@ -144,7 +141,6 @@ impl Hub {
             port,
             token,
             stop,
-            gateway: bridge_gateway,
             events: receiver,
             advertised,
         })
@@ -170,7 +166,6 @@ impl Bridge {
 
     pub fn revoke(&self) {
         let _ = self.stop.send(true);
-        self.gateway.close_knowledge();
     }
 
     pub fn descriptor(&self) -> Result<Value> {

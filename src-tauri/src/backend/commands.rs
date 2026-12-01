@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{
     Backend,
+    code_graph,
     error::{Error, Result},
     memory::{self, Edit, Graph, Graphs, Scope},
     permissions::{
@@ -36,7 +37,9 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         install_knowledge_model,
         view_memory_graphs,
         search_memory_graph,
-        query_memory_graph,
+        query_code_graph,
+        code_graph_overview,
+        code_graph_status,
         apply_memory_graph_edits,
         list_providers,
         save_provider,
@@ -164,13 +167,25 @@ async fn run<T: Send + 'static>(
 
 #[tauri::command]
 async fn list_workspaces(backend: State<'_, Backend>) -> Result<WorkspaceCatalog> {
-    run(backend, |backend| workspaces::list(&backend.store)).await
+    run(backend, |backend| {
+        let catalog = workspaces::list(&backend.store)?;
+        if let Some(id) = catalog.active_workspace_id
+            && let Ok(root) = code_graph::allowed_root(&backend.store, id)
+        {
+            backend.mcp.code_graphs.warm(&root);
+        }
+        Ok(catalog)
+    }).await
 }
 
 #[tauri::command]
 async fn open_workspace(backend: State<'_, Backend>, path: String) -> Result<Workspace> {
     run(backend, move |backend| {
-        workspaces::open(&backend.store, &path)
+        let workspace = workspaces::open(&backend.store, &path)?;
+        if let Ok(root) = code_graph::allowed_root(&backend.store, workspace.id) {
+            backend.mcp.code_graphs.warm(&root);
+        }
+        Ok(workspace)
     })
     .await
 }
@@ -190,7 +205,11 @@ async fn open_workspace_folder<R: Runtime>(
 #[tauri::command]
 async fn select_workspace(backend: State<'_, Backend>, id: Option<Uuid>) -> Result<()> {
     run(backend, move |backend| {
-        workspaces::select(&backend.store, id)
+        workspaces::select(&backend.store, id)?;
+        if let Some(id) = id && let Ok(root) = code_graph::allowed_root(&backend.store, id) {
+            backend.mcp.code_graphs.warm(&root);
+        }
+        Ok(())
     })
     .await
 }
@@ -210,7 +229,10 @@ async fn rename_workspace(
 #[tauri::command]
 async fn archive_workspace(backend: State<'_, Backend>, id: Uuid) -> Result<()> {
     run(backend, move |backend| {
-        workspaces::archive(&backend.store, id)
+        let root = workspaces::root(&backend.store, id).ok();
+        workspaces::archive(&backend.store, id)?;
+        if let Some(root) = root { backend.mcp.code_graphs.forget(&root); }
+        Ok(())
     })
     .await
 }
@@ -243,15 +265,9 @@ async fn set_knowledge_settings(
     settings: memory::Settings,
 ) -> Result<memory::Settings> {
     run(backend, move |backend| {
-        let previous = memory::settings(&backend.store)?;
         let settings = memory::set_settings(&backend.store, settings)?;
-        if previous.model != settings.model
-            || previous.global != settings.global
-            || previous.project != settings.project
-            || !settings.enabled
-            || (!settings.global && !settings.project)
-        {
-            backend.knowledge_search.clear();
+        if !settings.enabled || !settings.project {
+            backend.mcp.code_graphs.clear();
         }
         Ok(settings)
     })
@@ -290,17 +306,45 @@ async fn search_memory_graph(
 }
 
 #[tauri::command]
-async fn query_memory_graph(
+async fn query_code_graph(
     backend: State<'_, Backend>,
-    scope: Scope,
+    workspace_id: Uuid,
     query: String,
-) -> Result<memory::Answer> {
+    path: Option<String>,
+    relationship_offset: Option<usize>,
+) -> Result<code_graph::Search> {
     run(backend, move |backend| {
-        backend
-            .knowledge_search
-            .query(&backend.store, scope, &query)
+        let root = code_graph::allowed_root(&backend.store, workspace_id)?;
+        backend.mcp.code_graphs.search(&root, code_graph::Request {
+            query: Some(query), path, relationship_offset: relationship_offset.unwrap_or_default(),
+            ..Default::default()
+        }, false)
     })
     .await
+}
+
+#[tauri::command]
+async fn code_graph_status(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<code_graph::Status> {
+    run(backend, move |backend| {
+        let root = code_graph::allowed_root(&backend.store, workspace_id)?;
+        Ok(backend.mcp.code_graphs.status(&root))
+    }).await
+}
+
+#[tauri::command]
+async fn code_graph_overview(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    query: String,
+    offset: Option<usize>,
+) -> Result<code_graph::Overview> {
+    run(backend, move |backend| {
+        let root = code_graph::allowed_root(&backend.store, workspace_id)?;
+        backend.mcp.code_graphs.overview(&root, &query, offset.unwrap_or_default())
+    }).await
 }
 
 #[tauri::command]

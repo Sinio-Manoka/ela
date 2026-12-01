@@ -1,6 +1,7 @@
 mod graph;
 pub(super) mod models;
 mod retrieval;
+#[cfg(test)]
 mod semantic;
 #[cfg(test)]
 mod tests;
@@ -16,7 +17,8 @@ use super::{
 };
 
 pub(super) use graph::{Edge, Edit, Graph, Node, NodeKind};
-pub(super) use semantic::{Answer, ModelSession, Search};
+#[cfg(test)]
+pub(super) use semantic::Search;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -158,7 +160,7 @@ pub(super) fn search(store: &Store, scope: Scope, query: &str) -> Result<Graph> 
         Ok(data
             .memories
             .get(scope)
-            .map(|graph| retrieval::select(graph, query, false))
+            .map(|graph| retrieval::select(graph, query))
             .unwrap_or_default())
     })
 }
@@ -200,7 +202,6 @@ pub(super) struct PromptGraphs {
 pub(super) fn prompt_graphs(
     store: &Store,
     workspace_id: Option<Uuid>,
-    query: &str,
     include_global: bool,
     include_project: bool,
 ) -> Result<PromptGraphs> {
@@ -219,7 +220,7 @@ pub(super) fn prompt_graphs(
         let select = |scope| {
             data.memories
                 .get(scope)
-                .map(|graph| retrieval::for_prompt(graph, query))
+                .cloned()
                 .filter(|graph| !graph.nodes.is_empty())
         };
         Ok(PromptGraphs {

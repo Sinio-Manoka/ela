@@ -1,22 +1,20 @@
 import { useState, type Dispatch, type SetStateAction } from "react";
-import { Check, Download, LoaderCircle } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { backendMessage } from "@/lib/agent-catalog";
-import { getKnowledgeSettings, installKnowledgeModel, setKnowledgeSettings, type KnowledgeModelId, type KnowledgeSettings as Settings, type KnowledgeSettingsView } from "@/lib/backend/memory";
+import { getKnowledgeSettings, setKnowledgeSettings, type KnowledgeSettings as Settings, type KnowledgeSettingsView } from "@/lib/backend/memory";
 
 export function KnowledgeSettings({ view, onChange }: {
   view: KnowledgeSettingsView | null;
   onChange: Dispatch<SetStateAction<KnowledgeSettingsView | null>>;
 }) {
   const [saving, setSaving] = useState(false);
-  const [installing, setInstalling] = useState<KnowledgeModelId | null>(null);
   const retry = () => void getKnowledgeSettings().then(onChange).catch((cause) =>
     toast.error(backendMessage(cause, "Could not load knowledge settings.")),
   );
 
   if (!view) return <Button size="xs" variant="outline" onClick={retry}>Load knowledge settings</Button>;
-  const { settings, models } = view;
+  const { settings } = view;
 
   async function save(changes: Partial<Settings>) {
     if (!view || saving) return;
@@ -28,21 +26,6 @@ export function KnowledgeSettings({ view, onChange }: {
       toast.error(backendMessage(cause, "Could not save knowledge settings."));
     } finally {
       setSaving(false);
-    }
-  }
-
-  async function install(id: KnowledgeModelId) {
-    if (installing) return;
-    setInstalling(id);
-    try {
-      await installKnowledgeModel(id);
-      const installed = await getKnowledgeSettings();
-      onChange((previous) => previous ? { ...previous, models: installed.models } : installed);
-      toast.success("Embedding model installed.");
-    } catch (cause) {
-      toast.error(backendMessage(cause, "Could not install this embedding model."));
-    } finally {
-      setInstalling(null);
     }
   }
 
@@ -65,26 +48,6 @@ export function KnowledgeSettings({ view, onChange }: {
         {toggle("Enable knowledge", "enabled")}
         {toggle("Global knowledge", "global")}
         {toggle("Project knowledge", "project")}
-      </section>
-      <section className="space-y-2 border-t border-border/60 pt-3">
-        <h2 className="font-medium">Embedding model</h2>
-        <p className="text-muted-foreground">Search runs on this device. RAM estimates include the model and loading overhead. Large graphs can use more.</p>
-        {models.map((model) => (
-          <div key={model.id} className="flex items-start gap-2 py-1">
-            <div className="min-w-0 flex-1">
-              <a className="break-words hover:underline" href={model.source} target="_blank" rel="noreferrer">{model.name}</a>
-              <p className="text-[11px] text-muted-foreground">{model.tier} · {model.languages} · MIT</p>
-              <p className="text-[11px] text-muted-foreground">{model.ramMib.join("–")} MiB RAM{model.bundled ? " · Bundled" : ` · ${Math.ceil(model.downloadBytes / 1048576)} MiB download`}</p>
-            </div>
-            {settings.model === model.id ? <span className="inline-flex items-center gap-1 text-[11px] text-primary"><Check className="size-3" /> Active</span>
-              : model.installed
-                ? <Button size="xs" variant="outline" aria-label={`Use ${model.name}`} disabled={saving} onClick={() => void save({ model: model.id })}>Use</Button>
-                : <Button size="xs" variant="outline" aria-label={`Install ${model.name}`} disabled={installing !== null} onClick={() => void install(model.id)}>
-                  {installing === model.id ? <LoaderCircle className="size-3 animate-spin" /> : <Download className="size-3" />}
-                  {installing === model.id ? "Installing…" : "Install"}
-                </Button>}
-          </div>
-        ))}
       </section>
     </div>
   );

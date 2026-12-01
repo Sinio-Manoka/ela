@@ -63,6 +63,8 @@ pub(super) struct Session {
     deleted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_handoff_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_session_id: Option<String>,
 }
@@ -271,6 +273,7 @@ fn create_scoped(
             archived: false,
             deleted: false,
             provider_handoff_pending: false,
+            notes_pending: true,
             title_manually_set: false,
             runtime_session_id: None,
         };
@@ -365,6 +368,10 @@ pub(super) fn complete_provider_handoff(store: &Store, id: Uuid) -> Result<()> {
         session.provider_handoff_pending = false;
         Ok(())
     })
+}
+
+pub(super) fn set_notes_pending(store: &Store, id: Uuid, pending: bool) -> Result<()> {
+    edit(store, id, |session| session.notes_pending = pending).map(|_| ())
 }
 
 pub(super) fn list(

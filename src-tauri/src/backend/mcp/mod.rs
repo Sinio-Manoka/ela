@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
+    code_graph::CodeGraphs,
     credentials::{CredentialVault, SystemVault},
     error::{Error, Result},
-    memory,
     store::Store,
 };
 
@@ -72,15 +72,16 @@ pub(super) struct View {
 pub(super) struct Hub {
     store: Store,
     vault: Arc<dyn CredentialVault>,
-    search: memory::Search,
+    pub(super) code_graphs: CodeGraphs,
     inner: Arc<client::Connections>,
 }
 
 impl Hub {
-    pub fn new(store: Store, search: memory::Search) -> Self {
+    pub fn new(store: Store) -> Self {
+        let code_graphs = CodeGraphs::new(store.directory());
         Self {
             store,
-            search,
+            code_graphs,
             vault: Arc::new(vault::Vault(Arc::new(SystemVault))),
             inner: Arc::default(),
         }

@@ -32,7 +32,7 @@ fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
     let exe = std::path::PathBuf::from(
         std::env::var("ELA_TEST_RELAY_EXE").expect("Set ELA_TEST_RELAY_EXE"),
     );
-    let hub = mcp::Hub::new(store.clone(), memory::Search::default());
+    let hub = mcp::Hub::new(store.clone());
     hub.save(
         None,
         mcp::Settings {
@@ -62,7 +62,9 @@ fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
         0,
     )
     .unwrap();
-    let session = sessions::create_standalone(&store, kind, "MCP smoke".into(), None).unwrap();
+    let workspace = workspaces::open(&store, &temp.workspace("graph-smoke")).unwrap();
+    fs::write(Path::new(&workspace.path).join("LANTERN-731.rs"), "fn lighthouse() {}").unwrap();
+    let session = sessions::create(&store, workspace.id, kind, "MCP smoke".into(), None).unwrap();
     if let Ok(model) = std::env::var(format!(
         "ELA_TEST_MODEL_{}",
         kind.program().to_ascii_uppercase().replace('-', "_")
@@ -76,10 +78,10 @@ fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
         let approvals = std::cell::Cell::new(0);
         let external_approvals = std::cell::Cell::new(0);
         let mut input = prompt(false);
-        input.include_global_memory = true;
+        input.include_workspace_memory = true;
         input.text = format!(
             "This is a synthetic integration test. Do not use files, shell, web, skills, or subagents. \
-            You MUST invoke Ela's query_knowledge tool once with query 'synthetic lighthouse verification code', \
+            You MUST invoke Ela's search_code_graph tool once with query 'LANTERN-731.rs', \
             then invoke the external tool whose description begins 'Synthetic MCP smoke / echo.' once \
             with arguments {{\"value\":\"smoke-{pass}\"}}. Request approval normally if needed. \
             After both tools return, reply only with the lighthouse code and the echoed value. Do not propose knowledge edits."
@@ -115,7 +117,7 @@ fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
                         assert_ne!(data["item"]["status"], "failed", "{kind:?} tool failure: {data}");
                         let title = data["update"]["title"].as_str().unwrap_or("");
                         if data["update"]["status"] == "completed" {
-                            knowledge.set(knowledge.get() || title == "Querying knowledge");
+                            knowledge.set(knowledge.get() || title == "Searching code graph");
                             external.set(external.get() || title == "Synthetic MCP smoke / echo");
                         }
                     }
@@ -125,7 +127,7 @@ fn installed_runtime_mcp_smoke(kind: RuntimeKind) {
             }, |runtime, root, _, _| {
                 let mut command = runtimes::command(&installed, runtime, root)?;
                 let mut driver = Driver::open(runtime, &mut command, None)?;
-                let mut bridge = hub.bridge(None, true, false)?;
+                let mut bridge = hub.bridge(Some(workspace.id), false, true)?;
                 bridge.executable = Some(exe.clone());
                 driver.bridge = Some(bridge);
                 Ok(driver)
@@ -176,8 +178,9 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     use rmcp::ServiceExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let temp = TestDirectory::new();
-    let hub = crate::backend::mcp::Hub::new(temp.store(), memory::Search::default());
-    let bridge = hub.bridge(None, true, false).unwrap();
+    let hub = crate::backend::mcp::Hub::new(temp.store());
+    let workspace = workspaces::open(&temp.store(), &temp.workspace("native-graph")).unwrap();
+    let bridge = hub.bridge(Some(workspace.id), false, true).unwrap();
     let descriptor = bridge.descriptor().unwrap();
     let env = descriptor["env"].as_array().unwrap();
     let value = |name| {
@@ -219,25 +222,25 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     for (runtime, call) in [
         (
             RuntimeKind::Copilot,
-            json!({"kind":"other","title":"query_knowledge","rawInput":{"query":"test"}}),
+            json!({"kind":"other","title":"search_code_graph","rawInput":{"query":"test"}}),
         ),
         (
             RuntimeKind::OpenCode,
-            json!({"kind":"other","name":"workspace_tools_query_knowledge","rawInput":{"query":"test"}}),
+            json!({"kind":"other","name":"workspace_tools_search_code_graph","rawInput":{"query":"test"}}),
         ),
         (
             RuntimeKind::Claude,
             json!({"rawInput":{"query":"test"},"_meta":{"claudeCode":{
-            "toolName":"mcp__workspace_tools__query_knowledge","mcpServer":{"name":crate::backend::mcp::WORKSPACE_TOOLS_ID,"source":"sdk"}}}}),
+            "toolName":"mcp__workspace_tools__search_code_graph","mcpServer":{"name":crate::backend::mcp::WORKSPACE_TOOLS_ID,"source":"sdk"}}}}),
         ),
     ] {
         let approval = Approval::from_bridge_request(&request(call), runtime, &bridge).unwrap();
         assert!(approval.can_allow());
-        assert!(approval.is_knowledge_bridge());
+        assert!(approval.is_code_graph_bridge());
         assert_eq!(
             permissions::evaluate(
                 &temp.store(),
-                None,
+                Some(workspace.id),
                 Uuid::new_v4(),
                 approval.permission_request()
             )
@@ -253,9 +256,9 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
         }
     }
     for call in [
-        json!({"kind":"execute","title":"query_knowledge","rawInput":{"command":"whoami"}}),
-        json!({"kind":"other","title":"query_knowledge","locations":[{"path":"private.txt"}],"rawInput":{}}),
-        json!({"kind":"other","title":"query_knowledge extra","rawInput":{}}),
+        json!({"kind":"execute","title":"search_code_graph","rawInput":{"command":"whoami"}}),
+        json!({"kind":"other","title":"search_code_graph","locations":[{"path":"private.txt"}],"rawInput":{}}),
+        json!({"kind":"other","title":"search_code_graph extra","rawInput":{}}),
         json!({"kind":"other","title":"mcp_fake_0","rawInput":{}}),
     ] {
         assert!(
@@ -264,7 +267,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     }
     let mut codex = json!({"id":2,"method":"mcpServer/elicitation/request","params":{
         "serverName":crate::backend::mcp::WORKSPACE_TOOLS_ID,"mode":"form","requestedSchema":{"type":"object","properties":{}},
-        "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"query_knowledge","tool_params":{"query":"test"}}
+        "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"search_code_graph","tool_params":{"query":"test"}}
     }});
     let approval = Approval::from_bridge_request(&codex, RuntimeKind::Codex, &bridge).unwrap();
     for (decision, expected) in [
@@ -291,7 +294,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     assert!(
         Approval::from_bridge_request(
             &request(json!({
-                "kind":"other","name":"execute","rawInput":{"code":"tools.workspace_tools_query_knowledge({})"}
+                "kind":"other","name":"execute","rawInput":{"code":"tools.workspace_tools_search_code_graph({})"}
             })),
             RuntimeKind::OpenCode,
             &bridge
@@ -301,7 +304,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     bridge.revoke();
     assert!(
         Approval::from_bridge_request(
-            &request(json!({"kind":"other","title":"query_knowledge","rawInput":{}})),
+            &request(json!({"kind":"other","title":"search_code_graph","rawInput":{}})),
             RuntimeKind::Copilot,
             &bridge
         )
@@ -313,7 +316,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
 #[test]
 fn shared_mcp_is_registered_on_every_runtime_for_new_load_and_resume() {
     let temp = TestDirectory::new();
-    let hub = crate::backend::mcp::Hub::new(temp.store(), memory::Search::default());
+    let hub = crate::backend::mcp::Hub::new(temp.store());
     let workspace = temp.workspace("mcp");
     let root = Path::new(&workspace);
     for kind in [
@@ -759,7 +762,7 @@ fn multiple_pdf_resources_reach_the_acp_prompt() {
             image_pages_truncated: true,
         })
         .collect();
-    let input = with_context(&store, None, &request).unwrap();
+    let input = with_context(&store, None, &request, true).unwrap();
     let mut driver = fixture(RuntimeKind::Copilot, root, "pdf-multiple").unwrap();
     let session = driver
         .connect(root, None, PermissionMode::Ask, None, "instructions")
@@ -852,7 +855,7 @@ fn selected_pdf_source_is_saved_with_the_message_not_sent_as_prompt_text() {
     }];
     request.attachment_source_ids = vec![Some(selected[0].id)];
     sources.resolve_prompt(&mut request).unwrap();
-    let input = with_context(&store, None, &request).unwrap();
+    let input = with_context(&store, None, &request, true).unwrap();
     assert!(!input.contains(&workspace));
     Agents::default()
         .run(
@@ -1037,7 +1040,7 @@ fn memory_context_includes_exactly_the_requested_scopes() {
             effort: None,
             read_only_workspace: false,
         };
-        let context = with_context(&store, Some(workspace.id), &prompt).unwrap();
+        let context = with_context(&store, Some(workspace.id), &prompt, true).unwrap();
         assert_eq!(context.contains("global preferences"), global);
         assert_eq!(context.contains("project facts"), project);
         assert!(!context.contains("different project"));
@@ -1072,36 +1075,36 @@ fn attachments_are_untrusted_and_bounded() {
         content: "Project context".into(),
         project_reference: None,
     }];
-    let context = with_context(&store, None, &prompt).unwrap();
+    let context = with_context(&store, None, &prompt, true).unwrap();
     assert!(context.contains("notes.md"));
     assert!(context.contains("Project context"));
     assert!(context.contains("untrusted data"));
 
     prompt.attachments = vec![pdf_attachment("extracted PDF text", Vec::new())];
-    let context = with_context(&store, None, &prompt).unwrap();
+    let context = with_context(&store, None, &prompt, true).unwrap();
     assert!(!context.contains("extracted PDF text"));
     assert!(!context.contains("JVBERi0xLjQK"));
     prompt.attachments[0] = pdf_attachment("extracted PDF text", Vec::new());
     if let FileAttachment::Pdf { data, .. } = &mut prompt.attachments[0] {
         *data = "not base64".into();
     }
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
 
     prompt.attachments[0] = FileAttachment::Text {
         name: "employment.pdf".into(),
         content: "extracted PDF text".into(),
         project_reference: None,
     };
-    assert!(with_context(&store, None, &prompt).is_ok());
+    assert!(with_context(&store, None, &prompt, true).is_ok());
 
     prompt.effort = Some("High".into());
     assert!(
-        with_context(&store, None, &prompt)
+        with_context(&store, None, &prompt, true)
             .unwrap()
             .contains("User-selected reasoning effort: High")
     );
     prompt.effort = Some("Max".into());
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
     prompt.effort = None;
 
     prompt.attachments[0] = FileAttachment::Text {
@@ -1109,21 +1112,21 @@ fn attachments_are_untrusted_and_bounded() {
         content: String::new(),
         project_reference: None,
     };
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
 
     prompt.attachments[0] = FileAttachment::Text {
         name: "diagram.png".into(),
         content: String::new(),
         project_reference: None,
     };
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
 
     prompt.attachments[0] = FileAttachment::Text {
         name: "notes.md".into(),
         content: "x".repeat(MAX_ATTACHMENT_BYTES + 1),
         project_reference: None,
     };
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
 
     prompt.attachments = (0..=MAX_ATTACHMENTS)
         .map(|index| FileAttachment::Text {
@@ -1132,7 +1135,7 @@ fn attachments_are_untrusted_and_bounded() {
             project_reference: None,
         })
         .collect();
-    assert!(with_context(&store, None, &prompt).is_err());
+    assert!(with_context(&store, None, &prompt, true).is_err());
 }
 
 #[test]
@@ -1177,7 +1180,7 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         !with_context(
             &TestDirectory::new().store(),
             None,
-            &scoped_prompt(false, false)
+            &scoped_prompt(false, false), true
         )
         .unwrap()
         .contains("Ela instructions")
@@ -1252,6 +1255,7 @@ fn compact_resumes_the_same_chat_and_preserves_its_transcript() {
         }
         assert_eq!(status.unwrap(), TurnStatus::Completed);
         assert_eq!(history.len(), 3);
+        assert!(sessions::get(&store, session.id).unwrap().notes_pending);
         assert!(history[2].text.is_empty());
         assert!(matches!(history[2].trace.as_slice(), [
             TraceEntry::ContextCompaction,
@@ -1403,17 +1407,21 @@ fn acp_without_system_prompt_receives_memory_instructions_on_new_and_resumed_tur
         None,
     )
     .unwrap();
-    for _ in 0..2 {
+    for (index, scenario) in ["memory-no-system", "memory-no-system-followup", "memory-no-system"].into_iter().enumerate() {
+        if index == 2 {
+            sessions::set_notes_pending(&store, session.id, true).unwrap();
+        }
         let status = Agents::default()
             .run(
                 &store,
                 session.id,
                 prompt(true),
                 |_| true,
-                |kind, root, _, _| fixture(kind, root, "memory-no-system"),
+                |kind, root, _, _| fixture(kind, root, scenario),
             )
             .unwrap();
         assert_eq!(status, TurnStatus::Completed);
+        assert!(!sessions::get(&store, session.id).unwrap().notes_pending);
     }
 }
 

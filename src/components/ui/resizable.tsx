@@ -22,6 +22,7 @@ function ResizablePanel({ ...props }: ResizablePrimitive.PanelProps) {
 }
 
 function ResizableHandle({
+  children,
   withHandle,
   className,
   ...props
@@ -37,6 +38,7 @@ function ResizableHandle({
       )}
       {...props}
     >
+      {children}
       {withHandle && (
         <div className="z-10 flex h-6 w-1 shrink-0 rounded-lg bg-border" />
       )}

@@ -176,6 +176,7 @@ fn model(id: ModelId) -> &'static Model {
 }
 
 impl ModelId {
+    #[cfg(test)]
     pub fn name(self) -> &'static str {
         model(self).repo
     }
@@ -279,7 +280,7 @@ pub(in crate::backend) async fn install(store: &Store, id: ModelId) -> Result<()
             }
             file.sync_all()?;
         }
-        fs::write(stage.join("LICENSE"), super::semantic::MODEL_LICENSE)?;
+        fs::write(stage.join("LICENSE"), include_str!("../../../resources/knowledge-model/LICENSE"))?;
         if destination.exists() {
             let invalid = root.join(format!("incomplete-{}", Uuid::new_v4()));
             fs::rename(&destination, invalid)?;

@@ -129,8 +129,8 @@ impl Approval {
         self.method == "ela/mcp/nativeApproval"
     }
 
-    pub fn is_knowledge_bridge(&self) -> bool {
-        self.is_bridge_permission() && self.request.targets == ["mcp:ela:query_knowledge"]
+    pub fn is_code_graph_bridge(&self) -> bool {
+        self.is_bridge_permission() && self.request.targets == ["mcp:ela:search_code_graph"]
     }
 
     pub fn is_knowledge_edit(&self) -> bool {

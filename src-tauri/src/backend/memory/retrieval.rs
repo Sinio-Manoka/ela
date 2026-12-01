@@ -4,8 +4,6 @@ use super::graph::{Graph, Node};
 
 const MAX_NODES: usize = 12;
 const MAX_MATCHES: usize = 8;
-const MAX_PROMPT_EDGES: usize = 24;
-const MAX_PROMPT_NODE_BYTES: usize = 2048;
 
 pub(super) fn terms(text: &str) -> HashSet<String> {
     text.split(|character: char| !character.is_alphanumeric())
@@ -14,7 +12,7 @@ pub(super) fn terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(super) fn select(graph: &Graph, query: &str, fallback: bool) -> Graph {
+pub(super) fn select(graph: &Graph, query: &str) -> Graph {
     let query = terms(query);
     let mut ranked: Vec<_> = graph
         .nodes
@@ -34,10 +32,6 @@ pub(super) fn select(graph: &Graph, query: &str, fallback: bool) -> Graph {
         .take(MAX_MATCHES)
         .map(|(_, _, node)| node)
         .collect();
-    if selected.is_empty() && fallback {
-        selected.extend(graph.nodes.iter().rev().take(MAX_NODES));
-    }
-
     let mut ids: HashSet<_> = selected.iter().map(|node| node.id).collect();
     let seeds = ids.clone();
     for edge in &graph.edges {
@@ -66,17 +60,4 @@ pub(super) fn select(graph: &Graph, query: &str, fallback: bool) -> Graph {
             .cloned()
             .collect(),
     }
-}
-
-pub(super) fn for_prompt(graph: &Graph, query: &str) -> Graph {
-    let mut selected = select(graph, query, true);
-    selected.edges.truncate(MAX_PROMPT_EDGES);
-    for node in &mut selected.nodes {
-        if node.content.len() > MAX_PROMPT_NODE_BYTES {
-            node.content
-                .truncate(node.content.floor_char_boundary(MAX_PROMPT_NODE_BYTES));
-            node.content.push('…');
-        }
-    }
-    selected
 }

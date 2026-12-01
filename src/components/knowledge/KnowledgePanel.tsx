@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Brain, Folder, Trash2 } from "lucide-react";
+import { Brain, ChevronRight, Folder, Network, NotebookText, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import {
@@ -16,12 +16,15 @@ import type { MemoryScope } from "@/lib/backend/memory";
 import type { Workspace } from "@/lib/backend/workspaces";
 import { cn } from "@/lib/utils";
 
+export type ProjectKnowledgeView = "notes" | "code";
+
 interface KnowledgePanelProps {
   workspaces: Workspace[];
   globalEnabled: boolean;
   projectEnabled: boolean;
   activeScope: MemoryScope;
-  onSelectScope: (scope: MemoryScope) => void;
+  projectView: ProjectKnowledgeView;
+  onSelectScope: (scope: MemoryScope, view?: ProjectKnowledgeView) => void;
   onClearProject: (workspaceId: string) => Promise<void>;
 }
 
@@ -30,11 +33,13 @@ export function KnowledgePanel({
   globalEnabled,
   projectEnabled,
   activeScope,
+  projectView,
   onSelectScope,
   onClearProject,
 }: KnowledgePanelProps) {
   const [deleteTarget, setDeleteTarget] = useState<Workspace | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [expansion, setExpansion] = useState<Record<string, boolean>>({});
 
   async function clearProjectKnowledge() {
     if (!deleteTarget || isDeleting) return;
@@ -42,9 +47,9 @@ export function KnowledgePanel({
     try {
       await onClearProject(deleteTarget.id);
       setDeleteTarget(null);
-      toast.success(`${deleteTarget.name} knowledge cleared.`);
+      toast.success(`${deleteTarget.name} notes cleared.`);
     } catch (cause) {
-      toast.error("Could not clear project knowledge.", {
+      toast.error("Could not clear project notes.", {
         description:
           cause instanceof Error ? cause.message : "The graph was not changed.",
       });
@@ -96,46 +101,52 @@ export function KnowledgePanel({
                 const selected =
                   activeScope.type === "workspace" &&
                   activeScope.workspaceId === workspace.id;
+                const expanded = expansion[workspace.id] ?? selected;
                 return (
-                  <div
-                    key={workspace.id}
-                    className={cn(
-                      "group flex h-8 items-center gap-1 rounded-md pr-1 transition-colors",
-                      selected
-                        ? "bg-accent/70 text-foreground"
-                        : "text-foreground/75 hover:bg-accent/45 hover:text-foreground",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() =>
-                        onSelectScope({
-                          type: "workspace",
-                          workspaceId: workspace.id,
-                        })
-                      }
-                      className="flex min-w-0 flex-1 items-center gap-2 px-2 text-left"
-                    >
-                      <Folder
-                        className="size-4 shrink-0 text-muted-foreground"
-                        aria-hidden="true"
-                      />
-                      <span className="truncate text-xs font-medium">
-                        {workspace.name}
-                      </span>
-                    </button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={`Clear ${workspace.name} knowledge`}
-                      title={`Clear ${workspace.name} knowledge`}
-                      onClick={() => setDeleteTarget(workspace)}
-                      className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-destructive"
-                    >
-                      <Trash2 className="size-3.5" aria-hidden="true" />
-                    </Button>
+                  <div key={workspace.id}>
+                    <div className="group flex h-8 items-center gap-1 rounded-md pr-1 text-foreground/75 hover:bg-accent/45 hover:text-foreground">
+                      <button
+                        type="button"
+                        aria-expanded={expanded}
+                        onClick={() => setExpansion((current) => ({ ...current, [workspace.id]: !expanded }))}
+                        className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left"
+                      >
+                        <ChevronRight className={cn("size-3 shrink-0 transition-transform", expanded && "rotate-90")} aria-hidden />
+                        <Folder
+                          className="size-4 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-xs font-medium">
+                          {workspace.name}
+                        </span>
+                      </button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Clear ${workspace.name} notes`}
+                        title={`Clear ${workspace.name} notes`}
+                        onClick={() => setDeleteTarget(workspace)}
+                        className="shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-destructive"
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                    {expanded && <div role="group" aria-label={`${workspace.name} knowledge`}
+                      className="ml-4 flex flex-col gap-0.5 border-l border-border/70 pl-2">
+                      {([
+                        ["notes", "Notes", NotebookText],
+                        ["code", "Code graph", Network],
+                      ] as const).map(([view, label, Icon]) => (
+                        <button key={view} type="button" aria-current={selected && projectView === view ? "page" : undefined}
+                          onClick={() => onSelectScope({ type: "workspace", workspaceId: workspace.id }, view)}
+                          className={cn("flex h-7 items-center gap-2 rounded-md px-2 text-left text-xs hover:bg-accent/45",
+                            selected && projectView === view ? "bg-accent/70 text-foreground" : "text-muted-foreground")}>
+                          <Icon className="size-3.5 shrink-0" aria-hidden />
+                          {label}
+                        </button>
+                      ))}
+                    </div>}
                   </div>
                 );
               })}
@@ -153,7 +164,7 @@ export function KnowledgePanel({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              Clear {deleteTarget?.name} knowledge?
+              Clear {deleteTarget?.name} notes?
             </AlertDialogTitle>
             <AlertDialogDescription>
               This permanently removes the project’s saved facts and
@@ -167,7 +178,7 @@ export function KnowledgePanel({
               disabled={isDeleting}
               onClick={() => void clearProjectKnowledge()}
             >
-              {isDeleting ? "Clearing…" : "Clear knowledge"}
+              {isDeleting ? "Clearing…" : "Clear notes"}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

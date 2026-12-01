@@ -40,10 +40,10 @@ fn standalone_prompt_context_is_global_only() {
     )
     .unwrap();
 
-    let included = prompt_graphs(&store, None, "local-first", true, false).unwrap();
+    let included = prompt_graphs(&store, None, true, false).unwrap();
     assert!(included.global.is_some());
     assert!(included.project.is_none());
-    assert!(prompt_graphs(&store, None, "local-first", true, true).is_err());
+    assert!(prompt_graphs(&store, None, true, true).is_err());
 }
 
 #[test]
@@ -247,13 +247,13 @@ fn search_and_prompt_retrieve_matches_with_one_hop_of_relationships() {
         Err(Error::InvalidInput(_))
     ));
 
-    let included = prompt_graphs(&store, Some(workspace.id), "Cargo", false, true).unwrap();
+    let included = prompt_graphs(&store, Some(workspace.id), false, true).unwrap();
     assert!(included.global.is_none());
-    assert_eq!(included.project.unwrap().edges, [related]);
+    assert_eq!(included.project.unwrap().edges.len(), 2);
 }
 
 #[test]
-fn long_node_text_is_preserved_locally_and_bounded_in_prompt_context() {
+fn long_notes_are_included_in_full_at_chat_start() {
     let temp = TestDirectory::new();
     let store = temp.store();
     let workspace = workspaces::open(&store, &temp.workspace("project")).unwrap();
@@ -267,10 +267,8 @@ fn long_node_text_is_preserved_locally_and_bounded_in_prompt_context() {
         0,
     )
     .unwrap();
-    let included = prompt_graphs(&store, Some(workspace.id), "Unicode", true, false).unwrap();
-    let excerpt = &included.global.unwrap().nodes[0].content;
-    assert!(excerpt.ends_with('…'));
-    assert!(original.starts_with(excerpt.trim_end_matches('…')));
+    let included = prompt_graphs(&store, Some(workspace.id), true, false).unwrap();
+    assert_eq!(included.global.unwrap().nodes[0].content, original);
     assert_eq!(
         get(&store, Scope::Global).unwrap().nodes[0].content,
         original

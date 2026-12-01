@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/tooltip";
 import { approvalCommandName } from "@/lib/approval-command";
 import type { ApprovalRecord } from "@/lib/backend/agents";
+import { codeGraphStatus, type CodeGraphStatus } from "@/lib/backend/code-graph";
 import { startWorkspaceWatch, stopWorkspaceWatch } from "@/lib/backend/files";
 import {
   gitDiff,
@@ -30,6 +31,7 @@ import { findProjectPaths, type ProjectPathResults } from "@/lib/project-referen
 
 interface ChatDetailsProps {
   workspace: Workspace;
+  codeGraphEnabled: boolean;
   pendingCount: number;
   approvals: ApprovalRecord[];
 }
@@ -193,6 +195,7 @@ function ChangeDiff({
 
 export function ChatDetails({
   workspace,
+  codeGraphEnabled,
   pendingCount,
   approvals,
 }: ChatDetailsProps) {
@@ -200,6 +203,22 @@ export function ChatDetails({
   const [gitError, setGitError] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [indexState, setIndexState] = useState<{ workspaceId: string; result: ProjectPathResults | null }>();
+  const [codeState, setCodeState] = useState<{ workspaceId: string; status: CodeGraphStatus }>();
+  const code = codeState?.workspaceId === workspace.id ? codeState.status : undefined;
+
+  useEffect(() => {
+    if (!isTauri() || !codeGraphEnabled) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const status = await codeGraphStatus(workspace.id).catch(() => undefined);
+      if (!active) return;
+      if (status) setCodeState({ workspaceId: workspace.id, status });
+      timer = setTimeout(refresh, status?.building ? 300 : 1500);
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [codeGraphEnabled, workspace.id]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -378,6 +397,19 @@ export function ChatDetails({
         </div>
       </div>
 
+      {codeGraphEnabled && code && (
+        <div className="mt-1.5 border-t border-border/70 pt-1.5" aria-label="Code graph">
+          <span className="block px-1.5 pb-1 text-[11px] leading-3 text-muted-foreground">Code graph</span>
+          <div className="flex h-6 items-center gap-1.5 px-1.5 text-muted-foreground">
+            <Database aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{code.building ? "Building…" : code.partial ? "Partial graph" : code.watching ? "Live" : "Ready"}</span>
+            <span className="shrink-0 tabular-nums" role="progressbar" aria-label="Code graph progress"
+              aria-valuenow={code.progress ?? undefined} title={`${code.fileCount.toLocaleString()} files`}>
+              {code.progress == null ? "—" : `${code.progress}%`}
+            </span>
+          </div>
+        </div>
+      )}
       <details className="group mt-1.5 min-w-0 border-t border-border/70 pt-1.5">
         <CardSummary
           icon={ShieldCheck}

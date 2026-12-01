@@ -360,7 +360,7 @@ mod tests {
         )
         .unwrap();
         let agents = super::super::Agents::default();
-        let mcp = crate::backend::mcp::Hub::new(store.clone(), crate::backend::memory::Search::default());
+        let mcp = crate::backend::mcp::Hub::new(store.clone());
         let prompt = || super::super::Prompt {
             text: "Reply with OK.".into(),
             include_global_memory: false,

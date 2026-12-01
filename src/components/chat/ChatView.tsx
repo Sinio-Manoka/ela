@@ -2274,6 +2274,7 @@ export function ChatView({
               >
                 <ChatDetails
                   workspace={workspace}
+                  codeGraphEnabled={projectKnowledgeEnabled}
                   pendingCount={approvalCalls.length}
                   approvals={approvalHistory}
                 />

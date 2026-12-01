@@ -22,15 +22,12 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   applyMemoryGraphEdits,
   getMemoryGraph,
-  queryMemoryGraph,
-  type MemoryAnswer,
   type MemoryEdit,
   type MemoryGraph,
   type MemoryNode,
@@ -67,25 +64,16 @@ export function KnowledgeView({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const [question, setQuestion] = useState("");
-  const [queryOpen, setQueryOpen] = useState(false);
-  const [answer, setAnswer] = useState<MemoryAnswer | null>(null);
-  const [asking, setAsking] = useState(false);
-  const [queryError, setQueryError] = useState<string | null>(null);
-  const queryVersion = useRef(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [openNodeId, setOpenNodeId] = useState<string | null>(null);
   const [draft, setDraft] = useState<MemoryNode | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const loadVersion = useRef(0);
   const scopeKey = scope.type === "global" ? "global" : scope.workspaceId;
+  const title = scope.type === "global" ? "Personal knowledge" : `${workspaceName ?? "Project"} knowledge`;
 
   const refresh = useCallback(async () => {
     const version = ++loadVersion.current;
-    queryVersion.current++;
-    setAnswer(null);
-    setAsking(false);
-    setQueryError(null);
     setLoading(true);
     setError(null);
     try {
@@ -103,14 +91,12 @@ export function KnowledgeView({
 
   useEffect(() => {
     setFilter("");
-    setQuestion("");
-    setQueryOpen(false);
     setSelectedNodeId(null);
     setOpenNodeId(null);
     setDraft(null);
     setConfirmDelete(false);
     void refresh();
-    return () => { loadVersion.current++; queryVersion.current++; };
+    return () => { loadVersion.current++; };
   }, [refresh, refreshKey]);
 
   useEffect(() => {
@@ -128,32 +114,6 @@ export function KnowledgeView({
   }, [graph, text]);
   const openNode = graph?.nodes.find((node) => node.id === openNodeId) ?? null;
 
-  async function ask(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!graph || !question.trim() || asking || loading) return;
-    const version = ++queryVersion.current;
-    setAsking(true);
-    setAnswer(null);
-    setQueryError(null);
-    try {
-      const result = await queryMemoryGraph(scope, question);
-      if (version !== queryVersion.current) return;
-      if (result.revision !== graph.revision) {
-        const reloadVersion = version + 1;
-        await refresh();
-        if (reloadVersion === queryVersion.current) {
-          setQueryError("Knowledge changed while searching. Submit your question again.");
-        }
-      } else {
-        setAnswer(result);
-      }
-    } catch (cause) {
-      if (version === queryVersion.current) setQueryError(messageOf(cause));
-    } finally {
-      if (version === queryVersion.current) setAsking(false);
-    }
-  }
-
   async function apply(edits: MemoryEdit[]): Promise<boolean> {
     if (!graph || saving) return false;
     const version = loadVersion.current;
@@ -162,9 +122,6 @@ export function KnowledgeView({
     try {
       const next = await applyMemoryGraphEdits(scope, edits, graph.revision);
       if (version !== loadVersion.current) return false;
-      queryVersion.current++;
-      setAnswer(null);
-      setAsking(false);
       setGraph(next);
       return true;
     } catch (cause) {
@@ -174,9 +131,6 @@ export function KnowledgeView({
           try {
             const latest = await getMemoryGraph(scope);
             if (version === loadVersion.current) {
-              queryVersion.current++;
-              setAnswer(null);
-              setAsking(false);
               setGraph(latest);
               setError("Knowledge changed elsewhere. Review your edit before saving again.");
             }
@@ -210,23 +164,12 @@ export function KnowledgeView({
   }
 
   function showNode(id: string) {
-    setQueryOpen(false);
     setSelectedNodeId(id);
     setOpenNodeId(id);
     setDraft(null);
     setError(null);
   }
 
-  function changeQueryOpen(open: boolean) {
-    setQueryOpen(open);
-    setQueryError(null);
-    if (!open) {
-      queryVersion.current++;
-      setAsking(false);
-    }
-  }
-
-  const title = scope.type === "global" ? "Global knowledge" : `${workspaceName ?? "Project"} knowledge`;
   return (
     <section aria-label={title} className="relative flex h-full min-h-0 flex-col overflow-hidden">
       <div className="absolute top-3 right-3 z-10 flex max-w-[calc(100%-24px)] flex-col items-end gap-2">
@@ -242,75 +185,10 @@ export function KnowledgeView({
               className="h-8 w-40 border-border/70 bg-card pl-8 text-xs shadow-sm sm:w-52"
             />
           </label>
-          <Dialog open={queryOpen} onOpenChange={changeQueryOpen}>
-            <DialogTrigger asChild>
-              <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5 bg-card text-xs shadow-sm">
-                <Search className="size-3.5" aria-hidden="true" /> Query graph
-              </Button>
-            </DialogTrigger>
-            <DialogContent
-              className="flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col overflow-hidden sm:max-w-2xl"
-              onCloseAutoFocus={(event) => { if (openNode) event.preventDefault(); }}
-            >
-              <DialogHeader className="shrink-0 pr-8">
-                <DialogTitle>Query graph</DialogTitle>
-                <DialogDescription className="sr-only">Search this graph on your device.</DialogDescription>
-              </DialogHeader>
-              <form onSubmit={(event) => void ask(event)} className="shrink-0 space-y-2">
-                <label htmlFor="knowledge-question" className="text-xs font-medium">Your question</label>
-                <Textarea
-                  id="knowledge-question"
-                  value={question}
-                  maxLength={2000}
-                  onChange={(event) => {
-                    queryVersion.current++;
-                    setQuestion(event.target.value);
-                    setAnswer(null);
-                    setAsking(false);
-                    setQueryError(null);
-                  }}
-                  placeholder="What would you like to find?"
-                  className="h-20 resize-none text-sm"
-                />
-                <div className="flex justify-end">
-                  <Button type="submit" size="sm" disabled={!question.trim() || asking || loading || !graph}>
-                    {asking ? <><LoaderCircle className="mr-1.5 size-3.5 animate-spin" aria-hidden="true" /> Searching…</> : "Search"}
-                  </Button>
-                </div>
-              </form>
-              {(queryError ?? error) && <p role="alert" className="shrink-0 text-xs text-destructive">{queryError ?? error}</p>}
-              {asking && <p role="status" className="sr-only">Searching local knowledge…</p>}
-              {answer && (answer.matches.length ? (
-                <section aria-label="Matching knowledge" className="flex min-h-0 flex-col border-t border-border pt-3">
-                  <h3 className="shrink-0 text-xs font-medium">Matching knowledge</h3>
-                  <div
-                    role="region"
-                    tabIndex={0}
-                    aria-label="Search results"
-                    className="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-ring"
-                  >
-                    <ol className="divide-y divide-border">
-                      {answer.matches.map((match, index) => {
-                        const node = graph?.nodes.find((node) => node.id === match.nodeId);
-                        return node && (
-                          <li key={match.nodeId} className="py-3 pr-2">
-                            <button type="button" onClick={() => showNode(match.nodeId)} className="text-left text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                              [{index + 1}] {node.title}
-                            </button>
-                            <blockquote className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] border-l border-border pl-3 text-xs leading-relaxed text-muted-foreground">{match.excerpt}</blockquote>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  </div>
-                </section>
-              ) : <p role="status" className="border-t border-border pt-3 text-xs text-muted-foreground">No matches in this graph.</p>)}
-            </DialogContent>
-          </Dialog>
         </div>
       </div>
 
-      {error && !openNode && !queryOpen && (
+      {error && !openNode && (
         <p role="alert" className="absolute bottom-4 left-4 z-20 max-w-[60%] rounded-md border border-destructive/30 bg-card px-3 py-2 text-xs text-destructive shadow-sm">
           {error}
         </p>
@@ -337,7 +215,7 @@ export function KnowledgeView({
       ) : visibleGraph && !visibleGraph.nodes.length ? (
         <div role="status" className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
           <h2 className="text-sm font-medium">No matching node names</h2>
-          <p className="text-xs text-muted-foreground">Try a different name or use Query graph to search by meaning.</p>
+          <p className="text-xs text-muted-foreground">Try a different node name.</p>
           <Button type="button" variant="ghost" size="sm" onClick={() => setFilter("")}>Clear search</Button>
         </div>
       ) : visibleGraph && (

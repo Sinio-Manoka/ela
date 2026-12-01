@@ -1,6 +1,7 @@
 use super::*;
 use crate::backend::tests::TestDirectory;
 use crate::backend::{
+    memory,
     tests::{FakeVault, add_memory_note},
     workspaces,
 };
@@ -17,7 +18,7 @@ use std::{
 use tokio::sync::watch;
 
 fn hub(temp: &TestDirectory) -> Hub {
-    let mut hub = Hub::new(temp.store(), memory::Search::default());
+    let mut hub = Hub::new(temp.store());
     hub.vault = Arc::new(vault::Vault(Arc::new(FakeVault::default())));
     hub
 }
@@ -128,164 +129,96 @@ fn oauth_sized_secrets_are_fragmented_in_the_vault_and_never_in_settings() {
 }
 
 #[tokio::test]
-async fn knowledge_wire_enforces_turn_scopes_current_project_and_revocation() {
+async fn code_graph_uses_only_the_current_enabled_project_and_revokes_access() {
     let temp = TestDirectory::new();
     let hub = hub(&temp);
-    let workspace = workspaces::open(&hub.store, &temp.workspace("selected")).unwrap();
-    let other = workspaces::open(&hub.store, &temp.workspace("other")).unwrap();
-    let global_node = add_memory_note(
-        &hub.store,
-        memory::Scope::Global,
-        "Rust architecture global documentation",
-        0,
-    )
-    .unwrap()
-    .nodes[0]
-        .id;
-    let project_node = add_memory_note(
-        &hub.store,
-        memory::Scope::Workspace {
-            workspace_id: workspace.id,
-        },
-        "Rust architecture project documentation",
-        0,
-    )
-    .unwrap()
-    .nodes[0]
-        .id;
-    let other_node = add_memory_note(
-        &hub.store,
-        memory::Scope::Workspace {
-            workspace_id: other.id,
-        },
-        "Rust architecture private other project",
-        0,
-    )
-    .unwrap()
-    .nodes[0]
-        .id;
-    for (global, project) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (client, stop, _events) = wire(hub.clone(), Some(workspace.id), global, project).await;
-        let tools = client.list_all_tools().await.unwrap();
-        assert_eq!(
-            tools.iter().any(|tool| tool.name == "query_knowledge"),
-            global || project
-        );
-        let result = call(
-            &client,
-            "query_knowledge",
-            json!({"query":"Rust architecture"}),
-        )
-        .await;
-        if !global && !project {
-            assert_eq!(result.is_error, Some(true));
-        } else {
-            let result = result_json(result);
-            let nodes: Vec<_> = result["sources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|source| {
-                    assert!(
-                        source["source"]
-                            .as_str()
-                            .unwrap()
-                            .starts_with("ela-knowledge://")
-                    );
-                    assert_eq!(source["title"], "Fixture note");
-                    source["nodeId"].as_str().unwrap().to_owned()
-                })
-                .collect();
-            assert_eq!(nodes.contains(&global_node.to_string()), global);
-            assert_eq!(nodes.contains(&project_node.to_string()), project);
-            assert!(!nodes.contains(&other_node.to_string()));
-            assert_eq!(
-                call(
-                    &client,
-                    "query_knowledge",
-                    json!({"query":"Rust","workspaceId":other.id})
-                )
-                .await
-                .is_error,
-                Some(true)
-            );
-        }
-        stop.send(true).unwrap();
-        let mut request = CallToolRequestParams::new("query_knowledge");
-        request.arguments = json!({"query":"Rust"}).as_object().cloned();
-        let revoked = client.peer().call_tool(request).await;
-        assert!(revoked.is_err() || revoked.unwrap().is_error == Some(true));
-        client.cancel().await.unwrap();
+    let project = workspaces::open(&hub.store, &temp.workspace("code-graph-project")).unwrap();
+    let other = workspaces::open(&hub.store, &temp.workspace("code-graph-other")).unwrap();
+    let root = std::path::Path::new(&project.path);
+    std::fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"paths":{"@local/*":["./*"]}}}"#).unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "mod utils; pub use crate::utils::helper;").unwrap();
+    std::fs::write(root.join("src/utils.rs"), "pub fn helper() {}").unwrap();
+    for index in 0..54 {
+        std::fs::write(root.join(format!("nested/file-{index:02}.txt")), "indexed fixture").unwrap();
     }
-    let (client, _stop, _events) = wire(hub, None, false, true).await;
-    assert!(client.list_all_tools().await.unwrap().iter().all(|tool| !tool.name.ends_with("_knowledge")));
-    assert_eq!(
-        call(
-            &client,
-            "query_knowledge",
-            json!({"query":"Rust","scope":"workspace"})
-        )
-        .await
-        .is_error,
-        Some(true)
-    );
-    client.cancel().await.unwrap();
-}
-
-#[tokio::test]
-async fn knowledge_model_lives_only_for_the_active_bridge_turn() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let temp = TestDirectory::new();
-    let hub = hub(&temp);
-    add_memory_note(&hub.store, memory::Scope::Global, "Rust knowledge note", 0).unwrap();
-    for cancel in [false, true] {
-        let bridge = hub.bridge(None, true, false).unwrap();
-        let cancel_turn = bridge.revoker();
-        let descriptor = bridge.descriptor().unwrap();
-        let port = descriptor["env"][0]["value"].as_str().unwrap();
-        let token = descriptor["env"][1]["value"].as_str().unwrap();
-        let mut socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        socket
-            .write_all(format!("{token}\n").as_bytes())
-            .await
-            .unwrap();
-        let mut ack = [0; 3];
-        socket.read_exact(&mut ack).await.unwrap();
-        assert_eq!(&ack, b"OK\n");
-        let client = ClientConfig::default()
-            .serve(socket.into_split())
-            .await
-            .unwrap();
-        assert!(!hub.search.has_loaded_model());
-        for _ in 0..2 {
-            let result = call(&client, "query_knowledge", json!({"query":"Rust"})).await;
-            assert!(
-                !result_json(result)["sources"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(hub.search.has_loaded_model());
+    std::fs::write(std::path::Path::new(&project.path).join("worker.ts"), "export function collectNodes() {}").unwrap();
+    let caller = std::path::Path::new(&project.path).join("caller.tsx");
+    std::fs::write(&caller, "import { collectNodes } from '@local/worker'; export function App() { collectNodes(); return <div/>; }").unwrap();
+    std::fs::write(std::path::Path::new(&other.path).join("private.ts"), "export function collectNodes() {}").unwrap();
+    let (client, stop, _events) = wire(hub.clone(), Some(project.id), false, true).await;
+    assert!(client.list_all_tools().await.unwrap().iter().any(|tool| tool.name == "search_code_graph"));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let result = result_json(call(&client, "search_code_graph", json!({"query":"collectNodes"})).await);
+            assert!(!result["files"].to_string().contains("private.ts"));
+            if result["status"]["building"] == false {
+                assert_eq!(result["files"][0]["path"], "worker.ts");
+                assert!(result["edges"].as_array().unwrap().iter().any(|edge|
+                    edge["source"] == "caller.tsx" && edge["target"] == "worker.ts"
+                        && edge["symbol"] == "collectNodes"
+                ));
+                assert!(result["edges"].as_array().unwrap().iter().any(|edge|
+                    edge["source"] == "caller.tsx" && edge["target"] == "worker.ts"
+                        && edge["kind"] == "import"
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        if cancel {
-            cancel_turn.send(true).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while hub.search.has_loaded_model() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            drop(bridge);
-        } else {
-            drop(bridge);
-            assert!(!hub.search.has_loaded_model());
+    }).await.unwrap();
+    let overview = hub.code_graphs.overview(&workspaces::root(&hub.store, project.id).unwrap(), "", 0).unwrap();
+    let overview = serde_json::to_value(overview).unwrap();
+    assert_eq!(overview["paths"].as_array().unwrap().len(), 40);
+    assert_eq!(overview["total"], 59);
+    assert_eq!(overview["nextOffset"], 40);
+    assert!(overview["paths"].as_array().unwrap().contains(&json!("nested/file-33.txt")));
+    let later = result_json(call(&client, "search_code_graph", json!({"query":"nested/file","offset":48})).await);
+    assert_eq!(later["matchedCount"], 54);
+    assert_eq!(later["files"][0]["path"], "nested/file-48.txt");
+    let rust_file = result_json(call(&client, "search_code_graph", json!({"path":"src/lib.rs","includeSource":false})).await);
+    assert!(rust_file["excerpt"].is_null());
+    assert_eq!(rust_file["relationships"]["edges"][0]["target"], "src/utils.rs");
+    let filtered = hub.code_graphs.overview(root, "caller.tsx", 0).unwrap();
+    let filtered = serde_json::to_value(filtered).unwrap();
+    assert_eq!(filtered["paths"], json!(["caller.tsx"]));
+    let related = result_json(call(&client, "search_code_graph", json!({"path":"caller.tsx","includeSource":false})).await);
+    assert_eq!(related["relationships"]["edges"][0]["target"], "worker.ts");
+    let result = result_json(call(&client, "search_code_graph", json!({"path":"worker.ts","startLine":1,"endLine":1})).await);
+    assert_eq!(result["excerpt"]["text"], "export function collectNodes() {}\n");
+    assert_eq!(call(&client, "search_code_graph", json!({"path":"../private.ts"})).await.is_error, Some(true));
+    assert_eq!(call(&client, "query_knowledge", json!({"query":"old path"})).await.is_error, Some(true));
+    std::fs::write(&caller, "export function Changed() { return <div/>; }").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let result = result_json(call(&client, "search_code_graph", json!({"query":"Changed"})).await);
+            if result["files"][0]["path"] == "caller.tsx" {
+                assert!(!result["edges"].as_array().unwrap().iter().any(|edge| edge["kind"] == "import"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
         }
-        client.cancel().await.unwrap();
-    }
+    }).await.unwrap();
+    let renamed = caller.with_file_name("screen.tsx");
+    std::fs::rename(&caller, &renamed).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let result = result_json(call(&client, "search_code_graph", json!({"query":"Changed"})).await);
+            if result["files"][0]["path"] == "screen.tsx" {
+                assert!(!result["files"].to_string().contains("caller.tsx"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    }).await.unwrap();
+
+    memory::set_settings(&hub.store, memory::Settings { project: false, ..Default::default() }).unwrap();
+    assert_eq!(call(&client, "search_code_graph", json!({"path":"worker.ts"})).await.is_error, Some(true));
+    assert!(client.list_all_tools().await.unwrap().iter().all(|tool| tool.name != "search_code_graph"));
+    stop.send(true).unwrap();
+    let (standalone, _stop, _) = wire(hub, None, true, true).await;
+    assert!(standalone.list_all_tools().await.unwrap().iter().all(|tool| tool.name != "search_code_graph"));
 }
 
 #[tokio::test]
@@ -880,7 +813,7 @@ async fn built_executable_relays_stdio_without_launching_the_gui() {
     .unwrap();
     assert_eq!(
         client.list_all_tools().await.unwrap()[0].name,
-        "query_knowledge"
+        "edit_knowledge"
     );
     bridge.revoke();
     assert!(
@@ -957,17 +890,9 @@ async fn installed_codex_uses_the_bridge_on_start_and_resume_without_a_model_req
                 .unwrap()
                 .iter()
                 .any(|server| server["name"] == WORKSPACE_TOOLS_ID
-                    && server["tools"].get("query_knowledge").is_some()),
+                    && server["tools"].get("edit_knowledge").is_some()),
             "{catalog}"
         );
-        let result = rpc
-            .request(
-                "mcpServer/tool/call",
-                json!({"threadId":current,"server":WORKSPACE_TOOLS_ID,
-            "tool":"query_knowledge","arguments":{"query":"offline smoke"}}),
-            )
-            .unwrap();
-        assert_ne!(result["isError"], true, "{result}");
         if id.is_none() {
             rpc.request("thread/inject_items", json!({"threadId":current,
                 "items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic offline history"}]}]})).unwrap();

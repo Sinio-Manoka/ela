@@ -35,6 +35,7 @@ struct Backend {
     terminals: terminal::Terminals,
     watches: watch::Watches,
     attachment_sources: attachments::AttachmentSources,
+    references: files::ReferenceIndex,
     knowledge_search: memory::Search,
     mcp: mcp::Hub,
 }
@@ -76,6 +77,7 @@ impl Backend {
             terminals: terminal::Terminals::default(),
             watches: watch::Watches::default(),
             attachment_sources: attachments::AttachmentSources::default(),
+            references: files::ReferenceIndex::default(),
             mcp: mcp::Hub::new(store.clone(), knowledge_search.clone()),
             knowledge_search,
             store,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -83,6 +83,9 @@ export function KnowledgeGraphCanvas({
   onSelectNode,
   onOpenNode,
   readOnly = false,
+  highlightedEdgeIds,
+  showFullTitles = false,
+  fitOnResize = false,
   className,
 }: {
   graph: MemoryGraph;
@@ -92,9 +95,14 @@ export function KnowledgeGraphCanvas({
   onOpenNode?: (id: string) => void;
   /** A look-only preview: pan to inspect, but no selecting, dragging, zooming or toolbar. */
   readOnly?: boolean;
+  highlightedEdgeIds?: ReadonlySet<string>;
+  showFullTitles?: boolean;
+  fitOnResize?: boolean;
   className?: string;
 }) {
   const { theme, effectiveAccent } = useTheme();
+  const flowId = useId();
+  const containerRef = useRef<HTMLDivElement>(null);
   const flow = useRef<ReactFlowInstance | null>(null);
   const storageKey = `ela:knowledge-layout:v1:${layoutKey}`;
   const positions = useRef(loadPositions(storageKey));
@@ -126,7 +134,9 @@ export function KnowledgeGraphCanvas({
             <span className="text-[10px] font-medium uppercase tracking-wide" style={{ color: palette[node.kind] }}>
               {node.kind}
             </span>
-            <span className="break-words text-xs font-semibold leading-tight">{shortLabel(node.title)}</span>
+            <span title={node.title} className="line-clamp-2 break-words text-xs font-semibold leading-tight">
+              {showFullTitles ? node.title : shortLabel(node.title)}
+            </span>
           </div>
         ),
       },
@@ -142,12 +152,27 @@ export function KnowledgeGraphCanvas({
         boxShadow: "0 3px 14px rgba(0,0,0,0.12)",
       },
     }));
-  }, [colors, graph, palette]);
+  }, [colors, graph, palette, showFullTitles]);
 
   useEffect(() => {
     setNodes(makeNodes());
     requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
   }, [makeNodes]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!fitOnResize || !container) return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
+    });
+    observer.observe(container);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [fitOnResize]);
 
   const displayNodes = useMemo<Node[]>(
     () => nodes.map((node) => ({
@@ -162,7 +187,8 @@ export function KnowledgeGraphCanvas({
   );
   const edges = useMemo<Edge[]>(() => graph.edges.map((edge) => {
     const highlighted = selectedNodeId === edge.source || selectedNodeId === edge.target;
-    const color = highlighted ? effectiveAccent : colors.mutedForeground;
+    const accentEdge = highlightedEdgeIds ? highlightedEdgeIds.has(edge.id) : highlighted;
+    const color = accentEdge ? effectiveAccent : colors.mutedForeground;
     return {
       id: edge.id,
       source: edge.source,
@@ -174,20 +200,20 @@ export function KnowledgeGraphCanvas({
       labelBgPadding: [6, 3],
       labelBgBorderRadius: 4,
       markerEnd: { type: MarkerType.ArrowClosed, color },
-      style: { stroke: color, strokeWidth: highlighted ? 2 : 1.4, opacity: selectedNodeId && !highlighted ? 0.3 : 0.7 },
+      style: { stroke: color, strokeWidth: accentEdge ? 2 : 1.4, opacity: selectedNodeId && !highlighted ? 0.3 : 0.7 },
     };
-  }), [graph.edges, selectedNodeId, colors, effectiveAccent, readOnly]);
+  }), [graph.edges, selectedNodeId, colors, effectiveAccent, highlightedEdgeIds, readOnly]);
 
   const onNodesChange = useCallback((changes: NodeChange<Node>[]) => {
     setNodes((current) => applyNodeChanges(changes, current));
     const moved = changes.filter((change) => change.type === "position" && change.position && !change.dragging);
-    if (moved.length) {
+    if (!readOnly && moved.length) {
       for (const change of moved) {
         if (change.type === "position" && change.position) positions.current[change.id] = change.position;
       }
       savePositions(storageKey, positions.current);
     }
-  }, [storageKey]);
+  }, [readOnly, storageKey]);
 
   function cleanUp() {
     for (const node of graph.nodes) delete positions.current[node.id];
@@ -198,6 +224,7 @@ export function KnowledgeGraphCanvas({
 
   return (
     <div
+      ref={containerRef}
       className={className ?? "relative min-h-[360px] min-w-0 flex-1 overflow-hidden bg-background"}
       aria-label={readOnly ? "Knowledge graph preview" : "Interactive knowledge graph"}
       onKeyDownCapture={(event) => {
@@ -207,6 +234,7 @@ export function KnowledgeGraphCanvas({
       }}
     >
       {nodes.length > 0 && <ReactFlow
+        id={flowId}
         nodes={displayNodes}
         edges={edges}
         onNodesChange={onNodesChange}
@@ -234,7 +262,7 @@ export function KnowledgeGraphCanvas({
       >
         <GraphDots color={colors.mutedForeground} />
       </ReactFlow>}
-      <div className="absolute top-3 left-3 flex items-center gap-1 rounded-lg border border-border/70 bg-card/95 p-1 shadow-sm">
+      <div data-slot="knowledge-graph-toolbar" className="absolute top-3 left-3 flex items-center gap-1 rounded-lg border border-border/70 bg-card/95 p-1 shadow-sm">
         <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom in" title="Zoom in" onClick={() => void flow.current?.zoomIn()}>
           <Plus className="size-3.5" />
         </Button>

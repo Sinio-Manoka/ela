@@ -83,3 +83,41 @@ export async function clearMemoryGraph(scope: MemoryScope) {
     graph.revision,
   );
 }
+
+export type KnowledgeModelId = "base2m" | "base4m" | "base8m" | "retrieval32m" | "multilingual128m";
+
+export interface KnowledgeSettings {
+  enabled: boolean;
+  global: boolean;
+  project: boolean;
+  model: KnowledgeModelId;
+}
+
+export interface KnowledgeModel {
+  id: KnowledgeModelId;
+  name: string;
+  tier: string;
+  languages: string;
+  ramMib: [number, number];
+  downloadBytes: number;
+  bundled: boolean;
+  installed: boolean;
+  source: string;
+}
+
+export interface KnowledgeSettingsView {
+  settings: KnowledgeSettings;
+  models: KnowledgeModel[];
+}
+
+export function getKnowledgeSettings() {
+  return invoke<KnowledgeSettingsView>("get_knowledge_settings");
+}
+
+export function setKnowledgeSettings(settings: KnowledgeSettings) {
+  return invoke<KnowledgeSettings>("set_knowledge_settings", { settings });
+}
+
+export function installKnowledgeModel(id: KnowledgeModelId) {
+  return invoke<void>("install_knowledge_model", { id });
+}

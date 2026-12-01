@@ -1,6 +1,7 @@
 interface CatalogModel {
   id: string;
   name: string;
+  contextLimit?: number;
 }
 
 export interface CatalogProvider {
@@ -54,7 +55,11 @@ async function fetchProviderCatalog(): Promise<CatalogProvider[]> {
     if (!record(item) || typeof item.name !== "string" || !record(item.models)) return [];
     const models = Object.entries(item.models).flatMap(([modelId, model]) =>
       record(model) && model.status !== "deprecated"
-        ? [{ id: `${id}/${modelId}`, name: typeof model.name === "string" ? model.name : modelId }]
+        ? [{
+            id: `${id}/${modelId}`, name: typeof model.name === "string" ? model.name : modelId,
+            contextLimit: record(model.limit) && typeof model.limit.context === "number" &&
+              Number.isSafeInteger(model.limit.context) && model.limit.context > 0 ? model.limit.context : undefined,
+          }]
         : [],
     );
     if (!models.length) return [];

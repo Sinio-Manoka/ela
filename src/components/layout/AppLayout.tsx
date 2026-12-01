@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/tooltip";
 import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
 import { KnowledgePanel } from "@/components/knowledge/KnowledgePanel";
+import { SourceControlProjects, SourceControlView } from "@/components/source-control/SourceControlView";
 import {
   createStandaloneSession,
   createSession,
@@ -30,6 +31,8 @@ import {
 } from "@/lib/backend/agents";
 import {
   clearMemoryGraph,
+  getKnowledgeSettings,
+  type KnowledgeSettingsView,
   type MemoryScope,
 } from "@/lib/backend/memory";
 import {
@@ -178,6 +181,7 @@ export function AppLayout() {
   const [isDragging, setIsDragging] = useState(false);
   const [seamHoverY, setSeamHoverY] = useState<number | null>(null);
   const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
+  const [gitWorkspaceId, setGitWorkspaceId] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
   const [appearanceTarget, setAppearanceTarget] = useState<"themes" | "icons" | null>(null);
   const [chatDraftVersion, setChatDraftVersion] = useState(0);
@@ -185,9 +189,26 @@ export function AppLayout() {
     type: "global",
   });
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0);
+  const [knowledgeSettings, setKnowledgeSettings] = useState<KnowledgeSettingsView | null>(null);
+  const globalKnowledge = Boolean(knowledgeSettings?.settings.enabled && knowledgeSettings.settings.global);
+  const projectKnowledge = Boolean(knowledgeSettings?.settings.enabled && knowledgeSettings.settings.project);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void getKnowledgeSettings().then((settings) => { if (active) setKnowledgeSettings(settings); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   // Workspaces & chat sessions state
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  useEffect(() => {
+    if (knowledgeScope.type === "global" && !globalKnowledge && projectKnowledge && workspaces[0]) {
+      setKnowledgeScope({ type: "workspace", workspaceId: workspaces[0].id });
+    } else if (knowledgeScope.type === "workspace" && !projectKnowledge && globalKnowledge) {
+      setKnowledgeScope({ type: "global" });
+    }
+  }, [knowledgeScope.type, globalKnowledge, projectKnowledge, workspaces]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
     null,
   );
@@ -216,6 +237,9 @@ export function AppLayout() {
 
   const activeWorkspace =
     workspaces.find((ws) => ws.id === activeWorkspaceId) ?? null;
+  const gitWorkspace =
+    workspaces.find((workspace) => workspace.id === gitWorkspaceId) ?? activeWorkspace ?? workspaces[0] ?? null;
+  const chatHidden = activeSection === "knowledge" || activeSection === "git";
   const activeSession = activeSessionId
     ? standaloneSessions.find((session) => session.id === activeSessionId) ??
       Object.values(sessionsByWorkspace)
@@ -226,7 +250,7 @@ export function AppLayout() {
   const chatWorkspace = activeSession
     ? workspaces.find((workspace) => workspace.id === activeSession.workspaceId) ?? null
     : activeWorkspace;
-  viewedSessionRef.current = activeSession?.id ?? null;
+  viewedSessionRef.current = chatHidden ? null : activeSession?.id ?? null;
 
   const markChatRead = useCallback((id: string) => {
     setUnreadChats((previous) => {
@@ -963,18 +987,25 @@ export function AppLayout() {
                   onDeleteSession={handleDeleteSession}
                 />
               )}
-              {activeSection === "knowledge" && (
+              {activeSection === "knowledge" && (globalKnowledge || projectKnowledge) && (
                 <KnowledgePanel
                   workspaces={workspaces}
+                  globalEnabled={globalKnowledge}
+                  projectEnabled={projectKnowledge}
                   activeScope={knowledgeScope}
                   onSelectScope={setKnowledgeScope}
                   onClearProject={handleClearProjectKnowledge}
                 />
               )}
+              {activeSection === "git" && (
+                <SourceControlProjects workspaces={workspaces} selected={gitWorkspace?.id ?? null} onSelect={setGitWorkspaceId} />
+              )}
 
               {activeSection === "settings" && (
                 <SettingsPanel
                   agentCatalog={agentCatalog}
+                  knowledgeSettings={knowledgeSettings}
+                  onKnowledgeSettingsChange={setKnowledgeSettings}
                   activeTab={settingsTab}
                   onSelectTab={setSettingsTab}
                   appearanceTarget={appearanceTarget}
@@ -1026,16 +1057,16 @@ export function AppLayout() {
             )}
 
             <main
-              aria-label={activeSection === "knowledge" ? "Knowledge graph" : "Chat"}
+              aria-label={activeSection === "git" ? "Source Control" : activeSection === "knowledge" ? "Knowledge graph" : "Chat"}
               className="relative flex h-full w-full flex-col overflow-hidden rounded-tl-[14px] border-t border-l border-border bg-background"
             >
               <div
-                aria-hidden={activeSection === "knowledge"}
+                aria-hidden={chatHidden}
                 className={cn(
                   "absolute inset-0 flex flex-col",
-                  activeSection === "knowledge" && "pointer-events-none invisible",
+                  chatHidden && "pointer-events-none invisible",
                 )}
-                inert={activeSection === "knowledge"}
+                inert={chatHidden}
               >
                 {!activeWorkspace && !activeSession && !isStandaloneDraft ? (
                   <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
@@ -1074,6 +1105,9 @@ export function AppLayout() {
                     session={activeSession}
                     draftVersion={chatDraftVersion}
                     agentCatalog={agentCatalog}
+                    onInlineSessionsChanged={(id) => id ? refreshSessionsFor(id) : refreshStandaloneSessions()}
+                    globalKnowledgeEnabled={globalKnowledge}
+                    projectKnowledgeEnabled={projectKnowledge}
                     onSessionReply={handleSessionReply}
                     onSessionActivityChange={handleSessionActivityChange}
                     isSessionGenerating={
@@ -1128,7 +1162,17 @@ export function AppLayout() {
                 )}
               </div>
 
-              {activeSection === "knowledge" && (
+              {activeSection === "git" && (gitWorkspace ? (
+                <SourceControlView key={gitWorkspace.id} workspace={gitWorkspace} catalog={agentCatalog}
+                  onSessionsChanged={refreshSessionsFor} />
+              ) : (
+                <div className="m-auto space-y-3 text-center">
+                  <p className="text-sm text-muted-foreground">Import a Git project to review its changes.</p>
+                  <Button size="sm" variant="outline" onClick={() => void handleImportProject()}>Import a project</Button>
+                </div>
+              ))}
+
+              {activeSection === "knowledge" && (knowledgeScope.type === "global" ? globalKnowledge : projectKnowledge) && (
                 <Suspense fallback={<div className="p-5 text-xs text-muted-foreground">Loading knowledge…</div>}>
                   <KnowledgeView
                     key={knowledgeScope.type === "global" ? "global" : knowledgeScope.workspaceId}
@@ -1145,6 +1189,16 @@ export function AppLayout() {
                     refreshKey={knowledgeRefreshKey}
                   />
                 </Suspense>
+              )}
+              {activeSection === "knowledge" && !(knowledgeScope.type === "global" ? globalKnowledge : projectKnowledge) && (
+                <div className="flex h-full flex-col items-center justify-center gap-2 p-5 text-sm text-muted-foreground">
+                  <p>{!knowledgeSettings ? "Knowledge settings are unavailable." : projectKnowledge && !globalKnowledge ? "Select a project to open its knowledge." : "Knowledge is turned off."}</p>
+                  <Button size="sm" variant="outline" onClick={() => {
+                    setSidebarOpen(true);
+                    setSettingsTab("memory");
+                    setActiveSection("settings");
+                  }}>Knowledge settings</Button>
+                </div>
               )}
             </main>
           </div>

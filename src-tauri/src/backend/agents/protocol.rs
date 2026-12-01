@@ -1,4 +1,10 @@
-use std::{collections::HashSet, path::Path, process::Command, sync::mpsc};
+use std::{
+    collections::HashSet,
+    path::Path,
+    process::Command,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc},
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -21,6 +27,8 @@ pub(super) struct Driver {
     profile: Option<Launch>,
     prompt_capabilities: Value,
     system_prompt_supported: bool,
+    compact_advertised: Option<bool>,
+    pub request_compaction_updates: bool,
     pub bridge: Option<crate::backend::mcp::Bridge>,
 }
 
@@ -100,6 +108,8 @@ impl Driver {
             profile: None,
             prompt_capabilities: Value::Null,
             system_prompt_supported: false,
+            compact_advertised: None,
+            request_compaction_updates: false,
             bridge: None,
         })
     }
@@ -183,7 +193,7 @@ impl Driver {
                 .rpc
                 .begin(method, params)?
                 .wait(std::time::Duration::from_secs(90))?;
-            self.clear_replay()?;
+            self.clear_replay(id)?;
             self.configure_mode(id)?;
             self.select_model(id, model, &response)?;
             return Ok(id.to_owned());
@@ -279,10 +289,15 @@ impl Driver {
             self.rpc.notify("initialized", Value::Null)?;
             return Ok(init);
         }
+        let client_capabilities = if self.request_compaction_updates {
+            json!({"session":{"compaction":{}}})
+        } else {
+            json!({})
+        };
         let init = self.rpc.request(
             "initialize",
             json!({
-                "protocolVersion":1, "clientCapabilities":{}, "clientInfo":info
+                "protocolVersion":1, "clientCapabilities":client_capabilities, "clientInfo":info
             }),
         )?;
         if init["protocolVersion"] != 1 {
@@ -343,9 +358,140 @@ impl Driver {
         Ok(())
     }
 
-    fn clear_replay(&self) -> Result<()> {
+    fn clear_replay(&mut self, session: &str) -> Result<()> {
         for replay in self.events.try_iter() {
+            if let Some(advertised) = compact_advertisement(&replay, session) {
+                self.compact_advertised = Some(advertised);
+            }
             if let Some(id) = replay.get("id") {
+                self.rpc.unsupported(id.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compact(
+        &self,
+        session: String,
+        root: &Path,
+        cancelled: &AtomicBool,
+        mut update_usage: impl FnMut(Option<u64>, Option<u64>),
+    ) -> Result<TurnStatus> {
+        let codex = self.kind == RuntimeKind::Codex;
+        if !codex {
+            let mut advertised = self.compact_advertised.unwrap_or(false);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while let Ok(event) = self.events.recv_timeout(if advertised {
+                Duration::ZERO
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            }) {
+                if let Some(value) = compact_advertisement(&event, &session) {
+                    advertised = value;
+                }
+                self.reject_compaction_request(&event, root)?;
+                if Instant::now() >= deadline || cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(TurnStatus::Cancelled);
+            }
+            if !advertised {
+                return Err(Error::Unavailable("This agent did not advertise context compaction.".into()));
+            }
+        }
+
+        let mut turn = if codex {
+            self.rpc.request("thread/compact/start", json!({"threadId": session}))?;
+            LiveTurn { remote_session: session, native_turn: None, acp_prompt: None }
+        } else {
+            self.prompt(session, "/compact".into(), PermissionMode::Ask, None, &[])?
+        };
+        let mut confirmed = false;
+        let mut terminal = None;
+        let mut cancellation = None;
+        let started = Instant::now();
+        loop {
+            if cancelled.load(Ordering::Relaxed)
+                && cancellation.is_none()
+                && (!codex || turn.native_turn.is_some())
+                && terminal.is_none()
+            {
+                self.interrupt(&turn)?;
+                cancellation = Some(Instant::now());
+            }
+            if cancellation.is_some_and(|sent| sent.elapsed() >= super::CANCEL_GRACE) {
+                return Ok(TurnStatus::Cancelled);
+            }
+            if started.elapsed() > Duration::from_secs(180) {
+                return Err(Error::Runtime("Context compaction timed out.".into()));
+            }
+            if terminal.is_none()
+                && let Some(result) = turn.acp_prompt.as_ref().and_then(Call::poll)
+            {
+                terminal = Some(match result?["stopReason"].as_str() {
+                    Some("end_turn") => TurnStatus::Completed,
+                    Some("cancelled") => TurnStatus::Cancelled,
+                    _ => return Err(Error::Runtime("The agent could not complete context compaction.".into())),
+                });
+            }
+            let event = match self.events.recv_timeout(if terminal.is_some() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(50)
+            }) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) if terminal.is_none() => continue,
+                Err(_) if terminal.is_some() => break,
+                Err(_) => return Err(Error::Runtime("The runtime disconnected during compaction.".into())),
+            };
+            if event.get("id").is_some() {
+                self.reject_compaction_request(&event, root)?;
+                continue;
+            }
+            let params = &event["params"];
+            let method = event["method"].as_str().unwrap_or("");
+            if codex && turn.native_turn.is_none() {
+                if params["threadId"] == turn.remote_session && method == "turn/started" {
+                    turn.native_turn = Some(required_id(&params["turn"]["id"], "The compaction turn ID was missing.")?);
+                }
+                continue;
+            }
+            if !turn.matches(params) {
+                continue;
+            }
+            let update = &params["update"];
+            confirmed |= method == "item/completed" && params["item"]["type"] == "contextCompaction"
+                || update["sessionUpdate"] == "compaction_update" && update["status"] == "completed"
+                || update["_meta"]["claudeCode"]["toolName"] == "compact" && update["status"] == "completed";
+            if update["sessionUpdate"] == "compaction_update" && update["status"] == "failed" {
+                return Err(Error::Runtime(update["error"].as_str().unwrap_or("Context compaction failed.").into()));
+            }
+            if let Some((used, limit)) = super::context_usage(method, params) {
+                update_usage(used, limit);
+            }
+            if codex && method == "turn/completed" {
+                terminal = Some(match params["turn"]["status"].as_str() {
+                    Some("completed") => TurnStatus::Completed,
+                    Some("interrupted") => TurnStatus::Cancelled,
+                    _ => return Err(Error::Runtime(params["turn"]["error"]["message"]
+                        .as_str().unwrap_or("Context compaction failed.").into())),
+                });
+            }
+        }
+        let status = terminal.unwrap_or(TurnStatus::Cancelled);
+        if status == TurnStatus::Completed && !confirmed && self.kind != RuntimeKind::Copilot {
+            return Err(Error::Runtime("The agent did not confirm that it compacted this chat.".into()));
+        }
+        Ok(status)
+    }
+
+    fn reject_compaction_request(&self, event: &Value, root: &Path) -> Result<()> {
+        if let Some(id) = event.get("id") {
+            if let Some(approval) = super::approval::Approval::from_request(event, root) {
+                approval.reply(&self.rpc, None)?;
+            } else {
                 self.rpc.unsupported(id.clone())?;
             }
         }
@@ -495,6 +641,15 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+fn compact_advertisement(event: &Value, session: &str) -> Option<bool> {
+    let params = &event["params"];
+    let update = &params["update"];
+    (event["method"] == "session/update" && params["sessionId"] == session
+        && update["sessionUpdate"] == "available_commands_update")
+        .then(|| update["availableCommands"].as_array().is_some_and(|commands|
+            commands.iter().any(|command| command["name"] == "compact")))
 }
 
 fn append_pdf_text(content: &mut Vec<Value>, name: &str, extracted_text: &str) {

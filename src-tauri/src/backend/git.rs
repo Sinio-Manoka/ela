@@ -243,10 +243,18 @@ pub(super) fn status(root: &Path) -> Result<Vec<Change>> {
     parse_status(&out.bytes, prefix.trim_end_matches(['\r', '\n']))
 }
 
-pub(super) fn diff(root: &Path, kind: DiffKind, path: Option<&str>) -> Result<Diff> {
+pub(super) fn diff(
+    root: &Path,
+    kind: DiffKind,
+    path: Option<&str>,
+    original_path: Option<&str>,
+) -> Result<Diff> {
     let mut command = git(root)?;
     if let Some(path) = path {
         files::relative(path)?;
+    }
+    if let Some(original) = original_path {
+        files::relative(original)?;
     }
     command.args(["diff", "--no-ext-diff", "--no-textconv"]);
     match kind {
@@ -266,7 +274,15 @@ pub(super) fn diff(root: &Path, kind: DiffKind, path: Option<&str>) -> Result<Di
         }
     }
     if !matches!(kind, DiffKind::Untracked) {
+        if original_path.is_some() && path.is_some() {
+            command.arg("--find-renames");
+        }
         command.args(["--", path.unwrap_or(".")]);
+        if let Some(original) =
+            original_path.filter(|original| path.is_some_and(|path| path != *original))
+        {
+            command.arg(original);
+        }
     }
     let out = process::output(&mut command, "Git", MAX_OUTPUT)?;
     if !out.truncated

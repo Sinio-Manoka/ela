@@ -233,6 +233,292 @@ async fn knowledge_wire_enforces_turn_scopes_current_project_and_revocation() {
 }
 
 #[tokio::test]
+async fn knowledge_model_lives_only_for_the_active_bridge_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = TestDirectory::new();
+    let hub = hub(&temp);
+    add_memory_note(&hub.store, memory::Scope::Global, "Rust knowledge note", 0).unwrap();
+    for cancel in [false, true] {
+        let bridge = hub.bridge(None, true, false).unwrap();
+        let cancel_turn = bridge.revoker();
+        let descriptor = bridge.descriptor().unwrap();
+        let port = descriptor["env"][0]["value"].as_str().unwrap();
+        let token = descriptor["env"][1]["value"].as_str().unwrap();
+        let mut socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        socket
+            .write_all(format!("{token}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut ack = [0; 3];
+        socket.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"OK\n");
+        let client = ClientConfig::default()
+            .serve(socket.into_split())
+            .await
+            .unwrap();
+        assert!(!hub.search.has_loaded_model());
+        for _ in 0..2 {
+            let result = call(&client, "query_knowledge", json!({"query":"Rust"})).await;
+            assert!(
+                !result_json(result)["sources"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(hub.search.has_loaded_model());
+        }
+        if cancel {
+            cancel_turn.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hub.search.has_loaded_model() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(bridge);
+        } else {
+            drop(bridge);
+            assert!(!hub.search.has_loaded_model());
+        }
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn knowledge_edits_require_approval_and_stop_at_disabled_or_stale_scopes() {
+    let temp = TestDirectory::new();
+    let hub = hub(&temp);
+    let workspace = workspaces::open(&hub.store, &temp.workspace("selected")).unwrap();
+    let project = memory::Scope::Workspace {
+        workspace_id: workspace.id,
+    };
+    let (client, _stop, events) = wire(hub.clone(), Some(workspace.id), true, true).await;
+    assert!(
+        client
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "edit_knowledge")
+    );
+
+    async fn review(
+        events: &mpsc::Receiver<gateway::ToolEvent>,
+    ) -> (Value, tokio::sync::oneshot::Sender<bool>) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(gateway::ToolEvent::Request {
+                    arguments, reply, ..
+                }) = events.try_recv()
+                {
+                    return (arguments, reply);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let add = json!({"scope":"workspace","action":"add","kind":"fact","title":"Cache policy","content":"Cache expires every 12 minutes."});
+    let (added, ()) = tokio::join!(call(&client, "edit_knowledge", add), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(preview["scope"], "Project");
+        assert_eq!(preview["after"]["title"], "Cache policy");
+        assert!(memory::get(&hub.store, project).unwrap().nodes.is_empty());
+        answer.send(true).unwrap();
+    });
+    let id = result_json(added)["nodeId"].clone();
+    let update = json!({"scope":"workspace","action":"update","nodeId":id,"expectedRevision":1,"content":"Cache expires every 5 minutes."});
+    let (updated, ()) = tokio::join!(call(&client, "edit_knowledge", update), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(
+            preview["before"]["content"],
+            "Cache expires every 12 minutes."
+        );
+        assert_eq!(
+            preview["after"]["content"],
+            "Cache expires every 5 minutes."
+        );
+        answer.send(true).unwrap();
+    });
+    assert_eq!(result_json(updated)["revision"], 2);
+    let delete = json!({"scope":"workspace","action":"delete","nodeId":id,"expectedRevision":2});
+    let stale = json!({"scope":"workspace","action":"delete","nodeId":id,"expectedRevision":1});
+    assert_eq!(
+        call(&client, "edit_knowledge", stale).await.is_error,
+        Some(true)
+    );
+    let (denied, ()) = tokio::join!(call(&client, "edit_knowledge", delete.clone()), async {
+        let (_, answer) = review(&events).await;
+        answer.send(false).unwrap();
+    });
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(memory::get(&hub.store, project).unwrap().nodes.len(), 1);
+    let (deleted, ()) = tokio::join!(call(&client, "edit_knowledge", delete), async {
+        let (_, answer) = review(&events).await;
+        answer.send(true).unwrap();
+    });
+    assert_eq!(result_json(deleted)["revision"], 3);
+    assert!(memory::get(&hub.store, project).unwrap().nodes.is_empty());
+    assert!(
+        memory::get(&hub.store, memory::Scope::Global)
+            .unwrap()
+            .nodes
+            .is_empty()
+    );
+
+    let global_add = json!({"scope":"global","action":"add","title":"Summary style","content":"Prefer compact summaries."});
+    let (saved, ()) = tokio::join!(call(&client, "edit_knowledge", global_add), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(preview["scope"], "Global");
+        answer.send(true).unwrap();
+    });
+    let saved = result_json(saved);
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(memory::get(&hub.store, project).unwrap().revision, 3);
+
+    let global_add = json!({"scope":"global","action":"add","title":"Another preference","content":"Use plain wording."});
+    let (blocked, ()) = tokio::join!(call(&client, "edit_knowledge", global_add), async {
+        let (_, answer) = review(&events).await;
+        memory::set_settings(
+            &hub.store,
+            memory::Settings {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        answer.send(true).unwrap();
+    });
+    assert_eq!(blocked.is_error, Some(true));
+    assert!(client.list_all_tools().await.unwrap().is_empty());
+    assert_eq!(
+        call(&client, "query_knowledge", json!({"query":"Cache"}))
+            .await
+            .is_error,
+        Some(true)
+    );
+    assert!(memory::get(&hub.store, project).is_err());
+    memory::set_settings(&hub.store, memory::Settings::default()).unwrap();
+    assert_eq!(
+        memory::get(&hub.store, memory::Scope::Global)
+            .unwrap()
+            .nodes
+            .len(),
+        1
+    );
+    assert_eq!(memory::get(&hub.store, project).unwrap().revision, 3);
+
+    let existing = add_memory_note(&hub.store, project, "Original project note", 3)
+        .unwrap()
+        .nodes[0]
+        .id;
+    let linked = |neighbor: Value| {
+        json!({"scope":"workspace","action":"add","title":"Cache config",
+        "content":"Set TTL per project.","expectedRevision":4,
+        "links":[{"nodeId":neighbor,"relation":"configures"}]})
+    };
+    assert_eq!(
+        call(&client, "edit_knowledge", linked(saved["nodeId"].clone()))
+            .await
+            .is_error,
+        Some(true)
+    );
+    let (denied, ()) = tokio::join!(
+        call(&client, "edit_knowledge", linked(json!(existing))),
+        async {
+            let (_, answer) = review(&events).await;
+            answer.send(false).unwrap();
+        }
+    );
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(memory::get(&hub.store, project).unwrap().nodes.len(), 1);
+    let (saved_link, ()) = tokio::join!(
+        call(&client, "edit_knowledge", linked(json!(existing))),
+        async {
+            let (preview, answer) = review(&events).await;
+            assert!(preview["before"].is_null());
+            assert_eq!(preview["after"]["content"], "Set TTL per project.");
+            assert_eq!(preview["relationships"]["before"], json!([]));
+            let edge = &preview["relationships"]["after"][0];
+            assert_eq!(edge["source"], "Cache config");
+            assert_eq!(edge["sourceId"], preview["nodeId"]);
+            assert_eq!(edge["label"], "configures");
+            assert_eq!(edge["target"], "Fixture note");
+            assert_eq!(edge["targetId"], json!(existing));
+            assert_eq!(edge["sourceKind"], preview["after"]["kind"]);
+            assert_eq!(edge["added"], true);
+            assert!(memory::get(&hub.store, project).unwrap().edges.is_empty());
+            answer.send(true).unwrap();
+        }
+    );
+    let saved_link = result_json(saved_link);
+    assert_eq!(saved_link["relationshipsAdded"], 1);
+    let graph = memory::get(&hub.store, project).unwrap();
+    assert_eq!(graph.revision, 5);
+    assert_eq!(graph.edges[0].target, existing);
+    assert_eq!(json!(graph.edges[0].source), saved_link["nodeId"]);
+
+    let link_only = json!({"scope":"workspace","action":"update","nodeId":saved_link["nodeId"],
+        "expectedRevision":5,"links":[{"nodeId":existing,"relation":"uses","direction":"incoming"}]});
+    let (linked_existing, ()) = tokio::join!(call(&client, "edit_knowledge", link_only), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(preview["before"]["content"], "Set TTL per project.");
+        assert_eq!(preview["before"], preview["after"]);
+        let before = &preview["relationships"]["before"];
+        assert_eq!(before[0]["added"], false);
+        let after = &preview["relationships"]["after"];
+        assert_eq!(after[0]["source"], "Fixture note");
+        assert_eq!(after[0]["label"], "uses");
+        assert_eq!(after[0]["target"], "Cache config");
+        assert_eq!(after[0]["added"], true);
+        assert_eq!(after[1], before[0]);
+        answer.send(true).unwrap();
+    });
+    assert_eq!(result_json(linked_existing)["relationshipsAdded"], 1);
+    assert_eq!(memory::get(&hub.store, project).unwrap().edges.len(), 2);
+
+    let rename = json!({"scope":"workspace","action":"update","nodeId":saved_link["nodeId"],
+        "expectedRevision":6,"title":"Project cache"});
+    let (renamed, ()) = tokio::join!(call(&client, "edit_knowledge", rename), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(preview["before"]["title"], "Cache config");
+        assert_eq!(preview["after"]["title"], "Project cache");
+        assert_eq!(
+            preview["relationships"]["before"][0]["source"],
+            "Cache config"
+        );
+        assert_eq!(
+            preview["relationships"]["after"][0]["source"],
+            "Project cache"
+        );
+        answer.send(true).unwrap();
+    });
+    assert_eq!(result_json(renamed)["revision"], 7);
+
+    let delete = json!({"scope":"workspace","action":"delete","nodeId":saved_link["nodeId"],
+        "expectedRevision":7});
+    let (denied_delete, ()) = tokio::join!(call(&client, "edit_knowledge", delete), async {
+        let (preview, answer) = review(&events).await;
+        assert_eq!(preview["before"]["content"], "Set TTL per project.");
+        assert!(preview["after"].is_null());
+        assert_eq!(
+            preview["relationships"]["before"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(preview["relationships"]["after"], json!([]));
+        answer.send(false).unwrap();
+    });
+    assert_eq!(denied_delete.is_error, Some(true));
+    assert_eq!(memory::get(&hub.store, project).unwrap().edges.len(), 2);
+}
+
+#[tokio::test]
 async fn stdio_and_http_connections_page_tools_and_keep_tokens_out_of_catalogs() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let temp = TestDirectory::new();

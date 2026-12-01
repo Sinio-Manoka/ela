@@ -157,13 +157,21 @@ pub(super) async fn send_agent_prompt(
 ) -> Result<TurnStatus> {
     run(backend, move |backend| {
         backend.attachment_sources.resolve_prompt(&mut prompt)?;
-        backend
-            .agents
-            .send(&backend.store, &backend.providers, &backend.mcp, id, prompt, |event| {
-                events.send(event).is_ok()
-            })
+        backend.agents.send(
+            &backend.store,
+            &backend.providers,
+            &backend.mcp,
+            id,
+            prompt,
+            |event| events.send(event).is_ok(),
+        )
     })
     .await
+}
+
+#[tauri::command]
+pub(super) async fn compact_agent_context(backend: State<'_, Backend>, id: Uuid) -> Result<TurnStatus> {
+    run(backend, move |backend| backend.agents.compact(&backend.store, &backend.providers, id)).await
 }
 
 #[tauri::command]
@@ -214,6 +222,38 @@ pub(super) async fn search_workspace(
 }
 
 #[tauri::command]
+pub(super) async fn project_reference_paths(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    query: String,
+    limit: Option<usize>,
+) -> Result<files::ReferenceResults> {
+    run(backend, move |backend| {
+        Ok(backend.references.find(&workspaces::root(&backend.store, workspace_id)?, &query, limit.unwrap_or(24)))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn project_reference_context(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    path: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Option<String>> {
+    run(backend, move |backend| {
+        files::reference_context(
+            &workspaces::root(&backend.store, workspace_id)?,
+            &path,
+            start_line,
+            end_line,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 pub(super) async fn read_workspace_file(
     backend: State<'_, Backend>,
     workspace_id: Uuid,
@@ -252,10 +292,18 @@ pub(super) async fn start_workspace_watch(
     events: Channel<WatchEvent>,
 ) -> Result<Uuid> {
     run(backend, move |backend| {
+        let root = workspaces::root(&backend.store, workspace_id)?;
+        let indexed_root = root.clone();
+        let references = backend.references.clone();
         backend.watches.start(
-            workspaces::root(&backend.store, workspace_id)?,
+            root,
             workspace_id,
-            move |event| events.send(event).is_ok(),
+            move |event| {
+                if matches!(event, WatchEvent::Changed { .. }) {
+                    references.invalidate(&indexed_root);
+                }
+                events.send(event).is_ok()
+            },
         )
     })
     .await
@@ -298,12 +346,31 @@ pub(super) async fn git_diff(
     workspace_id: Uuid,
     kind: DiffKind,
     path: Option<String>,
+    original_path: Option<String>,
 ) -> Result<Diff> {
     run(backend, move |backend| {
         git::diff(
             &workspaces::root(&backend.store, workspace_id)?,
             kind,
             path.as_deref(),
+            original_path.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_file_context(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    kind: DiffKind,
+    path: String,
+) -> Result<Option<String>> {
+    run(backend, move |backend| {
+        git::file_context(
+            &workspaces::root(&backend.store, workspace_id)?,
+            kind,
+            &path,
         )
     })
     .await

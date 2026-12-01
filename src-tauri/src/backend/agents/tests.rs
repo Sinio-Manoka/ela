@@ -453,6 +453,7 @@ fn provider_handoff_excludes_local_attachment_paths() {
             mime_type: "application/pdf".into(),
             size: 12,
             source_path: Some("private-location\\example.pdf".into()),
+            project_reference: None,
         }],
         trace: Vec::new(),
     }];
@@ -1062,6 +1063,7 @@ fn attachments_are_untrusted_and_bounded() {
     prompt.attachments = vec![FileAttachment::Text {
         name: "notes.md".into(),
         content: "Project context".into(),
+        project_reference: None,
     }];
     let context = with_context(&store, None, &prompt).unwrap();
     assert!(context.contains("notes.md"));
@@ -1081,6 +1083,7 @@ fn attachments_are_untrusted_and_bounded() {
     prompt.attachments[0] = FileAttachment::Text {
         name: "employment.pdf".into(),
         content: "extracted PDF text".into(),
+        project_reference: None,
     };
     assert!(with_context(&store, None, &prompt).is_ok());
 
@@ -1097,18 +1100,21 @@ fn attachments_are_untrusted_and_bounded() {
     prompt.attachments[0] = FileAttachment::Text {
         name: ".env".into(),
         content: String::new(),
+        project_reference: None,
     };
     assert!(with_context(&store, None, &prompt).is_err());
 
     prompt.attachments[0] = FileAttachment::Text {
         name: "diagram.png".into(),
         content: String::new(),
+        project_reference: None,
     };
     assert!(with_context(&store, None, &prompt).is_err());
 
     prompt.attachments[0] = FileAttachment::Text {
         name: "notes.md".into(),
         content: "x".repeat(MAX_ATTACHMENT_BYTES + 1),
+        project_reference: None,
     };
     assert!(with_context(&store, None, &prompt).is_err());
 
@@ -1116,6 +1122,7 @@ fn attachments_are_untrusted_and_bounded() {
         .map(|index| FileAttachment::Text {
             name: format!("note-{index}.md"),
             content: String::new(),
+            project_reference: None,
         })
         .collect();
     assert!(with_context(&store, None, &prompt).is_err());
@@ -1135,10 +1142,7 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         read_only_workspace: false,
     };
 
-    assert!(
-        agent_system_prompt(None, &scoped_prompt(false, false))
-            .contains("Memory scopes enabled for this turn: none")
-    );
+    assert!(!agent_system_prompt(None, &scoped_prompt(false, false)).contains("knowledge"));
     assert!(
         agent_system_prompt(None, &scoped_prompt(true, true))
             .contains("Memory scopes enabled for this turn: global")
@@ -1151,6 +1155,17 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         agent_system_prompt(Some(workspace_id), &scoped_prompt(true, true))
             .contains("Memory scopes enabled for this turn: global and workspace")
     );
+    let global_only = agent_system_prompt(None, &scoped_prompt(true, true));
+    assert!(global_only.contains("Use the global scope"));
+    assert!(!global_only.contains("Use the workspace scope"));
+    assert!(global_only.contains("Maintain available knowledge proactively"));
+    assert!(global_only.contains("remove verified obsolete or duplicate entries"));
+    let mut initialize = scoped_prompt(false, true);
+    initialize.read_only_workspace = true;
+    let review = agent_system_prompt(Some(workspace_id), &initialize);
+    assert!(review.contains("ela-memory-proposal"));
+    assert!(!review.contains("edit_knowledge"));
+    assert!(!review.contains("Use the global scope"));
     assert!(
         !with_context(
             &TestDirectory::new().store(),
@@ -1168,6 +1183,90 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         agent_system_prompt(None, &scoped_prompt(false, false))
             .contains("do not reveal chain-of-thought")
     );
+}
+
+#[test]
+fn compact_resumes_the_same_chat_and_preserves_its_transcript() {
+    for (kind, scenario) in [
+        (RuntimeKind::Codex, "compact"),
+        (RuntimeKind::Claude, "compact"),
+        (RuntimeKind::OpenCode, "compact"),
+        (RuntimeKind::Claude, "compact-unsupported"),
+        (RuntimeKind::Claude, "compact-unconfirmed"),
+    ] {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+        let session = sessions::create(&store, workspace.id, kind, "Keep this title".into(), None).unwrap();
+        let agents = Agents::default();
+        agents.run(&store, session.id, prompt(false), |_| true, |kind, root, _, _| {
+            fixture(kind, root, "turn-telemetry")
+        }).unwrap();
+        let status = agents.compact_session(&store, session.id, |kind, root, _, _| {
+            fixture(kind, root, scenario)
+        });
+        let history = sessions::history(&temp.store(), session.id).unwrap();
+        assert_eq!(history[0].text, "hello");
+        assert_eq!(history[1].text, "first reply");
+        if scenario != "compact" {
+            assert!(status.is_err(), "{scenario}");
+            assert_eq!(history.len(), 2);
+            continue;
+        }
+        assert_eq!(status.unwrap(), TurnStatus::Completed);
+        assert_eq!(history.len(), 3);
+        assert!(history[2].text.is_empty());
+        assert!(matches!(history[2].trace.as_slice(), [
+            TraceEntry::ContextCompaction,
+            TraceEntry::ContextUsage { used: Some(700), limit: Some(128000), .. },
+        ]));
+        assert_eq!(sessions::get(&store, session.id).unwrap().runtime_session_id.as_deref(), Some("fixture-session"));
+    }
+}
+
+#[test]
+fn persists_runtime_context_usage_and_command_output() {
+    for kind in [RuntimeKind::Codex, RuntimeKind::Claude] {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+        let session = sessions::create(&store, workspace.id, kind, "Telemetry".into(), None).unwrap();
+        let (send, receive) = mpsc::channel();
+        let status = Agents::default()
+            .run(
+                &store,
+                session.id,
+                prompt(false),
+                |event| send.send(event).is_ok(),
+                |kind, root, _, _| fixture(kind, root, "turn-telemetry"),
+            )
+            .unwrap();
+        assert_eq!(status, TurnStatus::Completed);
+        assert!(receive.try_iter().any(|event| matches!(
+            event,
+            AgentEvent::Update { method, data, .. }
+                if method == "ela/context-usage" && data["used"] == 1200 && data["limit"] == 128000
+        )));
+        let history = sessions::history(&temp.store(), session.id).unwrap();
+        let trace = &history.last().unwrap().trace;
+        assert!(trace.iter().any(|entry| matches!(
+            entry,
+            TraceEntry::ContextUsage { used: Some(1200), limit: Some(128000), runtime, .. }
+                if *runtime == kind
+        )));
+        if kind == RuntimeKind::Codex {
+            assert!(trace.iter().any(|entry| matches!(
+                entry,
+                TraceEntry::Tool { result: Some(output), duration_ms: Some(125), .. }
+                    if output == "fixture output"
+            )));
+            assert!(trace.iter().any(|entry| matches!(
+                entry,
+                TraceEntry::Tool { result: Some(output), detail: Some(command), .. }
+                    if output == "streamed output" && command == "fixture check"
+            )));
+        }
+    }
 }
 
 #[test]

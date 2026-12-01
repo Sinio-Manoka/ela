@@ -18,6 +18,8 @@ import { cn } from "@/lib/utils";
 
 interface KnowledgePanelProps {
   workspaces: Workspace[];
+  globalEnabled: boolean;
+  projectEnabled: boolean;
   activeScope: MemoryScope;
   onSelectScope: (scope: MemoryScope) => void;
   onClearProject: (workspaceId: string) => Promise<void>;
@@ -25,6 +27,8 @@ interface KnowledgePanelProps {
 
 export function KnowledgePanel({
   workspaces,
+  globalEnabled,
+  projectEnabled,
   activeScope,
   onSelectScope,
   onClearProject,
@@ -52,7 +56,7 @@ export function KnowledgePanel({
   return (
     <>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pt-2 pb-4">
-        <section className="space-y-1">
+        {globalEnabled && <section className="space-y-1">
           <p className="px-2 text-[10px] font-medium tracking-[0.08em] text-muted-foreground/80 uppercase">
             Personal memory
           </p>
@@ -70,9 +74,9 @@ export function KnowledgePanel({
             <Brain className="size-4 shrink-0 text-primary" aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate font-medium">Global</span>
           </button>
-        </section>
+        </section>}
 
-        <section className="min-h-0 space-y-1">
+        {projectEnabled && <section className="min-h-0 space-y-1">
           <div className="flex items-center justify-between px-2">
             <p className="text-[10px] font-medium tracking-[0.08em] text-muted-foreground/80 uppercase">
               Projects
@@ -137,7 +141,7 @@ export function KnowledgePanel({
               })}
             </div>
           )}
-        </section>
+        </section>}
       </div>
 
       <AlertDialog

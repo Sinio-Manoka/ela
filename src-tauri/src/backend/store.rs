@@ -24,6 +24,8 @@ pub(super) struct Data {
     version: u32,
     pub workspaces: WorkspaceState,
     pub memories: MemoryState,
+    #[serde(default)]
+    pub knowledge_settings: super::memory::Settings,
     pub providers: ProviderState,
     #[serde(default)]
     pub sessions: SessionCatalog,
@@ -41,6 +43,7 @@ impl Default for Data {
             version: SCHEMA_VERSION,
             workspaces: WorkspaceState::default(),
             memories: MemoryState::default(),
+            knowledge_settings: super::memory::Settings::default(),
             providers: ProviderState::default(),
             sessions: SessionCatalog::default(),
             permissions: PermissionState::default(),

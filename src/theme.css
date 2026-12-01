@@ -8,6 +8,19 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+.ela-prompt-editor {
+  position: relative;
+  white-space: break-spaces;
+}
+
+.ela-prompt-editor[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);

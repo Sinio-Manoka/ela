@@ -129,6 +129,14 @@ impl Approval {
         self.is_bridge_permission() && self.request.targets == ["mcp:ela:query_knowledge"]
     }
 
+    pub fn is_knowledge_edit(&self) -> bool {
+        self.request.targets == ["mcp:ela:edit_knowledge"]
+            && matches!(
+                self.method.as_str(),
+                "ela/mcp/nativeApproval" | "ela/mcp/requestApproval"
+            )
+    }
+
     pub fn mcp(
         id: Uuid,
         title: String,
@@ -139,7 +147,7 @@ impl Approval {
         Self {
             public_id: id,
             method: "ela/mcp/requestApproval".into(),
-            details: json!({"toolCall":{"title":title,"kind":"mcp","rawInput":arguments}}),
+            details: json!({"knowledgeEdit":target == "mcp:ela:edit_knowledge","toolCall":{"title":title,"kind":"mcp","rawInput":arguments}}),
             remote_id: Value::Null,
             kind: Kind::LocalMcp {
                 reply: std::sync::Mutex::new(Some(reply)),

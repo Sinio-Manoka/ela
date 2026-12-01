@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use model2vec_rs::model::StaticModel;
@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     Scope, get,
     graph::{Graph, Node},
+    models::ModelId,
 };
 use crate::backend::{
     error::{Error, Result},
@@ -30,8 +31,40 @@ pub(in crate::backend) struct Search {
 
 #[derive(Default)]
 struct Index {
-    model: Option<StaticModel>,
+    model: Option<(ModelId, Weak<StaticModel>)>,
     scopes: VecDeque<ScopeIndex>,
+}
+
+pub(in crate::backend) struct ModelSession {
+    state: Mutex<ModelSessionState>,
+}
+
+enum ModelSessionState {
+    Open { model: Option<Arc<StaticModel>> },
+    Closed,
+}
+
+impl Default for ModelSession {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ModelSessionState::Open { model: None }),
+        }
+    }
+}
+
+impl ModelSession {
+    pub fn close(&self) {
+        *self.state.lock().unwrap() = ModelSessionState::Closed;
+    }
+
+    fn hold(&self, selected: &Arc<StaticModel>) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let ModelSessionState::Open { model } = &mut *state else {
+            return Err(Error::Conflict("This knowledge search session has ended."));
+        };
+        *model = Some(Arc::clone(selected));
+        Ok(())
+    }
 }
 
 struct ScopeIndex {
@@ -41,12 +74,14 @@ struct ScopeIndex {
 
 struct EmbeddedNode {
     fingerprint: [u8; 32],
+    terms: HashSet<String>,
     passages: Vec<Passage>,
 }
 
 struct Passage {
     excerpt: String,
     vector: Vec<f32>,
+    terms: HashSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +91,8 @@ pub(in crate::backend) struct Match {
     pub title: String,
     pub excerpt: String,
     pub similarity: f32,
+    #[serde(skip)]
+    pub relevance: f32,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +105,23 @@ pub(in crate::backend) struct Answer {
 }
 
 impl Search {
+    pub fn clear(&self) {
+        if let Ok(mut index) = self.inner.lock() {
+            index.scopes.clear();
+        }
+    }
+
     pub fn query(&self, store: &Store, scope: Scope, query: &str) -> Result<Answer> {
+        self.query_in_session(&ModelSession::default(), store, scope, query)
+    }
+
+    pub fn query_in_session(
+        &self,
+        session: &ModelSession,
+        store: &Store,
+        scope: Scope,
+        query: &str,
+    ) -> Result<Answer> {
         let query = query.trim();
         if query.is_empty() || query.chars().count() > 2_000 {
             return Err(Error::InvalidInput(
@@ -80,26 +133,50 @@ impl Search {
         let mut index = self.inner.lock().map_err(|_| {
             Error::Unavailable("Local knowledge search is unavailable. Restart Ela.".into())
         })?;
-        if index.model.is_none() {
+        let settings = super::settings(store)?;
+        if !settings.allows(scope) {
+            return Err(Error::Unavailable(
+                "This knowledge scope is disabled in Settings.".into(),
+            ));
+        }
+        let selected = settings.model;
+        if index.model.as_ref().is_some_and(|(id, _)| *id != selected) {
+            *index = Index::default();
+        }
+        let model = if let Some(model) = index.model.as_ref().and_then(|(_, model)| model.upgrade())
+        {
+            model
+        } else {
             let started = std::time::Instant::now();
-            index.model = Some(
-                StaticModel::from_bytes(TOKENIZER, WEIGHTS, CONFIG, Some(true)).map_err(
-                    |error| {
-                        Error::Unavailable(format!(
-                            "Could not load bundled knowledge embeddings: {error}"
-                        ))
-                    },
-                )?,
-            );
+            if !selected.installed(store) {
+                return Err(Error::Unavailable(
+                    "Install the selected knowledge embedding model in Settings.".into(),
+                ));
+            }
+            let loaded = if selected == ModelId::Base8m {
+                StaticModel::from_bytes(TOKENIZER, WEIGHTS, CONFIG, Some(true))
+            } else {
+                StaticModel::from_pretrained(
+                    selected.local_directory(store),
+                    None,
+                    Some(true),
+                    None,
+                )
+            };
+            let model = loaded.map_err(|_| {
+                Error::Unavailable("Could not load the selected knowledge embedding model.".into())
+            })?;
+            let model = Arc::new(model);
+            index.model = Some((selected, Arc::downgrade(&model)));
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis(),
-                "Loaded bundled knowledge embeddings"
+                model = selected.name(),
+                "Loaded local knowledge embeddings"
             );
-        }
-        let Index { model, scopes } = &mut *index;
-        let model = model.as_ref().ok_or_else(|| {
-            Error::Unavailable("Knowledge embeddings were not initialized.".into())
-        })?;
+            model
+        };
+        session.hold(&model)?;
+        let scopes = &mut index.scopes;
         if let Some(position) = scopes.iter().position(|cached| cached.scope == scope) {
             let cached = scopes.remove(position).ok_or_else(|| {
                 Error::Unavailable("Knowledge index changed unexpectedly.".into())
@@ -142,10 +219,15 @@ impl Search {
                 node.id,
                 EmbeddedNode {
                     fingerprint,
+                    terms: keywords(&node.title),
                     passages: excerpts
                         .into_iter()
                         .zip(vectors)
-                        .map(|(excerpt, vector)| Passage { excerpt, vector })
+                        .map(|(excerpt, vector)| Passage {
+                            terms: keywords(&excerpt),
+                            excerpt,
+                            vector,
+                        })
                         .collect(),
                 },
             );
@@ -154,12 +236,27 @@ impl Search {
             Error::Runtime("The embedding model returned no query vector.".into())
         })?;
         let matches = rank(&graph, &cached.nodes, query, &vector);
+        if !super::settings(store)?.allows(scope) {
+            return Err(Error::Unavailable(
+                "This knowledge scope is disabled in Settings.".into(),
+            ));
+        }
         Ok(Answer {
             revision: graph.revision,
             matches,
-            model: "Potion-8M",
+            model: selected.name(),
             license: MODEL_LICENSE,
         })
+    }
+
+    #[cfg(test)]
+    pub fn has_loaded_model(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .model
+            .as_ref()
+            .is_some_and(|(_, model)| model.strong_count() > 0)
     }
 }
 
@@ -206,39 +303,109 @@ fn rank(
     vector: &[f32],
 ) -> Vec<Match> {
     let query = query.to_lowercase();
+    let terms = query_keywords(&query);
     let mut matches: Vec<_> = graph
         .nodes
         .iter()
         .filter_map(|node| {
             let exact_title = node.title.to_lowercase().contains(&query);
-            let (passage, similarity) = index
-                .get(&node.id)?
+            let indexed = index.get(&node.id)?;
+            let title_hits = terms.intersection(&indexed.terms).count();
+            let (passage, similarity, relevance) = indexed
                 .passages
                 .iter()
-                .map(|passage| (passage, dot(&passage.vector, vector)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))?;
-            (exact_title || similarity >= MIN_SIMILARITY).then(|| {
-                (
-                    exact_title,
-                    Match {
-                        node_id: node.id,
-                        title: node.title.clone(),
-                        excerpt: passage.excerpt.clone(),
-                        similarity,
-                    },
-                )
+                .filter_map(|passage| {
+                    let hits = terms.intersection(&passage.terms).count();
+                    let lexical = (2 * title_hits + hits) as f32 / (3 * terms.len().max(1)) as f32;
+                    let all_terms_match = !terms.is_empty()
+                        && terms.iter().all(|term| {
+                            indexed.terms.contains(term) || passage.terms.contains(term)
+                        });
+                    let similarity = dot(&passage.vector, vector);
+                    let relevance = similarity
+                        + 0.35 * lexical
+                        + if all_terms_match { 0.35 } else { 0.0 }
+                        + if exact_title { 1.0 } else { 0.0 };
+                    (exact_title
+                        || similarity >= MIN_SIMILARITY
+                        || lexical >= 0.45
+                        || all_terms_match)
+                        .then_some((passage, similarity, relevance))
+                })
+                .max_by(|a, b| a.2.total_cmp(&b.2))?;
+            Some(Match {
+                node_id: node.id,
+                title: node.title.clone(),
+                excerpt: passage.excerpt.clone(),
+                similarity,
+                relevance,
             })
         })
         .collect();
     matches.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.similarity.total_cmp(&a.1.similarity))
-            .then_with(|| a.1.node_id.cmp(&b.1.node_id))
+        b.relevance
+            .total_cmp(&a.relevance)
+            .then_with(|| a.node_id.cmp(&b.node_id))
     });
-    matches
+    matches.into_iter().take(4).collect()
+}
+
+fn query_keywords(query: &str) -> HashSet<String> {
+    let mut parts = query.splitn(3, ' ');
+    if let (Some("what" | "which"), Some(answer_type), Some(rest)) =
+        (parts.next(), parts.next(), parts.next())
+    {
+        let (answer_type, rest) = if answer_type == "programming" {
+            rest.split_once(' ').unwrap_or((answer_type, rest))
+        } else {
+            (answer_type, rest)
+        };
+        // In a question like "what language do we use for the backend?", the
+        // topic can be in the note even when the requested answer type isn't.
+        if matches!(
+            answer_type,
+            "language" | "framework" | "library" | "database" | "runtime" | "tool"
+        ) && let Some((_, topic)) = rest.rsplit_once(" for ")
+        {
+            let terms = keywords(topic);
+            if !terms.is_empty() {
+                return terms;
+            }
+        }
+    }
+    keywords(query)
+}
+
+fn keywords(text: &str) -> HashSet<String> {
+    super::retrieval::terms(text)
         .into_iter()
-        .take(4)
-        .map(|(_, result)| result)
+        .filter(|term| {
+            term.chars().count() > 2
+                && !matches!(
+                    term.as_str(),
+                    "what"
+                        | "when"
+                        | "where"
+                        | "which"
+                        | "does"
+                        | "the"
+                        | "are"
+                        | "was"
+                        | "with"
+                        | "and"
+                        | "how"
+                        | "about"
+                        | "have"
+                        | "our"
+                        | "this"
+                        | "that"
+                        | "did"
+                        | "for"
+                        | "can"
+                        | "using"
+                        | "use"
+                )
+        })
         .collect()
 }
 
@@ -262,6 +429,59 @@ mod tests {
             title: title.into(),
             content: content.into(),
         }
+    }
+
+    #[test]
+    fn body_terms_find_tech_stack_even_below_the_embedding_cutoff() {
+        let frontend = "**Frontend:** React 19, Tailwind CSS, and shadcn.";
+        let backend = "**Rust Backend:** Tokio, Serde, tracing, and reqwest.";
+        let tooling = "**External Runtime Dependencies:** language servers include rust-analyzer.";
+        let stack = node("Tech Stack", &format!("{frontend}\n\n{backend}"));
+        let tools = node("Development Tools", tooling);
+        let indexed = |note: &Node, excerpts: &[(&str, f32)]| EmbeddedNode {
+            fingerprint: [0; 32],
+            terms: keywords(&note.title),
+            passages: excerpts
+                .iter()
+                .map(|&(excerpt, similarity)| Passage {
+                    excerpt: excerpt.into(),
+                    terms: keywords(excerpt),
+                    vector: vec![similarity],
+                })
+                .collect(),
+        };
+        let index = HashMap::from([
+            (
+                stack.id,
+                indexed(&stack, &[(frontend, 0.1), (backend, 0.05)]),
+            ),
+            (tools.id, indexed(&tools, &[(tooling, 0.33)])),
+        ]);
+        let graph = Graph {
+            nodes: vec![stack, tools],
+            ..Default::default()
+        };
+        for (question, expected) in [
+            ("What are we using for the Frontend?", frontend),
+            ("what language are we using for the backend?", backend),
+            (
+                "Which programming language do we use for the backend?",
+                backend,
+            ),
+        ] {
+            let matches = rank(&graph, &index, question, &[1.0]);
+            assert_eq!(matches.len(), 1, "{question}");
+            assert_eq!(matches[0].excerpt, expected);
+        }
+        assert!(
+            rank(
+                &graph,
+                &index,
+                "What database do we use for deployment?",
+                &[1.0],
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -289,6 +509,7 @@ mod tests {
             0,
         )
         .unwrap();
+        assert!(!search.has_loaded_model());
         let started = std::time::Instant::now();
         let answer = search
             .query(
@@ -306,6 +527,7 @@ mod tests {
             answer.matches.first().map(|hit| hit.node_id),
             Some(credential.id)
         );
+        assert!(!search.has_loaded_model());
         let started = std::time::Instant::now();
         let warm = search
             .query(

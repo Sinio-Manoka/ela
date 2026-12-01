@@ -24,6 +24,7 @@ import {
   FileText,
   Languages,
   Lightbulb,
+  ListPlus,
   Plus,
   Slash,
   X,
@@ -42,15 +43,16 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Textarea } from "@/components/ui/textarea";
+import { PromptEditor, type PromptEditorHandle } from "@/components/chat/PromptEditor";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
 import { EffortMeter } from "@/components/chat/EffortMeter";
 import { cn, formatSize } from "@/lib/utils";
+import { projectPathName, referenceAtCursor, type ProjectPathResults } from "@/lib/project-references";
+import { useIconPack } from "@/lib/icon-packs";
 import { pickChatAttachments, readChatAttachment, releaseChatAttachments, type SelectedAttachment } from "@/lib/backend/attachments";
 
 export interface PromptSubOption {
@@ -155,12 +157,15 @@ interface AIPromptProps {
   responding?: boolean;
   initialText?: string;
   onTextChange?: (text: string) => void;
+  findProjectReferences?: (query: string, limit: number) => Promise<ProjectPathResults>;
   /** Optional external draft injected into the textarea (e.g. when reverting a message). */
   draft?: { text: string; key: number } | null;
   /** Current effort, controlled by the chat when provided. */
   effortValue?: string | null;
   onEffortChange?: (effort: string | null) => void;
   className?: string;
+  footerTools?: ReactNode;
+  onQueue?: (text: string, effort: string | null) => boolean;
 }
 
 const DEFAULT_COMMANDS: PromptCommand[] = [
@@ -388,9 +393,11 @@ function MatchedLabel({ label, query }: { label: string; query: string }) {
 
 function CommandMenuHeader({
   activeSubCommand,
+  title,
   onBack,
 }: {
   activeSubCommand: PromptCommand | PromptSubOption | null;
+  title: string;
   onBack: () => void;
 }) {
   return (
@@ -408,7 +415,7 @@ function CommandMenuHeader({
           </button>
         ) : (
           <span className="whitespace-nowrap text-[11px] font-medium text-muted-foreground">
-            Commands
+            {title}
           </span>
         )}
       </span>
@@ -440,6 +447,8 @@ function CommandMenu({
   activeSubCommand,
   query,
   activeIndex,
+  label,
+  status,
   shouldReduceMotion,
   onHover,
   onSelect,
@@ -450,6 +459,8 @@ function CommandMenu({
   activeSubCommand: PromptCommand | PromptSubOption | null;
   query: string | null;
   activeIndex: number;
+  label: string;
+  status?: string;
   shouldReduceMotion: boolean | null;
   onHover: (index: number) => void;
   onSelect: (command: PromptCommand) => void;
@@ -487,7 +498,7 @@ function CommandMenu({
       <div className="px-1 pb-1.5">
         {/* The highlight follows the keyboard instantly, without a transition. */}
         <div
-          aria-label={activeSubCommand ? activeSubCommand.label : "Commands"}
+          aria-label={activeSubCommand?.label ?? label}
           className="max-h-[202px] flex flex-col gap-0.5 overflow-y-auto overscroll-contain"
           id={id}
           ref={listRef}
@@ -557,7 +568,7 @@ function CommandMenu({
                   <span className="flex size-5 shrink-0 items-center justify-center text-primary [&_svg]:size-3.5">
                     {command.icon ?? <Slash />}
                   </span>
-                  <span className="shrink-0 text-xs text-foreground">
+                  <span className="min-w-0 truncate text-xs text-foreground" title={command.label}>
                     <MatchedLabel label={command.label} query={query ?? ""} />
                   </span>
                   {command.description && (
@@ -574,6 +585,7 @@ function CommandMenu({
                 </div>
               ))}
         </div>
+        {status && <p role="status" className="px-2 py-1 text-xs text-muted-foreground">{status}</p>}
       </div>
     </motion.div>
   );
@@ -903,11 +915,16 @@ export default function AI_Prompt({
   responding: respondingProp,
   initialText = "",
   onTextChange,
+  findProjectReferences,
   draft,
   effortValue,
   onEffortChange,
   className,
+  footerTools,
+  onQueue,
 }: AIPromptProps) {
+  const { pack } = useIconPack();
+  const FolderIcon = pack.icons.folder;
   const [value, setValue] = useState(initialText);
   const updateText = useCallback((text: string) => {
     setValue(text);
@@ -918,6 +935,38 @@ export default function AI_Prompt({
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const menuId = useId();
+  const [caret, setCaret] = useState(initialText.length);
+  const [referenceDismissed, setReferenceDismissed] = useState(true);
+  const dismissedReferenceStart = useRef<number | null>(null);
+  const [referencePage, setReferencePage] = useState<{ query: string; limit: number }>();
+  const [referenceResult, setReferenceResult] = useState<{
+    query: string;
+    lookup: NonNullable<AIPromptProps["findProjectReferences"]>;
+    result: ProjectPathResults | null;
+    error: boolean;
+  } | null>(null);
+  const reference = findProjectReferences && !referenceDismissed ? referenceAtCursor(value, caret) : null;
+  const referenceQuery = reference?.query;
+  const referenceLimit = referencePage && referencePage.query === referenceQuery ? referencePage.limit : 24;
+  const currentReferences = referenceResult?.query === referenceQuery &&
+    referenceResult?.lookup === findProjectReferences ? referenceResult : null;
+  const referenceMatches = currentReferences?.result?.items ?? [];
+  useEffect(() => {
+    if (referenceQuery === undefined || !findProjectReferences) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const search = () => {
+      void findProjectReferences(referenceQuery, referenceLimit).then((result) => {
+        if (!active) return;
+        setReferenceResult({ query: referenceQuery, lookup: findProjectReferences, result, error: false });
+        timer = setTimeout(search, result.indexing ? 300 : 2_000);
+      }).catch(() => {
+        if (active) setReferenceResult({ query: referenceQuery, lookup: findProjectReferences, result: null, error: true });
+      });
+    };
+    timer = setTimeout(search, 80);
+    return () => { active = false; clearTimeout(timer); };
+  }, [referenceQuery, referenceLimit, findProjectReferences]);
   const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -934,10 +983,7 @@ export default function AI_Prompt({
   const lastDraftKeyRef = useRef<number | null>(null);
   // The last message sent, for ↑ in an empty prompt (as in a terminal).
   const lastSentRef = useRef("");
-  const { textareaRef, adjustHeight } = useAutoResizeTextarea({
-    minHeight: 56,
-    maxHeight: 280,
-  });
+  const editorRef = useRef<PromptEditorHandle>(null);
   // A default that is not in `models` would show a model the menu can't pick.
   const [preferredModel, setSelectedModel] = useState(() =>
     models.some((m) => m.name === defaultModel)
@@ -982,7 +1028,6 @@ export default function AI_Prompt({
   const availableCommands = effortCommand
     ? [...commands.filter((item) => item.id !== "effort"), effortCommand]
     : commands;
-  const textareaId = useId();
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -1001,13 +1046,9 @@ export default function AI_Prompt({
     setCommand(null);
     setActiveMenuPath([]);
     setMenuDismissed(true);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      adjustHeight();
-      el?.focus();
-      el?.setSelectionRange(draft.text.length, draft.text.length);
-    });
-  }, [draft, adjustHeight, textareaRef, updateText]);
+    setReferenceDismissed(true);
+    requestAnimationFrame(() => editorRef.current?.focusEnd());
+  }, [draft, updateText]);
 
   const pickModel = (next: PromptModel) => {
     commitEffort(carryEffort(currentModel, next, effort));
@@ -1095,7 +1136,7 @@ export default function AI_Prompt({
     const sourceId = attachments.find((attachment) => attachment.id === id)?.sourceId;
     if (sourceId) void releaseChatAttachments([sourceId]).catch((error: unknown) => onAttachmentError?.(error));
     setAttachments((current) => current.filter((a) => a.id !== id));
-    textareaRef.current?.focus();
+    editorRef.current?.focus();
   };
 
   // "/" at the very start opens the menu only when slashMenu is enabled.
@@ -1103,21 +1144,38 @@ export default function AI_Prompt({
     slashMenu && !command && value.startsWith("/") && !WHITESPACE.test(value)
       ? value.slice(1).toLowerCase()
       : null;
-  const activeSubCommand = activeMenuPath.length
+  const activeSubCommand = !reference && activeMenuPath.length
     ? findPromptItem(availableCommands, activeMenuPath[activeMenuPath.length - 1]!)
     : null;
-  const matches =
-    slashQuery === null
+  const matches: PromptCommand[] = reference
+    ? [...referenceMatches.map((item) => ({
+        id: encodeURIComponent(item.path),
+        label: projectPathName(item.path),
+        description: item.path.includes("/") ? item.path.split("/").slice(0, -1).join(" › ") : undefined,
+        icon: item.directory ? <FolderIcon /> : <FileText />,
+      })), ...(currentReferences?.result?.hasMore ? [{ id: "@more-project-files", label: "Show more results", icon: <Plus /> }] : [])]
+    : slashQuery === null
       ? []
     : availableCommands.filter((c) => c.label.toLowerCase().includes(slashQuery));
   const subOptions = activeSubCommand?.subOptions ?? [];
   const menuItemCount = activeSubCommand ? subOptions.length : matches.length;
-  const menuOpen =
-    (activeSubCommand !== null ? subOptions.length > 0 : matches.length > 0) &&
-    !menuDismissed;
+  const menuOpen = Boolean(reference) ||
+    (!menuDismissed && (activeSubCommand ? subOptions.length > 0 : matches.length > 0));
   const activeIndex = Math.max(0, Math.min(menuIndex, menuItemCount - 1));
 
   const pickCommand = (picked: PromptCommand) => {
+    if (reference) {
+      if (picked.id === "@more-project-files") {
+        setReferencePage({ query: reference.query, limit: referenceLimit + 24 });
+        return;
+      }
+      const path = referenceMatches.find((item) => item.path === decodeURIComponent(picked.id));
+      if (path) {
+        editorRef.current?.insertReference(reference.start, reference.end, path);
+        setReferenceDismissed(true);
+      }
+      return;
+    }
     if (picked.subOptions?.length) {
       setActiveMenuPath([picked.id]);
       setMenuDismissed(false);
@@ -1127,15 +1185,14 @@ export default function AI_Prompt({
           picked.subOptions.findIndex((o) => o.active)
         )
       );
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
       return;
     }
     setCommand(picked);
     setActiveMenuPath([]);
     updateText("");
     setMenuIndex(0);
-    adjustHeight(true);
-    textareaRef.current?.focus();
+    editorRef.current?.focus();
   };
 
   const pickSubOption = async (option: PromptSubOption) => {
@@ -1146,19 +1203,18 @@ export default function AI_Prompt({
       setMenuIndex(
         Math.max(0, option.subOptions.findIndex((child) => child.active)),
       );
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
       return;
     }
     if (option.toggle) {
-      textareaRef.current?.focus();
+      editorRef.current?.focus();
       return;
     }
     setActiveMenuPath([]);
     updateText("");
     setMenuIndex(0);
     setMenuDismissed(false);
-    adjustHeight(true);
-    textareaRef.current?.focus();
+    editorRef.current?.focus();
   };
 
   // A dropped screenshot with no text is still a message.
@@ -1168,8 +1224,13 @@ export default function AI_Prompt({
       command?.allowEmptySubmit === true) &&
     !responding &&
     !addingAttachments;
+  const canQueue = Boolean(onQueue && responding && value.trim() && !attachments.length && !command && !addingAttachments);
 
   const submit = async () => {
+    if (canQueue && onQueue?.(value.trim(), effort ?? null)) {
+      updateText("");
+      return;
+    }
     if (!canSend) {
       return;
     }
@@ -1184,7 +1245,6 @@ export default function AI_Prompt({
     setAttachments([]);
     setCommand(null);
     setActiveMenuPath([]);
-    adjustHeight(true);
     setInternalResponding(true);
     try {
       const result = await (onSubmit
@@ -1200,7 +1260,6 @@ export default function AI_Prompt({
         updateText(value);
         setAttachments(sentAttachments);
         setCommand(sentCommand);
-        adjustHeight();
       } else {
         const ids = sentAttachments.flatMap((attachment) => attachment.sourceId ? [attachment.sourceId] : []);
         if (ids.length) void releaseChatAttachments(ids).catch((error: unknown) => onAttachmentError?.(error));
@@ -1220,17 +1279,17 @@ export default function AI_Prompt({
     preparingAttachmentsRef.current = false;
     setInternalResponding(false);
     onStop?.();
-    textareaRef.current?.focus();
+    editorRef.current?.focus();
   };
 
-  const handleMenuKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleMenuKey = (e: KeyboardEvent) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (step && menuItemCount > 0) {
       e.preventDefault();
       setMenuIndex((activeIndex + step + menuItemCount) % menuItemCount);
       return true;
     }
-    if (e.key === "Enter" || e.key === "Tab") {
+    if (menuItemCount && (e.key === "Enter" || e.key === "Tab")) {
       e.preventDefault();
       if (activeSubCommand) {
         const chosen = subOptions[activeIndex];
@@ -1243,7 +1302,10 @@ export default function AI_Prompt({
     }
     if (e.key === "Escape") {
       e.preventDefault();
-      if (activeSubCommand) {
+      if (reference) {
+        dismissedReferenceStart.current = reference.start;
+        setReferenceDismissed(true);
+      } else if (activeSubCommand) {
         setActiveMenuPath((path) => path.slice(0, -1));
         setMenuIndex(0);
       } else {
@@ -1257,15 +1319,10 @@ export default function AI_Prompt({
   // ↑ in an empty prompt brings the last message back to edit.
   const recallLast = () => {
     updateText(lastSentRef.current);
-    // After React writes the value: grow to fit, caret at the end.
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      adjustHeight();
-      el?.setSelectionRange(el.value.length, el.value.length);
-    });
+    requestAnimationFrame(() => editorRef.current?.focusEnd());
   };
 
-  const handleEmptyKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleEmptyKey = (e: KeyboardEvent) => {
     if (e.key === "ArrowUp" && lastSentRef.current) {
       e.preventDefault();
       recallLast();
@@ -1280,12 +1337,12 @@ export default function AI_Prompt({
     return false;
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleKeyDown = (e: KeyboardEvent) => {
     // Enter during IME composition confirms the candidate; it must not submit.
-    if (e.nativeEvent.isComposing) {
+    if (e.isComposing) {
       return;
     }
-    if (menuOpen && handleMenuKey(e)) {
+    if (menuOpen && !(reference && e.key === "Enter" && e.shiftKey) && handleMenuKey(e)) {
       return;
     }
     if (value === "" && handleEmptyKey(e)) {
@@ -1340,10 +1397,11 @@ export default function AI_Prompt({
             {menuOpen && (
               <CommandMenuHeader
                 activeSubCommand={activeSubCommand}
+                title={reference ? "Project files" : "Commands"}
                 onBack={() => {
                   setActiveMenuPath((path) => path.slice(0, -1));
                   setMenuIndex(0);
-                  textareaRef.current?.focus();
+                  editorRef.current?.focus();
                 }}
               />
             )}
@@ -1360,7 +1418,7 @@ export default function AI_Prompt({
               if (promoted) {
                 pickModel(promoted);
               }
-              textareaRef.current?.focus();
+              editorRef.current?.focus();
             }}
             text={headerText}
           />
@@ -1372,10 +1430,17 @@ export default function AI_Prompt({
               activeSubCommand={activeSubCommand}
               commands={matches}
               id={menuId}
+              label={reference ? "Project references" : "Commands"}
+              status={reference
+                ? !currentReferences ? "Finding project files…" : currentReferences.error
+                  ? "Could not load project files." : currentReferences.result?.indexing ? "Indexing workspace…"
+                    : currentReferences.result?.partial ? "Some workspace paths could not be read."
+                      : !matches.length ? "No matching paths." : undefined
+                : undefined}
               onHover={setMenuIndex}
               onSelect={pickCommand}
               onSelectSubOption={pickSubOption}
-              query={slashQuery}
+              query={referenceQuery ?? slashQuery}
               shouldReduceMotion={shouldReduceMotion}
             />
           )}
@@ -1411,7 +1476,7 @@ export default function AI_Prompt({
                         key={`command-${command.id}`}
                         onRemove={() => {
                           setCommand(null);
-                          textareaRef.current?.focus();
+                          editorRef.current?.focus();
                         }}
                       />
                     )}
@@ -1432,47 +1497,34 @@ export default function AI_Prompt({
               </motion.div>
             )}
           </AnimatePresence>
-          <label className="sr-only" htmlFor={textareaId}>
-            Message
-          </label>
-          <Textarea
-            aria-activedescendant={
-              menuOpen
-                ? `${menuId}-${
-                    activeSubCommand
-                      ? subOptions[activeIndex]?.id
-                      : matches[activeIndex]?.id
-                  }`
+          <PromptEditor
+            activeOption={
+              menuOpen && menuItemCount
+                ? `${menuId}-${(activeSubCommand ? subOptions : matches)[activeIndex]?.id}`
                 : undefined
             }
-            aria-autocomplete="list"
-            // No aria-expanded: a textbox does not support it. The menu is
-            // announced through aria-controls and the active option.
-            aria-controls={menuOpen ? menuId : undefined}
-            // shadow-none and md:text-[15px] beat the shadow-xs and
-            // md:text-sm of the current shadcn Textarea. Touch screens get 16px so
-            // iOS does not zoom into the field on focus.
-            className="min-h-[56px] w-full resize-none rounded-none border-none bg-transparent px-4 pt-3.5 pb-1 text-[15px] text-foreground leading-relaxed caret-primary shadow-none placeholder:text-muted-foreground/60 focus-visible:ring-0 focus-visible:ring-offset-0 md:text-[15px] dark:bg-transparent [@media(pointer:coarse)]:text-base"
-            id={textareaId}
+            controls={menuOpen ? menuId : undefined}
             onBlur={() => {
               setMenuDismissed(true);
               setActiveMenuPath([]);
+              setReferenceDismissed(true);
             }}
-            onChange={(e) => {
-              updateText(e.target.value);
+            onChange={(text, nextCaret) => {
+              updateText(text);
               setActiveMenuPath([]);
               setMenuDismissed(false);
               setMenuIndex(0);
-              adjustHeight();
+              setCaret(nextCaret);
+              const nextReference = findProjectReferences ? referenceAtCursor(text, nextCaret) : null;
+              if (!nextReference || nextReference.start !== dismissedReferenceStart.current) {
+                dismissedReferenceStart.current = null;
+                setReferenceDismissed(false);
+              }
             }}
             onFocus={() => setMenuDismissed(false)}
             onKeyDown={handleKeyDown}
-            onPaste={(e) => {
-              if (e.clipboardData.files.length > 0) {
-                e.preventDefault();
-                addFiles(e.clipboardData.files);
-              }
-            }}
+            onCaret={setCaret}
+            onPasteFiles={addFiles}
             placeholder={
               internalResponding && !respondingProp && preparingAttachmentsRef.current
                 ? "Preparing attachments… Esc to stop"
@@ -1480,7 +1532,7 @@ export default function AI_Prompt({
                   ? "Replying… Esc to stop, or keep typing"
                   : placeholder
             }
-            ref={textareaRef}
+            ref={editorRef}
             value={value}
           />
 
@@ -1540,6 +1592,12 @@ export default function AI_Prompt({
               />
             )}
             <div className="flex-1" />
+            {footerTools}
+            {canQueue && <button type="button" aria-label="Queue message" title="Queue message"
+              onClick={() => void submit()}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground">
+              <ListPlus className="size-4" />
+            </button>}
             <SendButton
               canSend={canSend}
               onSend={submit}

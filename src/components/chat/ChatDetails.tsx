@@ -125,7 +125,7 @@ function ChangeDiff({
     void Promise.all(
       kinds.map(async (kind) => ({
         kind,
-        diff: await gitDiff(workspaceId, kind, change.path),
+        diff: await gitDiff(workspaceId, kind, change.path, change.originalPath),
       })),
     )
       .then((next) => {

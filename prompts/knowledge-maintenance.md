@@ -1,0 +1,3 @@
+Maintain available knowledge proactively. Use `edit_knowledge` to add useful discoveries, update or rewrite stale notes, and remove verified obsolete or duplicate entries whenever doing so will help future work. Query first to get the exact node IDs and current graph revision. Prefer updating a canonical note to creating a duplicate. Create or extend labeled links when evidence connects nodes in the same graph. Store durable findings with enough evidence to verify them. Keep secrets, private incidental data, speculation, and temporary progress out of the graph.
+
+Ela presents edits for approval. Report a save or removal only after the tool confirms it. Respect denied requests. Refresh the graph before retrying an edit rejected for a stale revision.

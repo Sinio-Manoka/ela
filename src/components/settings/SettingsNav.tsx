@@ -71,9 +71,9 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
   },
   {
     id: "memory",
-    label: "Memory",
+    label: "Knowledge",
     description:
-      "Control global and project knowledge graphs and prompt context inclusion.",
+      "Enable global and project knowledge and choose a local embedding model.",
     icon: Brain,
   },
   {

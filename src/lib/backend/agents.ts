@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { ProjectReference } from "@/lib/project-references";
 import type { TerminalEvent } from "./terminal";
 
 export type AgentRuntime = "codex" | "claude" | "antigravity" | "copilot" | "openCode";
@@ -61,6 +62,8 @@ export interface ApprovalRecord {
 
 export type MessageTraceEntry =
   | { type: "text"; text: string }
+  | { type: "contextCompaction" }
+  | ContextUsage
   | { type: "approval"; record: ApprovalRecord }
   | { type: "plan"; steps: { label: string; status: "done" | "running" | "pending" }[] }
   | { type: "pendingApproval"; id: string; target: string }
@@ -71,6 +74,8 @@ export type MessageTraceEntry =
       running: string;
       done: string;
       detail?: string;
+      result?: string;
+      durationMs?: number;
       state:
         | "input-streaming"
         | "input-available"
@@ -80,6 +85,15 @@ export type MessageTraceEntry =
         | "output-error"
         | "output-denied";
     };
+
+export interface ContextUsage {
+  type: "contextUsage";
+  used: number | null;
+  limit: number | null;
+  runtime: AgentRuntime;
+  model: string | null;
+  provider: string | null;
+}
 
 export interface Message {
   turnId: string;
@@ -95,6 +109,7 @@ export interface MessageAttachment {
   name: string;
   mimeType: string;
   size: number;
+  projectReference?: ProjectReference;
 }
 
 export interface SessionSearchResults {
@@ -119,7 +134,7 @@ export interface AgentPrompt {
 }
 
 export type AgentPromptAttachment =
-  | { type: "text"; name: string; content: string }
+  | { type: "text"; name: string; content: string; projectReference?: ProjectReference }
   | {
       type: "pdf";
       name: string;
@@ -239,6 +254,10 @@ export function sendAgentPrompt(id: string, prompt: AgentPrompt, onEvent: (event
 
 export function cancelAgentTurn(id: string) {
   return invoke<void>("cancel_agent_turn", { id });
+}
+
+export function compactAgentContext(id: string) {
+  return invoke<TurnStatus>("compact_agent_context", { id });
 }
 
 export interface RevertResult {

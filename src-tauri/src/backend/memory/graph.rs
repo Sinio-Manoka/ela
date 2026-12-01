@@ -38,7 +38,7 @@ pub(in crate::backend) struct Edge {
     pub relation: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(in crate::backend) enum Edit {
     UpsertNode { node: Node },

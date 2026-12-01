@@ -4,6 +4,7 @@ import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { Check, Copy, ExternalLink, FileText } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { AICitationChip } from "@/components/kokonutui/ai-citations";
 
 import {
   Tooltip,
@@ -251,9 +252,15 @@ export function MarkdownMessage({
         return <span>{children}</span>;
       }
       if (/^ela-knowledge:/i.test(href)) {
-        return <button type="button" className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-border bg-secondary/70 px-1.5 py-0.5 text-xs font-medium text-foreground hover:bg-accent"
-          onClick={() => void showSource(href)}><FileText aria-hidden="true" className="size-3" />{children}</button>;
+        return <AICitationChip source={{ id: href, url: href, title: extractText(children).trim(), site: "Knowledge" }}
+          onOpen={() => void showSource(href)} />;
       }
+      if (HTTP_URL.test(href)) return <AICitationChip
+        source={{ id: href, url: href, title: extractText(children).trim() }}
+        onOpen={() => {
+          if (isTauri()) void openUrl(href).catch(() => undefined);
+          else window.open(href, "_blank", "noopener,noreferrer");
+        }} />;
       if (isLocalFileHref(href)) {
         const resolved = normalizeLocalPath(href, workspaceRoot);
         const labelText = extractText(children).trim();
@@ -291,12 +298,6 @@ export function MarkdownMessage({
         <a
           className="inline-flex items-center gap-0.5 text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-primary"
           href={href}
-          onClick={(e) => {
-            if (isTauri() && HTTP_URL.test(href)) {
-              e.preventDefault();
-              void openUrl(href);
-            }
-          }}
           rel="noopener noreferrer"
           target="_blank"
         >

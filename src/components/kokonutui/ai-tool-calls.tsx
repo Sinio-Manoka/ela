@@ -22,6 +22,7 @@ import {
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
+import AICodeRun from "@/components/kokonutui/ai-code-run";
 
 /**
  * The states an AI SDK tool part goes through, so `part.state` can be passed
@@ -59,6 +60,8 @@ export interface ToolCallItem {
   error?: string;
   /** Demo only: how long the call takes, in ms. */
   duration?: number;
+  codeRun?: boolean;
+  runDurationMs?: number;
   icon?: ReactNode;
 }
 
@@ -75,6 +78,7 @@ export interface AIToolCallsProps {
   trace?: ToolTraceItem[];
   /** Keep completed calls expanded while the surrounding assistant turn is still active. */
   keepOpen?: boolean;
+  turnHistory?: { durationMs: number | null };
   /** The reply under the calls, shown once every call has ended. */
   answer?: ReactNode;
   className?: string;
@@ -323,6 +327,7 @@ export default function AIToolCalls({
   calls: callsProp,
   trace,
   keepOpen = false,
+  turnHistory,
   answer,
   className,
 }: AIToolCallsProps) {
@@ -354,12 +359,12 @@ export default function AIToolCalls({
             aria-controls={listId}
             aria-expanded={open}
             className="group flex h-7 items-center gap-2 rounded-md text-[13px] outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
-            disabled={!finished || keepOpen}
+            disabled={!finished || keepOpen || (Boolean(turnHistory) && calls.length === 0)}
             onClick={() => setOpen((o) => !o)}
             type="button"
           >
             <AnimatePresence initial={false} mode="popLayout">
-              {finished ? (
+              {finished && !turnHistory ? (
                 <motion.span
                   animate={{ opacity: 1 }}
                   className="flex items-center"
@@ -369,7 +374,7 @@ export default function AIToolCalls({
                 >
                   <IconStack calls={calls} still={doneAtMount} />
                 </motion.span>
-              ) : (
+              ) : !finished && (
                 <motion.span
                   className="flex size-5 items-center justify-center"
                   exit={{ opacity: 0 }}
@@ -393,15 +398,15 @@ export default function AIToolCalls({
                 key={finished ? "used" : "working"}
                 transition={{ duration: 0.2, ease: EASE_OUT }}
               >
-                {finished ? summary : "Working"}
+                {turnHistory ? "History" : finished ? summary : "Working"}
               </motion.span>
             </AnimatePresence>
-            {total === undefined ? null : (
+            {(turnHistory ? turnHistory.durationMs : total) != null && (
               <span className="font-mono text-[11.5px] text-muted-foreground/75 tabular-nums">
-                {seconds(total)}
+                {seconds((turnHistory ? turnHistory.durationMs : total) ?? 0)}
               </span>
             )}
-            {finished && (
+            {finished && calls.length > 0 && (
               <ChevronRight
                 aria-hidden="true"
                 className={cn(
@@ -528,6 +533,12 @@ function CallRow({ call, elapsed }: { call: ToolCallItem; elapsed?: number }) {
   const running = !ended(call.state);
   const error = failed(call.state);
   const label = running ? runningLabel(call) : (call.done ?? runningLabel(call));
+  if (call.codeRun && call.detail && call.state !== "output-denied") {
+    return <li className="list-none py-1">
+      <AICodeRun className="max-w-3xl" filename="Command" language="shell" code={call.detail} stdout={typeof call.result === "string" ? call.result : undefined}
+        status={running ? "running" : error ? "error" : "done"} duration={call.runDurationMs === undefined ? undefined : call.runDurationMs / 1000} />
+    </li>;
+  }
   let trailing: ReactNode = call.result;
   if (running) {
     trailing = elapsed === undefined ? null : seconds(elapsed);

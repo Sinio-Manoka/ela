@@ -29,6 +29,9 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         rename_workspace,
         archive_workspace,
         get_memory_graph,
+        get_knowledge_settings,
+        set_knowledge_settings,
+        install_knowledge_model,
         view_memory_graphs,
         search_memory_graph,
         query_memory_graph,
@@ -63,6 +66,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         local::search_sessions,
         local::search_standalone_sessions,
         ide::send_agent_prompt,
+        ide::compact_agent_context,
         attachments::pick_chat_attachments,
         attachments::read_chat_attachment,
         attachments::release_chat_attachments,
@@ -72,14 +76,19 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
         ide::list_workspace_files,
         ide::search_workspace,
         ide::read_workspace_file,
+        ide::project_reference_paths,
+        ide::project_reference_context,
         ide::write_workspace_file,
         ide::start_workspace_watch,
         ide::stop_workspace_watch,
         ide::git_status,
         ide::git_summary,
         ide::git_diff,
+        ide::git_file_context,
         local::git_set_staged,
         local::git_commit,
+        local::git_push_target,
+        local::git_push,
         local::git_branches,
         local::git_edit_branch,
         local::git_worktrees,
@@ -197,6 +206,52 @@ async fn get_memory_graph(backend: State<'_, Backend>, scope: Scope) -> Result<G
     run(backend, move |backend| memory::get(&backend.store, scope)).await
 }
 
+#[derive(serde::Serialize)]
+struct KnowledgeSettingsView {
+    settings: memory::Settings,
+    models: Vec<memory::models::ModelInfo>,
+}
+
+#[tauri::command]
+async fn get_knowledge_settings(backend: State<'_, Backend>) -> Result<KnowledgeSettingsView> {
+    run(backend, |backend| {
+        Ok(KnowledgeSettingsView {
+            settings: memory::settings(&backend.store)?,
+            models: memory::models::list(&backend.store),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_knowledge_settings(
+    backend: State<'_, Backend>,
+    settings: memory::Settings,
+) -> Result<memory::Settings> {
+    run(backend, move |backend| {
+        let previous = memory::settings(&backend.store)?;
+        let settings = memory::set_settings(&backend.store, settings)?;
+        if previous.model != settings.model
+            || previous.global != settings.global
+            || previous.project != settings.project
+            || !settings.enabled
+            || (!settings.global && !settings.project)
+        {
+            backend.knowledge_search.clear();
+        }
+        Ok(settings)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn install_knowledge_model(
+    backend: State<'_, Backend>,
+    id: memory::models::ModelId,
+) -> Result<()> {
+    memory::models::install(&backend.store, id).await
+}
+
 #[tauri::command]
 async fn view_memory_graphs(
     backend: State<'_, Backend>,
@@ -227,7 +282,9 @@ async fn query_memory_graph(
     query: String,
 ) -> Result<memory::Answer> {
     run(backend, move |backend| {
-        backend.knowledge_search.query(&backend.store, scope, &query)
+        backend
+            .knowledge_search
+            .query(&backend.store, scope, &query)
     })
     .await
 }

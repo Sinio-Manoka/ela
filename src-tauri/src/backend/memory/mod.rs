@@ -1,4 +1,5 @@
 mod graph;
+pub(super) mod models;
 mod retrieval;
 mod semantic;
 #[cfg(test)]
@@ -14,10 +15,54 @@ use super::{
     store::Store,
 };
 
-#[cfg(test)]
-pub(super) use graph::{Edge, Node, NodeKind};
-pub(super) use graph::{Edit, Graph};
-pub(super) use semantic::{Answer, Search};
+pub(super) use graph::{Edge, Edit, Graph, Node, NodeKind};
+pub(super) use semantic::{Answer, ModelSession, Search};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Settings {
+    pub enabled: bool,
+    pub global: bool,
+    pub project: bool,
+    pub model: models::ModelId,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            global: true,
+            project: true,
+            model: models::ModelId::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn allows(self, scope: Scope) -> bool {
+        self.enabled
+            && match scope {
+                Scope::Global => self.global,
+                Scope::Workspace { .. } => self.project,
+            }
+    }
+}
+
+pub(super) fn settings(store: &Store) -> Result<Settings> {
+    store.read(|data| Ok(data.knowledge_settings))
+}
+
+pub(super) fn set_settings(store: &Store, settings: Settings) -> Result<Settings> {
+    store.update(|data| {
+        if settings.model != data.knowledge_settings.model && !settings.model.installed(store) {
+            return Err(Error::Unavailable(
+                "Install this embedding model before selecting it.".into(),
+            ));
+        }
+        data.knowledge_settings = settings;
+        Ok(settings)
+    })
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(
@@ -68,6 +113,11 @@ impl MemoryState {
 pub(super) fn view(store: &Store, workspace_id: Option<Uuid>) -> Result<Graphs> {
     store.read(|data| {
         let project = workspace_id
+            .filter(|workspace_id| {
+                data.knowledge_settings.allows(Scope::Workspace {
+                    workspace_id: *workspace_id,
+                })
+            })
             .map(|workspace_id| {
                 data.workspaces.get(workspace_id)?;
                 let graph = data
@@ -82,7 +132,11 @@ pub(super) fn view(store: &Store, workspace_id: Option<Uuid>) -> Result<Graphs> 
             })
             .transpose()?;
         Ok(Graphs {
-            global: data.memories.global.clone(),
+            global: if data.knowledge_settings.allows(Scope::Global) {
+                data.memories.global.clone()
+            } else {
+                Graph::default()
+            },
             project,
         })
     })
@@ -124,6 +178,11 @@ pub(super) fn apply(
 }
 
 fn authorize_scope(data: &super::store::Data, scope: Scope) -> Result<()> {
+    if !data.knowledge_settings.allows(scope) {
+        return Err(Error::Unavailable(
+            "This knowledge scope is disabled in Settings.".into(),
+        ));
+    }
     if let Scope::Workspace { workspace_id } = scope {
         data.workspaces.get(workspace_id)?;
     }
@@ -146,6 +205,9 @@ pub(super) fn prompt_graphs(
     include_project: bool,
 ) -> Result<PromptGraphs> {
     store.read(|data| {
+        let include_global = include_global && data.knowledge_settings.allows(Scope::Global);
+        let include_project =
+            include_project && data.knowledge_settings.enabled && data.knowledge_settings.project;
         if include_project && workspace_id.is_none() {
             return Err(Error::InvalidInput(
                 "Project memory requires a selected workspace.",

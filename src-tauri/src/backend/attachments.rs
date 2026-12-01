@@ -324,6 +324,7 @@ mod tests {
                     mime_type: "application/pdf".into(),
                     size: 14,
                     source_path: None,
+                    project_reference: None,
                 }],
                 trace: Vec::new(),
             })

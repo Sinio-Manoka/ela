@@ -57,7 +57,8 @@ function prompt(message) {
   if (scenario === "memory-no-system") {
     assert.equal(systemInstructions, undefined);
     assert.match(entries[0].text, /Ela instructions/);
-    assert.match(entries[0].text, /ela-memory-proposal/);
+    assert.match(entries[0].text, /query_knowledge/);
+    assert.match(entries[0].text, /edit_knowledge/);
     assert.match(entries[0].text, /Memory scopes enabled for this turn: global and workspace/);
     assert.match(entries[0].text, /Current turn:\nRelevant saved memory/);
   } else {
@@ -152,6 +153,27 @@ function prompt(message) {
     return;
   }
   text(" reply");
+  if (scenario === "turn-telemetry") {
+    if (codex) {
+      emit("thread/tokenUsage/updated", { tokenUsage: {
+        last: { totalTokens: 1200 }, total: { totalTokens: 8600 }, modelContextWindow: 128000,
+      } });
+      emit("item/completed", { item: {
+        id: "fixture-command", type: "commandExecution", command: "fixture check",
+        status: "completed", aggregatedOutput: "fixture output", durationMs: 125,
+      } });
+      emit("item/started", { item: {
+        id: "streamed-command", type: "commandExecution", command: "fixture check",
+        status: "inProgress",
+      } });
+      emit("item/commandExecution/outputDelta", { itemId: "streamed-command", delta: "streamed output" });
+      emit("item/completed", { item: {
+        id: "streamed-command", type: "commandExecution", status: "completed",
+      } });
+    } else {
+      emit("session/update", { update: { sessionUpdate: "usage_update", used: 1200, size: 128000 } });
+    }
+  }
   if (scenario === "completed-message") {
     emit("item/completed", { item: { id: "streamed-message", type: "agentMessage", text: "first reply" } });
     emit("item/completed", { item: { id: "final-message", type: "agentMessage", text: "\nFinal answer." } });
@@ -229,6 +251,16 @@ io.on("line", (line) => {
         model: message.params.model,
       });
       break;
+    case "thread/compact/start":
+      assert.equal(scenario, "compact");
+      assert.equal(message.params.threadId, session);
+      assert.equal(resumed, true);
+      reply(message.id, {});
+      emit("turn/started", { turn: { id: turnId } });
+      emit("item/completed", { item: { id: "compact", type: "contextCompaction" } });
+      emit("thread/tokenUsage/updated", { tokenUsage: { last: { totalTokens: 700 }, modelContextWindow: 128000 } });
+      finish(false);
+      break;
     case "session/resume":
     case "session/load":
       checkMcp(message.params);
@@ -242,6 +274,11 @@ io.on("line", (line) => {
       if (scenario !== "memory-no-system") assert.equal(typeof systemInstructions, "string");
       resumed = true;
       text("replayed old message");
+      if (scenario.startsWith("compact")) {
+        emit("session/update", { update: { sessionUpdate: "available_commands_update",
+          availableCommands: scenario === "compact-unsupported" ? [] : [{ name: "compact" }],
+        } });
+      }
       reply(message.id, {});
       break;
     case "session/new":
@@ -285,6 +322,16 @@ io.on("line", (line) => {
       break;
     case "turn/start":
     case "session/prompt":
+      if (!codex && scenario.startsWith("compact")) {
+        assert.notEqual(scenario, "compact-unsupported");
+        assert.deepEqual(message.params.prompt, [{ type: "text", text: "/compact" }]);
+        if (scenario === "compact") {
+          emit("session/update", { update: { sessionUpdate: "compaction_update", compactionId: "compact", status: "completed" } });
+          emit("session/update", { update: { sessionUpdate: "usage_update", used: 700, size: 128000 } });
+        }
+        reply(message.id, { stopReason: "end_turn" });
+        break;
+      }
       prompt(message);
       break;
     case "turn/interrupt":

@@ -28,6 +28,7 @@ import {
   useState,
 } from "react";
 import { cn } from "@/lib/utils";
+import { KnowledgeApprovalPreview, type KnowledgeEditPreview } from "@/components/knowledge/KnowledgeApprovalPreview";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /**
@@ -52,6 +53,7 @@ export interface ToolCall {
   input: string | Record<string, string | number | boolean>;
   /** Short command preview for the compact dialog. */
   preview?: string;
+  knowledgeEdit?: KnowledgeEditPreview;
   /** Why the agent wants this, shown under the input. */
   reason?: string;
   /** Destructive calls need a press and hold, and are never auto-approved. */
@@ -486,7 +488,9 @@ function ApprovalCard({
           </span>
         )}
       </header>
-      {compact ? <CompactToolInput call={call} /> : <ToolInput input={call.input} />}
+      {call.knowledgeEdit ? (
+        <KnowledgeApprovalPreview preview={call.knowledgeEdit} />
+      ) : compact ? <CompactToolInput call={call} /> : <ToolInput input={call.input} />}
       {call.reason && (
         <p className="mt-2 break-words text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
           {call.reason}

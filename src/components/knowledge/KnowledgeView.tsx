@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowUpRight, Brain, LoaderCircle, Pencil, Search, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Brain, LoaderCircle, Pencil, Search, Trash2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -22,6 +22,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -70,6 +71,7 @@ export function KnowledgeView({
   const [queryOpen, setQueryOpen] = useState(false);
   const [answer, setAnswer] = useState<MemoryAnswer | null>(null);
   const [asking, setAsking] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
   const queryVersion = useRef(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [openNodeId, setOpenNodeId] = useState<string | null>(null);
@@ -83,6 +85,7 @@ export function KnowledgeView({
     queryVersion.current++;
     setAnswer(null);
     setAsking(false);
+    setQueryError(null);
     setLoading(true);
     setError(null);
     try {
@@ -110,6 +113,12 @@ export function KnowledgeView({
     return () => { loadVersion.current++; queryVersion.current++; };
   }, [refresh, refreshKey]);
 
+  useEffect(() => {
+    const changed = () => void refresh();
+    window.addEventListener("ela:memory-graph-changed", changed);
+    return () => window.removeEventListener("ela:memory-graph-changed", changed);
+  }, [refresh]);
+
   const text = filter.trim().toLocaleLowerCase();
   const visibleGraph = useMemo(() => {
     if (!graph || !text) return graph;
@@ -125,18 +134,21 @@ export function KnowledgeView({
     const version = ++queryVersion.current;
     setAsking(true);
     setAnswer(null);
-    setError(null);
+    setQueryError(null);
     try {
       const result = await queryMemoryGraph(scope, question);
       if (version !== queryVersion.current) return;
       if (result.revision !== graph.revision) {
+        const reloadVersion = version + 1;
         await refresh();
-        setError("Knowledge changed while searching. Submit your question again.");
+        if (reloadVersion === queryVersion.current) {
+          setQueryError("Knowledge changed while searching. Submit your question again.");
+        }
       } else {
         setAnswer(result);
       }
     } catch (cause) {
-      if (version === queryVersion.current) setError(messageOf(cause));
+      if (version === queryVersion.current) setQueryError(messageOf(cause));
     } finally {
       if (version === queryVersion.current) setAsking(false);
     }
@@ -205,6 +217,15 @@ export function KnowledgeView({
     setError(null);
   }
 
+  function changeQueryOpen(open: boolean) {
+    setQueryOpen(open);
+    setQueryError(null);
+    if (!open) {
+      queryVersion.current++;
+      setAsking(false);
+    }
+  }
+
   const title = scope.type === "global" ? "Global knowledge" : `${workspaceName ?? "Project"} knowledge`;
   return (
     <section aria-label={title} className="relative flex h-full min-h-0 flex-col overflow-hidden">
@@ -221,76 +242,72 @@ export function KnowledgeView({
               className="h-8 w-40 border-border/70 bg-card pl-8 text-xs shadow-sm sm:w-52"
             />
           </label>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-expanded={queryOpen}
-            aria-controls="knowledge-query"
-            onClick={() => { setQueryOpen((open) => !open); setError(null); }}
-            className="h-8 gap-1.5 bg-card text-xs shadow-sm"
-          >
-            <Search className="size-3.5" aria-hidden="true" /> Query graph
-          </Button>
+          <Dialog open={queryOpen} onOpenChange={changeQueryOpen}>
+            <DialogTrigger asChild>
+              <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5 bg-card text-xs shadow-sm">
+                <Search className="size-3.5" aria-hidden="true" /> Query graph
+              </Button>
+            </DialogTrigger>
+            <DialogContent
+              className="flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col overflow-hidden sm:max-w-2xl"
+              onCloseAutoFocus={(event) => { if (openNode) event.preventDefault(); }}
+            >
+              <DialogHeader className="shrink-0 pr-8">
+                <DialogTitle>Query graph</DialogTitle>
+                <DialogDescription className="sr-only">Search this graph on your device.</DialogDescription>
+              </DialogHeader>
+              <form onSubmit={(event) => void ask(event)} className="shrink-0 space-y-2">
+                <label htmlFor="knowledge-question" className="text-xs font-medium">Your question</label>
+                <Textarea
+                  id="knowledge-question"
+                  value={question}
+                  maxLength={2000}
+                  onChange={(event) => {
+                    queryVersion.current++;
+                    setQuestion(event.target.value);
+                    setAnswer(null);
+                    setAsking(false);
+                    setQueryError(null);
+                  }}
+                  placeholder="What would you like to find?"
+                  className="h-20 resize-none text-sm"
+                />
+                <div className="flex justify-end">
+                  <Button type="submit" size="sm" disabled={!question.trim() || asking || loading || !graph}>
+                    {asking ? <><LoaderCircle className="mr-1.5 size-3.5 animate-spin" aria-hidden="true" /> Searching…</> : "Search"}
+                  </Button>
+                </div>
+              </form>
+              {(queryError ?? error) && <p role="alert" className="shrink-0 text-xs text-destructive">{queryError ?? error}</p>}
+              {asking && <p role="status" className="sr-only">Searching local knowledge…</p>}
+              {answer && (answer.matches.length ? (
+                <section aria-label="Matching knowledge" className="flex min-h-0 flex-col border-t border-border pt-3">
+                  <h3 className="shrink-0 text-xs font-medium">Matching knowledge</h3>
+                  <div
+                    role="region"
+                    tabIndex={0}
+                    aria-label="Search results"
+                    className="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-ring"
+                  >
+                    <ol className="divide-y divide-border">
+                      {answer.matches.map((match, index) => {
+                        const node = graph?.nodes.find((node) => node.id === match.nodeId);
+                        return node && (
+                          <li key={match.nodeId} className="py-3 pr-2">
+                            <button type="button" onClick={() => showNode(match.nodeId)} className="text-left text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                              [{index + 1}] {node.title}
+                            </button>
+                            <blockquote className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] border-l border-border pl-3 text-xs leading-relaxed text-muted-foreground">{match.excerpt}</blockquote>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  </div>
+                </section>
+              ) : <p role="status" className="border-t border-border pt-3 text-xs text-muted-foreground">No matches in this graph.</p>)}
+            </DialogContent>
+          </Dialog>
         </div>
-        {queryOpen && (
-          <section id="knowledge-query" aria-label="Query graph" className="max-h-[75vh] w-96 max-w-full overflow-y-auto rounded-lg border border-border bg-card shadow-lg">
-            <header className="flex items-start justify-between gap-3 border-b border-border p-3">
-              <div>
-                <h2 className="text-sm font-medium">Query graph</h2>
-                <p className="mt-1 text-[11px] text-muted-foreground">Search this graph by meaning, privately on your device.</p>
-              </div>
-              <Button variant="ghost" size="icon-xs" type="button" aria-label="Close graph query" onClick={() => setQueryOpen(false)}><X className="size-3.5" /></Button>
-            </header>
-            <form onSubmit={(event) => void ask(event)} className="space-y-2 p-3">
-              <label htmlFor="knowledge-question" className="text-xs font-medium">Your question</label>
-              <Textarea
-                id="knowledge-question"
-                value={question}
-                maxLength={2000}
-                onChange={(event) => {
-                  queryVersion.current++;
-                  setQuestion(event.target.value);
-                  setAnswer(null);
-                  setAsking(false);
-                  setError(null);
-                }}
-                placeholder="What would you like to find?"
-                className="min-h-20 resize-y text-xs"
-              />
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-muted-foreground">Results are excerpts, not generated answers.</span>
-                <Button type="submit" size="sm" disabled={!question.trim() || asking || loading || !graph}>
-                  {asking ? <><LoaderCircle className="mr-1.5 size-3.5 animate-spin" aria-hidden="true" /> Searching…</> : "Search"}
-                </Button>
-              </div>
-            </form>
-            {error && <p role="alert" className="px-3 pb-3 text-xs text-destructive">{error}</p>}
-            {asking && <p role="status" className="px-3 pb-3 text-xs text-muted-foreground">Searching local knowledge…</p>}
-            {answer && <div className="border-t border-border">
-              <h3 className="px-3 pt-3 text-xs font-medium">Matching knowledge</h3>
-              {answer.matches.length ? (
-              <ol className="divide-y divide-border">
-                {answer.matches.map((match, index) => {
-                  const node = graph?.nodes.find((node) => node.id === match.nodeId);
-                  return node && (
-                    <li key={match.nodeId} className="p-3">
-                      <button type="button" onClick={() => showNode(match.nodeId)} className="text-left text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                        [{index + 1}] {node.title}
-                      </button>
-                      <blockquote className="mt-2 whitespace-pre-wrap break-words border-l border-border pl-3 text-xs leading-relaxed text-muted-foreground">{match.excerpt}</blockquote>
-                    </li>
-                  );
-                })}
-              </ol>
-              ) : <p role="status" className="p-3 text-xs text-muted-foreground">I couldn’t find relevant passages in this graph. Try a more specific question.</p>}
-              <details className="border-t border-border p-3 text-[10px] text-muted-foreground">
-              <summary className="cursor-pointer">Offline search · {answer.model} · MIT license</summary>
-              <pre className="mt-2 whitespace-pre-wrap font-sans">{answer.license}</pre>
-              </details>
-            </div>}
-          </section>
-        )}
       </div>
 
       {error && !openNode && !queryOpen && (

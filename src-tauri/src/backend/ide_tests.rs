@@ -1,9 +1,148 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::{Duration, Instant}};
 
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{error::Error, files, git, process, tests::TestDirectory, workspaces};
+
+#[test]
+fn project_references_resolve_folders_and_exact_lines() {
+    let temp = TestDirectory::new();
+    let folder = temp.workspace("project references");
+    let root = Path::new(&folder);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join(".gitignore"), "src/generated.rs\ndist/\n").unwrap();
+    fs::write(root.join("src/main.rs"), "first\nsecond\nthird\nfourth").unwrap();
+    fs::write(root.join("src/generated.rs"), "generated fixture").unwrap();
+    fs::write(root.join("src/.env"), "SECRET=fixture").unwrap();
+    fs::create_dir(root.join("empty folder")).unwrap();
+    fs::write(root.join("src/ChatView.tsx"), "fixture").unwrap();
+    fs::write(root.join("src/Open-PGP.md"), "fixture").unwrap();
+    fs::create_dir_all(root.join("dist/assets")).unwrap();
+    fs::write(root.join("dist/assets/build-entry.js"), "export const entry = 1;").unwrap();
+    for number in 0..50 {
+        fs::write(root.join(format!("dist/assets/chunk-{number:02}.js")), "").unwrap();
+    }
+    let index = files::ReferenceIndex::default();
+    let exact = index.find(root, "dist/assets/build-entry.js", 24);
+    assert_eq!(serde_json::to_value(&exact.items[0]).unwrap(), json!({"path":"dist/assets/build-entry.js","directory":false}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while index.find(root, "", 0).indexing {
+        assert!(Instant::now() < deadline, "index did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let find = |query| serde_json::to_value(index.find(root, query, 24).items).unwrap();
+    let suggestions = find("src");
+    assert!(
+        suggestions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == &json!({"path":"src","directory":true}))
+    );
+    assert!(!suggestions.to_string().contains(".env"));
+    assert!(suggestions.to_string().contains("generated.rs"));
+    let empty = find("empty");
+    assert_eq!(empty, json!([{"path":"empty folder","directory":true}]));
+    let file = find("view chat");
+    assert_eq!(file, json!([{"path":"src/ChatView.tsx","directory":false}]));
+    assert_eq!(find("ctvw"), file);
+    let pgp = json!([{"path":"src/Open-PGP.md","directory":false}]);
+    assert_eq!(find("OpenGPG"), pgp);
+    assert_eq!(find("openpgp"), pgp);
+    assert_eq!(find("build-entry"), json!([{"path":"dist/assets/build-entry.js","directory":false}]));
+    let first = index.find(root, "chunk-", 24);
+    assert_eq!(first.items.len(), 24);
+    assert!(first.has_more);
+    let all = index.find(root, "chunk-", 72);
+    assert_eq!(all.items.len(), 50);
+    assert!(!all.has_more);
+    fs::write(root.join("dist/assets/extra-added.js"), "").unwrap();
+    index.invalidate(root);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while index.find(root, "extra-added", 24).indexing {
+        assert!(Instant::now() < deadline, "index did not refresh");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(find("extra-added"), json!([{"path":"dist/assets/extra-added.js","directory":false}]));
+    let lines = files::reference_context(root, "src/main.rs", Some(2), Some(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lines,
+        "Project file: src/main.rs, lines 2–3\n\nsecond\nthird"
+    );
+    let directory = files::reference_context(root, "src", None, None)
+        .unwrap()
+        .unwrap();
+    assert!(directory.contains("src/main.rs"));
+    assert!(!directory.contains(".env"));
+    assert!(directory.contains("generated.rs"));
+    assert!(files::reference_context(root, "src/main.rs", Some(3), Some(9)).is_err());
+    assert!(files::reference_context(root, "src/.env", None, None).is_err());
+    assert!(files::reference_context(root, "../other", None, None).is_err());
+}
+
+#[test]
+fn git_push_sends_only_the_reviewed_branch_and_sets_upstream() {
+    let temp = TestDirectory::new();
+    let folder = temp.workspace("local");
+    let remote = temp.workspace("remote");
+    let root = Path::new(&folder);
+    let remote_path = Path::new(&remote);
+    git_fixture(remote_path, &["init", "--bare", "-q"]);
+    git_fixture(root, &["init", "-qb", "main"]);
+    git_fixture(root, &["config", "user.name", "Ela Test"]);
+    git_fixture(root, &["config", "user.email", "ela@example.test"]);
+    git_fixture(root, &["config", "commit.gpgsign", "false"]);
+    fs::write(root.join("note.txt"), "fixture").unwrap();
+    git::set_staged(root, &["note.txt".into()], true).unwrap();
+    let commit = git::commit(root, "Add fixture note").unwrap();
+    assert!(git::push_target(root).unwrap().is_none());
+    git_fixture(root, &["branch", "keep-local"]);
+    git_fixture(root, &["remote", "add", "origin", &remote]);
+    git_fixture(
+        root,
+        &["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+    );
+    let target = git::push_target(root).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&target).unwrap(),
+        json!({
+            "branch":"main","remote":"origin","remoteBranch":"main","hasUpstream":false
+        })
+    );
+    git::push(root, &target).unwrap();
+    let branches = git::branches(remote_path).unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].name, "main");
+    assert_eq!(branches[0].commit, commit.id);
+    assert!(matches!(git::push(root, &target), Err(Error::Conflict(_))));
+    let upstream = git::push_target(root).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&upstream).unwrap()["hasUpstream"],
+        true
+    );
+    git_fixture(root, &["mv", "note.txt", "renamed.txt"]);
+    let diff = git::diff(
+        root,
+        git::DiffKind::Staged,
+        Some("renamed.txt"),
+        Some("note.txt"),
+    )
+    .unwrap();
+    assert!(diff.text.contains("rename from note.txt"));
+    assert!(diff.text.contains("rename to renamed.txt"));
+    fs::write(root.join("renamed.txt"), "unstaged revision").unwrap();
+    let staged = git::file_context(root, git::DiffKind::Staged, "renamed.txt")
+        .unwrap()
+        .unwrap();
+    let worktree = git::file_context(root, git::DiffKind::Worktree, "renamed.txt")
+        .unwrap()
+        .unwrap();
+    assert!(staged.ends_with("fixture"));
+    assert!(worktree.ends_with("unstaged revision"));
+}
 
 #[test]
 fn git_local_commands_commit_only_the_index_and_manage_branches_and_worktrees() {
@@ -371,22 +510,22 @@ fn git_status_and_diffs_respect_workspace_boundaries() {
         );
     }
     assert!(
-        git::diff(&sub, git::DiffKind::Staged, None)
+        git::diff(&sub, git::DiffKind::Staged, None, None)
             .unwrap()
             .text
             .contains("rename")
     );
-    let diff = git::diff(&sub, git::DiffKind::Worktree, None).unwrap();
+    let diff = git::diff(&sub, git::DiffKind::Worktree, None, None).unwrap();
     assert!(diff.text.contains("+after"));
     assert!(!diff.text.contains("changed outside"));
     assert!(
-        git::diff(&sub, git::DiffKind::Untracked, Some("new.txt"))
+        git::diff(&sub, git::DiffKind::Untracked, Some("new.txt"), None)
             .unwrap()
             .text
             .contains("+untracked fixture")
     );
     assert!(matches!(
-        git::diff(&sub, git::DiffKind::Worktree, Some("../outside.txt")),
+        git::diff(&sub, git::DiffKind::Worktree, Some("../outside.txt"), None),
         Err(Error::InvalidInput(_))
     ));
 }

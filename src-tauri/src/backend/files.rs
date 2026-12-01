@@ -1,7 +1,10 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -47,38 +50,347 @@ pub(super) fn list(root: &Path, directory: Option<&str>, offset: usize) -> Resul
     {
         return Err(Error::InvalidInput("Select a workspace directory."));
     }
-    let out = process::output(
-        process::command("rg", root)?.args([
-            "--no-config",
-            "--no-require-git",
-            "--files",
-            "--hidden",
-            "-g",
-            "!.git",
-            "-0",
-            "--",
-            directory.unwrap_or("."),
-        ]),
-        "ripgrep",
-        MAX_OUTPUT,
-    )?;
-    check_rg(&out)?;
-    let mut items: Vec<_> = out
-        .bytes
-        .split_terminator_null()
-        .filter_map(|path| std::str::from_utf8(path).ok())
-        .map(portable_path)
-        .collect();
-    items.sort_unstable();
+    let (items, partial) = workspace_paths(root, directory)?;
     let next = offset.saturating_add(MAX_RESULTS);
     let next_offset = (items.len() > next).then_some(next);
-    let truncated = out.truncated || next_offset.is_some();
-    let items = items.into_iter().skip(offset).take(MAX_RESULTS).collect();
     Ok(Listing {
-        items,
-        truncated,
+        items: items.into_iter().skip(offset).take(MAX_RESULTS).collect(),
+        truncated: partial || next_offset.is_some(),
         next_offset,
     })
+}
+
+fn workspace_paths(root: &Path, directory: Option<&str>) -> Result<(Vec<String>, bool)> {
+    let (entries, partial) = workspace_entries(root, directory, false, false)?;
+    Ok((entries.into_iter().map(|entry| entry.path).collect(), partial))
+}
+
+fn workspace_entries(root: &Path, directory: Option<&str>, include_directories: bool, reference_scan: bool) -> Result<(Vec<ReferencePath>, bool)> {
+    let start = directory.map_or_else(|| Ok(root.to_path_buf()), |path| existing(root, path))?;
+    let mut walk = ignore::WalkBuilder::new(start);
+    walk.standard_filters(!reference_scan).hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || (!entry.file_name().eq_ignore_ascii_case(".git") && !entry.path_is_symlink()
+                    && (!reference_scan || safe_reference(Path::new(entry.file_name()))))
+        });
+    if !reference_scan {
+        walk.add_custom_ignore_filename(".rgignore");
+    }
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    let mut partial = false;
+    for entry in walk.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == Some(0) => {
+                return Err(Error::Runtime(format!("Could not read the workspace: {error}")));
+            }
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        let Some(kind) = entry.file_type() else { continue };
+        if entry.depth() == 0 || !(kind.is_file() || include_directories && kind.is_dir()) {
+            continue;
+        }
+        let Some(path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        bytes += path.len() + 1;
+        if !include_directories && bytes > MAX_OUTPUT {
+            partial = true;
+            break;
+        }
+        items.push(ReferencePath { path: portable_path(path), directory: kind.is_dir() });
+    }
+    if !include_directories {
+        items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok((items, partial))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReferencePath {
+    path: String,
+    directory: bool,
+}
+
+pub(super) fn safe_reference(path: &Path) -> bool {
+    path.components().all(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|name| !super::agents::is_sensitive_attachment_name(name))
+    })
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ReferenceIndex(Arc<Mutex<HashMap<PathBuf, ReferenceSlot>>>);
+
+struct ReferenceSlot {
+    snapshot: Option<Arc<IndexedReferences>>,
+    touched: Instant,
+    started: Option<Instant>,
+    dirty: bool,
+    building: bool,
+    failed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReferenceResults {
+    pub items: Vec<ReferencePath>,
+    pub has_more: bool,
+    pub indexing: bool,
+    pub partial: bool,
+}
+
+struct IndexedReferences {
+    partial: bool,
+    paths: Vec<IndexedReference>,
+}
+
+struct IndexedReference {
+    item: ReferencePath,
+    lower: String,
+    folded_name: String,
+}
+
+impl ReferenceIndex {
+    pub fn invalidate(&self, root: &Path) {
+        if let Some(slot) = self.0.lock().unwrap().get_mut(root) {
+            slot.dirty = true;
+        }
+    }
+
+    pub fn find(&self, root: &Path, query: &str, limit: usize) -> ReferenceResults {
+        let (snapshot, indexing, failed) = {
+            let mut slots = self.0.lock().unwrap();
+            if !slots.contains_key(root) && slots.len() >= 4
+                && let Some(oldest) = slots.iter().filter(|(_, slot)| !slot.building)
+                    .min_by_key(|(_, slot)| slot.touched).map(|(path, _)| path.clone())
+            {
+                slots.remove(&oldest);
+            }
+            let slot = slots.entry(root.to_owned()).or_insert_with(|| ReferenceSlot {
+                snapshot: None, touched: Instant::now(), started: None, dirty: true, building: false, failed: false,
+            });
+            slot.touched = Instant::now();
+            let refresh = slot.started.is_none_or(|started| started.elapsed() >= Duration::from_secs(30));
+            let changed = slot.dirty && slot.started.is_none_or(|started| started.elapsed() >= Duration::from_millis(750));
+            if !slot.building && (refresh || changed) {
+                slot.started = Some(Instant::now());
+                slot.dirty = false;
+                slot.building = true;
+                let slots = self.0.clone();
+                let root = root.to_owned();
+                std::thread::spawn(move || {
+                    let result = build_reference_index(&root);
+                    if let Some(slot) = slots.lock().unwrap().get_mut(&root) {
+                        slot.building = false;
+                        slot.failed = result.is_err();
+                        if let Ok(snapshot) = result {
+                            slot.snapshot = Some(Arc::new(snapshot));
+                        }
+                    }
+                });
+            }
+            (slot.snapshot.clone(), slot.building || slot.dirty, slot.failed)
+        };
+        let partial = failed || snapshot.as_ref().is_some_and(|entry| entry.partial);
+        if limit == 0 {
+            return ReferenceResults { items: Vec::new(), has_more: false, indexing, partial };
+        }
+        let exact = exact_reference(root, query);
+        let (mut items, mut has_more) = snapshot.as_ref()
+            .map(|snapshot| snapshot.search(query, limit.saturating_add(1)))
+            .unwrap_or_default();
+        if let Some(exact) = exact {
+            items.retain(|item| item.path != exact.path);
+            items.insert(0, exact);
+        }
+        has_more |= items.len() > limit;
+        items.truncate(limit);
+        ReferenceResults { items, has_more, indexing, partial }
+    }
+}
+
+fn exact_reference(root: &Path, query: &str) -> Option<ReferencePath> {
+    let query = query.trim().replace('\\', "/");
+    let relative_path = relative(&query).ok()?;
+    if !safe_reference(relative_path) || root.join(relative_path).symlink_metadata().ok()?.is_symlink() {
+        return None;
+    }
+    let path = existing(root, &query).ok()?;
+    let relative_path = path.strip_prefix(root).ok()?;
+    if !safe_reference(relative_path) {
+        return None;
+    }
+    let metadata = path.metadata().ok()?;
+    (metadata.is_file() || metadata.is_dir()).then_some(ReferencePath {
+        path: portable_path(relative_path.to_str()?),
+        directory: metadata.is_dir(),
+    })
+}
+
+fn build_reference_index(root: &Path) -> Result<IndexedReferences> {
+    let (entries, partial) = workspace_entries(root, None, true, true)?;
+    Ok(IndexedReferences {
+        partial,
+        paths: entries.into_iter().map(|item| {
+            let lower = item.path.to_lowercase();
+            let folded_name = fold_reference_name(lower.rsplit('/').next().unwrap_or(&lower));
+            IndexedReference { item, lower, folded_name }
+        }).collect(),
+    })
+}
+
+impl IndexedReferences {
+    fn search(&self, query: &str, limit: usize) -> (Vec<ReferencePath>, bool) {
+        let query = query.trim().replace('\\', "/").to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let folded_query = fold_reference_name(&query);
+        let mut matches: Vec<_> = self.paths.iter().filter_map(|IndexedReference { item, lower, folded_name }| {
+            let name = lower.rsplit('/').next().unwrap_or(lower);
+            let score = if query.is_empty() || lower == &query || name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else if name.contains(&query) {
+                2
+            } else if lower.contains(&query) {
+                3
+            } else if terms.len() > 1 && terms.iter().all(|term| lower.contains(term)) {
+                4
+            } else if !folded_query.is_empty() && folded_name.contains(&folded_query) {
+                5
+            } else if terms.len() == 1 && query.len() >= 3 && ordered_subsequence(name, &query) {
+                6
+            } else if terms.len() == 1 && nearby_reference_name(name, &folded_query) {
+                7
+            } else {
+                return None;
+            };
+            Some((score, item.path.matches('/').count(), !item.directory, item))
+        }).collect();
+        let compare = |(a, da, fa, left): &(u8, usize, bool, &ReferencePath), (b, db, fb, right): &(u8, usize, bool, &ReferencePath)| {
+            (a, da, fa, &left.path).cmp(&(b, db, fb, &right.path))
+        };
+        let has_more = matches.len() > limit;
+        if has_more {
+            matches.select_nth_unstable_by(limit, compare);
+            matches.truncate(limit);
+        }
+        matches.sort_unstable_by(compare);
+        (matches.into_iter().map(|(_, _, _, item)| item.clone()).collect(), has_more)
+    }
+}
+
+fn ordered_subsequence(name: &str, query: &str) -> bool {
+    let mut name_chars = name.chars();
+    query.chars().all(|letter| name_chars.any(|candidate| candidate == letter))
+}
+
+fn fold_reference_name(name: &str) -> String {
+    name.chars().filter(|letter| letter.is_alphanumeric()).collect()
+}
+
+fn nearby_reference_name(name: &str, query: &str) -> bool {
+    if query.len() < 7 || !query.is_ascii() {
+        return false;
+    }
+    let stem = fold_reference_name(name.rsplit_once('.').map_or(name, |(stem, _)| stem));
+    if !stem.is_ascii() || stem.len().abs_diff(query.len()) > 2 || !stem.starts_with(&query[..3]) {
+        return false;
+    }
+    let mut previous: Vec<_> = (0..=query.len()).collect();
+    let mut current = previous.clone();
+    for (row, left) in stem.bytes().enumerate() {
+        current[0] = row + 1;
+        for (column, right) in query.bytes().enumerate() {
+            current[column + 1] = (previous[column] + usize::from(left != right))
+                .min(previous[column + 1] + 1)
+                .min(current[column] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[query.len()] <= 2
+}
+
+pub(super) fn reference_context(
+    root: &Path,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Option<String>> {
+    let relative_path = relative(path)?;
+    if !safe_reference(relative_path) {
+        return Err(Error::InvalidInput(
+            "Files that may contain credentials cannot be referenced.",
+        ));
+    }
+    let requested = root.join(relative_path);
+    match fs::symlink_metadata(&requested) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let canonical = within(root, &requested)?;
+    if !safe_reference(canonical.strip_prefix(root).unwrap_or(&canonical)) {
+        return Err(Error::InvalidInput(
+            "Files that may contain credentials cannot be referenced.",
+        ));
+    }
+    if canonical.is_dir() {
+        if start_line.is_some() || end_line.is_some() {
+            return Err(Error::InvalidInput("Line references require a file."));
+        }
+        let (paths, partial) = workspace_entries(root, Some(path), false, true)?;
+        let mut files = paths
+            .into_iter()
+            .map(|file| file.path);
+        let listing = files.by_ref().take(150).collect::<Vec<_>>().join("\n");
+        let more = if partial || files.next().is_some() {
+            "\n[More files in this folder]"
+        } else {
+            ""
+        };
+        return Ok(Some(format!(
+            "Project folder: {path}\nWorkspace-relative file listing:\n{listing}{more}"
+        )));
+    }
+    let source = read_text(&canonical)?.text;
+    let content = match (start_line, end_line) {
+        (None, None) => format!("Project file: {path}\n\n{source}"),
+        (Some(start), end) if start > 0 && end.unwrap_or(start) >= start => {
+            let end = end.unwrap_or(start);
+            let lines = source
+                .split('\n')
+                .skip(start - 1)
+                .take(end - start + 1)
+                .collect::<Vec<_>>();
+            if lines.len() != end - start + 1 {
+                return Err(Error::InvalidInput(
+                    "The selected line range is outside the file.",
+                ));
+            }
+            format!(
+                "Project file: {path}, lines {start}–{end}\n\n{}",
+                lines.join("\n")
+            )
+        }
+        _ => return Err(Error::InvalidInput("Enter a valid file line range.")),
+    };
+    if content.len() > 512 * 1024 {
+        return Err(Error::InvalidInput(
+            "This reference is too large. Select a smaller line range.",
+        ));
+    }
+    Ok(Some(content))
 }
 
 pub(super) fn search(root: &Path, query: &str) -> Result<Listing<SearchHit>> {
@@ -266,15 +578,4 @@ pub(super) fn portable_path(path: &str) -> String {
     #[cfg(windows)]
     let path = path.replace('\\', "/");
     path.trim_start_matches("./").to_owned()
-}
-
-trait NullSeparated {
-    fn split_terminator_null(&self) -> impl Iterator<Item = &[u8]>;
-}
-
-impl NullSeparated for [u8] {
-    fn split_terminator_null(&self) -> impl Iterator<Item = &[u8]> {
-        self.split_inclusive(|byte| *byte == 0)
-            .filter_map(|part| part.strip_suffix(&[0]))
-    }
 }

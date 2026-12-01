@@ -121,8 +121,20 @@ pub(super) enum TraceEntry {
         done: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, rename = "durationMs", skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
         state: String,
     },
+    ContextUsage {
+        used: Option<u64>,
+        limit: Option<u64>,
+        runtime: RuntimeKind,
+        model: Option<String>,
+        provider: Option<Uuid>,
+    },
+    ContextCompaction,
     Approval {
         record: ApprovalRecord,
     },
@@ -143,6 +155,19 @@ pub(super) struct MessageAttachment {
     pub size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_reference: Option<ProjectReference>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProjectReference {
+    pub path: String,
+    pub directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1190,6 +1215,8 @@ mod tests {
                     running: "Running command".into(),
                     done: "Ran command".into(),
                     detail: None,
+                    result: None,
+                    duration_ms: None,
                     state: "input-available".into(),
                 },
                 TraceEntry::Plan {
@@ -1381,6 +1408,8 @@ mod tests {
                     running: "Editing files".into(),
                     done: "Edited files".into(),
                     detail: Some("notes.txt".into()),
+                    result: None,
+                    duration_ms: None,
                     state: "output-available".into(),
                 }],
             })

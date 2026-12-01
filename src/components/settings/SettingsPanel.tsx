@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import {
   Check,
   ChevronLeft,
@@ -27,6 +27,8 @@ import { PermissionsSettings } from "./PermissionsSettings";
 import { ProvidersSettings } from "./ProvidersSettings";
 import { RuntimeSettings } from "./RuntimeSettings";
 import { McpSettings } from "./McpSettings";
+import { KnowledgeSettings } from "./KnowledgeSettings";
+import type { KnowledgeSettingsView } from "@/lib/backend/memory";
 import type { AgentCatalog } from "@/lib/agent-catalog";
 
 interface SettingsPanelProps {
@@ -39,6 +41,8 @@ interface SettingsPanelProps {
   onZoomOut: () => void;
   onResetZoom: () => void;
   agentCatalog: AgentCatalog;
+  knowledgeSettings: KnowledgeSettingsView | null;
+  onKnowledgeSettingsChange: Dispatch<SetStateAction<KnowledgeSettingsView | null>>;
 }
 
 const SLIDE_EASE = [0.22, 1, 0.36, 1] as const;
@@ -53,6 +57,8 @@ export function SettingsPanel({
   onZoomOut,
   onResetZoom,
   agentCatalog,
+  knowledgeSettings,
+  onKnowledgeSettingsChange,
 }: SettingsPanelProps) {
   const {
     theme,
@@ -517,7 +523,7 @@ export function SettingsPanel({
             >
               <PermissionsSettings />
             </motion.div>
-          ) : currentTab.id === "providers" || currentTab.id === "runtimes" || currentTab.id === "mcp" ? (
+          ) : currentTab.id === "providers" || currentTab.id === "runtimes" || currentTab.id === "mcp" || currentTab.id === "memory" ? (
             <motion.div
               key={`settings-${currentTab.id}`}
               initial={{ opacity: 0, x: slideOffset }}
@@ -526,7 +532,8 @@ export function SettingsPanel({
               transition={{ duration: 0.16, ease: SLIDE_EASE }}
               className="flex h-full min-h-0 flex-col overflow-y-auto pt-3"
             >
-              {currentTab.id === "mcp" ? <McpSettings /> : currentTab.id === "providers"
+              {currentTab.id === "memory" ? <KnowledgeSettings view={knowledgeSettings} onChange={onKnowledgeSettingsChange} />
+                : currentTab.id === "mcp" ? <McpSettings /> : currentTab.id === "providers"
                 ? <ProvidersSettings catalog={agentCatalog} initialProviderId={providerToEdit} onOpenRuntimes={() => {
                     setProviderToEdit(undefined);
                     onSelectTab("runtimes");

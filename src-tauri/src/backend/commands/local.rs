@@ -31,7 +31,10 @@ pub(super) async fn set_runtime_api_key(
     kind: RuntimeKind,
     key: Option<String>,
 ) -> Result<()> {
-    run(backend, move |_| runtimes::set_api_key(kind, key.as_deref())).await
+    run(backend, move |_| {
+        runtimes::set_api_key(kind, key.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -171,6 +174,29 @@ pub(super) async fn git_commit(
 ) -> Result<Commit> {
     run(backend, move |backend| {
         git::commit(&workspaces::root(&backend.store, workspace_id)?, &message)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_push_target(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<Option<git::PushTarget>> {
+    run(backend, move |backend| {
+        git::push_target(&workspaces::root(&backend.store, workspace_id)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn git_push(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+    target: git::PushTarget,
+) -> Result<()> {
+    run(backend, move |backend| {
+        git::push(&workspaces::root(&backend.store, workspace_id)?, &target)
     })
     .await
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { toast } from "sonner";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Check,
@@ -22,7 +23,13 @@ import {
 } from "lucide-react";
 
 import { ChatDetails } from "@/components/chat/ChatDetails";
+import { ChatContextMeter } from "@/components/chat/ChatContextMeter";
+import { AIQueuedMessages, type QueuedMessage } from "@/components/kokonutui/ai-message-queue";
 import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
+import { MessageSelectionReview } from "@/components/chat/MessageSelectionReview";
+import { ProjectReferenceText } from "@/components/chat/ProjectReferenceBadge";
+import type { KnowledgeEditPreview } from "@/components/knowledge/KnowledgeApprovalPreview";
+import type { MemoryNodeKind } from "@/lib/backend/memory";
 import {
   MemoryProposalReview,
   ProposalGenerating,
@@ -73,7 +80,10 @@ import {
   agentRuntimeLabels,
   answerAgentApproval,
   cancelAgentTurn,
+  compactAgentContext,
   getSessionHistory,
+  listSessions,
+  listStandaloneSessions,
   revertSessionTurn,
   sendAgentPrompt,
   setSessionModel,
@@ -82,6 +92,7 @@ import {
   type AgentPromptAttachment,
   type AgentRuntime,
   type ApprovalRecord,
+  type ContextUsage,
   type Message,
   type MessageTraceEntry,
   type Session,
@@ -111,12 +122,16 @@ import { loadChatProviderModel, loadComposerDraft, saveChatProviderModel, saveCo
 import { useIconPack } from "@/lib/icon-packs";
 import { cn, formatSize } from "@/lib/utils";
 import { actOnPdfAttachment } from "@/lib/backend/attachments";
+import { findProjectPaths, resolveProjectReferences } from "@/lib/project-references";
 
 interface ChatViewProps {
   workspace: Workspace | null;
   workspaces: Workspace[];
   session: Session | null;
   agentCatalog: AgentCatalog;
+  onInlineSessionsChanged?: (workspaceId?: string) => Promise<void>;
+  globalKnowledgeEnabled: boolean;
+  projectKnowledgeEnabled: boolean;
   draftVersion: number;
   onEnsureSession: (
     workspaceId: string | null,
@@ -420,6 +435,66 @@ async function extractPdfAttachment(
 
 const DESTRUCTIVE_PATTERN = /\b(rm|del|rmdir|reset\s+--hard|drop|truncate|format)\b/i;
 
+function readKnowledgeEditPreview(input: Record<string, unknown>): KnowledgeEditPreview {
+  const nodeId = typeof input.nodeId === "string" ? input.nodeId : "edited-note";
+  const readKind = (kind: unknown): MemoryNodeKind => {
+    switch (kind) {
+      case "fact":
+      case "decision":
+      case "preference":
+      case "convention":
+        return kind;
+      default:
+        return "note";
+    }
+  };
+  const readNote = (note: unknown) =>
+    isRecord(note) && typeof note.title === "string" && typeof note.content === "string"
+      ? {
+          id: typeof note.id === "string" ? note.id : nodeId,
+          title: note.title,
+          content: note.content,
+          kind: readKind(note.kind),
+        }
+      : undefined;
+  function readConnections(edges: unknown, editedTitle?: string) {
+    if (!Array.isArray(edges)) return [];
+    return edges.flatMap((edge: unknown) => {
+      if (!isRecord(edge) || typeof edge.id !== "string" || typeof edge.source !== "string" ||
+          typeof edge.target !== "string" || typeof edge.label !== "string") return [];
+      const endpoint = (id: unknown, title: string, kind: unknown) => ({
+        id: typeof id === "string" ? id : title === editedTitle ? nodeId : `legacy:${title}`,
+        title,
+        kind: readKind(kind),
+      });
+      return [{
+        id: edge.id,
+        source: endpoint(edge.sourceId, edge.source, edge.sourceKind),
+        target: endpoint(edge.targetId, edge.target, edge.targetKind),
+        label: edge.label,
+      }];
+    });
+  }
+  const before = readNote(input.before);
+  const after = readNote(input.after);
+  const relationships = input.relationships;
+  const legacyEdges = Array.isArray(relationships) ? relationships.flatMap((entry, index) => {
+    if (typeof entry !== "string") return [];
+    const [source, label, target] = entry.split(" → ");
+    return source && label && target ? [{ id: String(index), source, label, target }] : [];
+  }) : [];
+  return {
+    before,
+    after,
+    connections: isRecord(relationships)
+      ? {
+          before: readConnections(relationships.before, before?.title),
+          after: readConnections(relationships.after, after?.title),
+        }
+      : { before: [], after: readConnections(legacyEdges, after?.title) },
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -523,8 +598,11 @@ function toApprovalCall(
     (!isMcp && Boolean(commandStr?.trim())) ||
     (isFile && typeof input === "string" && Boolean(input.trim())) ||
     (typeof input !== "string" && Object.keys(input).length > 0);
-  const destructive =
-    typeof input === "string" && DESTRUCTIVE_PATTERN.test(input);
+  const knowledgeEdit = details.knowledgeEdit === true
+    ? readKnowledgeEditPreview(rawInput)
+    : undefined;
+  const destructive = knowledgeEdit ? rawInput.operation === "Delete"
+    : typeof input === "string" && DESTRUCTIVE_PATTERN.test(input);
 
   return {
     id: event.approvalId,
@@ -532,6 +610,7 @@ function toApprovalCall(
     title,
     input,
     preview: description?.preview,
+    knowledgeEdit,
     reason,
     destructive,
     canAllow: event.canAllow && hasActionDetails,
@@ -669,6 +748,7 @@ interface LiveChatTurn {
   plan: AgentStep[];
   pendingApprovals: ToolCall[];
   decisions: ApprovalRecord[];
+  contextUsage?: ContextUsage;
 }
 
 function hydrateTimelineFromTrace(
@@ -689,6 +769,9 @@ function hydrateTimelineFromTrace(
         running: item.running,
         done: item.done,
         detail: item.detail,
+        result: item.result,
+        runDurationMs: item.durationMs,
+        codeRun: item.tool === "command" || item.tool.startsWith("execute "),
         state: item.state,
       };
       const last = entries[entries.length - 1];
@@ -785,6 +868,9 @@ export function ChatView({
   workspaces,
   session,
   agentCatalog,
+  onInlineSessionsChanged,
+  globalKnowledgeEnabled,
+  projectKnowledgeEnabled,
   draftVersion,
   onEnsureSession,
   onScopeChange,
@@ -811,8 +897,22 @@ export function ChatView({
   } | null>(null);
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveChatTurn>>({});
   const runningSessions = useRef(new Set<string>());
+  const [compactingSessions, setCompactingSessions] = useState<ReadonlySet<string>>(() => new Set());
+  type FollowUp = QueuedMessage & { effort: string | null; includeGlobalMemory: boolean; includeWorkspaceMemory: boolean };
+  type Queue = { items: FollowUp[]; paused: boolean };
+  const queueRef = useRef<Record<string, Queue>>({});
+  const queueSequence = useRef(0);
+  const [queues, setQueues] = useState(queueRef.current);
+  const changeQueue = useCallback((id: string, update: (queue: Queue) => Queue) => {
+    const next = update(queueRef.current[id] ?? { items: [], paused: false });
+    const all = { ...queueRef.current, [id]: next };
+    if (!next.items.length && !next.paused) delete all[id];
+    queueRef.current = all;
+    setQueues(all);
+  }, []);
   const [includeGlobalMemory, setIncludeGlobalMemory] = useState(true);
   const [includeWorkspaceMemory, setIncludeWorkspaceMemory] = useState(true);
+  const canUseProjectKnowledge = projectKnowledgeEnabled && workspace !== null;
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(
     null,
   );
@@ -893,20 +993,20 @@ export function ChatView({
   }, []);
 
   useEffect(() => {
-    if (!workspace) {
+    if (!workspace || !canUseProjectKnowledge) {
       setProjectKnowledge(null);
       return;
     }
     void checkProjectKnowledge(workspace.id);
-  }, [workspace?.id, checkProjectKnowledge]);
+  }, [workspace?.id, canUseProjectKnowledge, checkProjectKnowledge]);
 
   useEffect(() => {
     const workspaceId = workspace?.id;
-    if (!workspaceId) return;
+    if (!workspaceId || !canUseProjectKnowledge) return;
     const sync = () => void checkProjectKnowledge(workspaceId);
     window.addEventListener("ela:memory-graph-changed", sync);
     return () => window.removeEventListener("ela:memory-graph-changed", sync);
-  }, [workspace?.id, checkProjectKnowledge]);
+  }, [workspace?.id, canUseProjectKnowledge, checkProjectKnowledge]);
 
   useEffect(() => {
     if (sessionId || agentCatalog.loading || draftChoice || !defaultSourceKey) return;
@@ -968,6 +1068,18 @@ export function ChatView({
   const liveTurn = visibleSessionId ? liveTurns[visibleSessionId] : undefined;
   const storedMessages =
     history?.sessionId === visibleSessionId ? history.messages : [];
+  const contextRuntime = session?.runtime ?? source?.runtime;
+  const contextModel = session?.modelId ?? null;
+  const contextProvider = session?.providerId ?? null;
+  const persistedUsage = useMemo(() => {
+    for (let index = storedMessages.length - 1; index >= 0; index--) {
+      const usage = storedMessages[index].trace?.find((entry): entry is ContextUsage =>
+        entry.type === "contextUsage" && entry.runtime === contextRuntime &&
+        entry.model === contextModel && entry.provider === contextProvider);
+      if (usage) return usage;
+    }
+    return undefined;
+  }, [storedMessages, contextRuntime, contextModel, contextProvider]);
   const messages =
     liveTurn &&
     !storedMessages.some(
@@ -976,6 +1088,10 @@ export function ChatView({
       ? [...storedMessages, liveTurn.prompt]
       : storedMessages;
   const isResponding = Boolean(liveTurn) || isSessionGenerating;
+  const compacting = sessionId !== null && compactingSessions.has(sessionId);
+  const canCompact = Boolean(session && !session.archived && !session.providerHandoffPending &&
+    storedMessages.some((message) => message.role === "assistant" && message.status === "completed" &&
+      !message.trace?.some((entry) => entry.type === "contextCompaction")));
   const activeTimeline = liveTurn?.timeline ?? [];
   const planSteps = liveTurn?.plan ?? [];
   const approvalCalls = liveTurn?.pendingApprovals ?? [];
@@ -1197,6 +1313,8 @@ export function ChatView({
                     ...incoming,
                     detail: incoming.detail ?? call.detail,
                     result: incoming.result ?? call.result,
+                    codeRun: incoming.codeRun ?? call.codeRun,
+                    runDurationMs: incoming.runDurationMs ?? call.runDurationMs,
                   }
                 : call,
             ),
@@ -1217,8 +1335,26 @@ export function ChatView({
 
   const handleUpdateEvent = useCallback(
     (id: string, method: string, data: unknown) => {
+      if (method === "ela/knowledge/changed") {
+        window.dispatchEvent(new Event("ela:memory-graph-changed"));
+        return;
+      }
       const payload = isRecord(data) ? data : {};
       const update = isRecord(payload.update) ? payload.update : {};
+      if (method === "ela/context-usage" && payload.type === "contextUsage") {
+        updateLiveTurn(id, (turn) => ({ ...turn, contextUsage: payload as unknown as ContextUsage }));
+        return;
+      }
+      if (method === "item/commandExecution/outputDelta" && typeof payload.itemId === "string" && typeof payload.delta === "string") {
+        const { itemId, delta } = payload;
+        updateLiveTurn(id, (turn) => ({
+          ...turn,
+          timeline: turn.timeline.map((entry) => entry.type === "tools" ? {
+            ...entry, calls: entry.calls.map((call) => call.id === itemId ? { ...call, result: `${call.result ?? ""}${delta}`.slice(0, 32768) } : call),
+          } : entry),
+        }));
+        return;
+      }
 
       // Plan updates → Kokonut UI AILoadingState steps
       const rawPlan = method === "turn/plan/updated" ? payload.plan
@@ -1263,7 +1399,8 @@ export function ChatView({
         const status = typeof item.status === "string" ? item.status : "";
         const nextState: ToolCallItem["state"] =
           method === "item/completed"
-            ? status === "failed" || status === "error"
+            ? status === "declined" ? "output-denied"
+              : status === "failed" || status === "error"
               ? "output-error"
               : "output-available"
             : "input-available";
@@ -1274,6 +1411,9 @@ export function ChatView({
           running,
           done,
           detail,
+          codeRun: itemType === "commandExecution",
+          result: itemType === "commandExecution" && typeof item.aggregatedOutput === "string" ? item.aggregatedOutput.slice(0, 32768) : undefined,
+          runDurationMs: typeof item.durationMs === "number" ? item.durationMs : undefined,
           state: nextState,
         });
         return;
@@ -1294,6 +1434,7 @@ export function ChatView({
           const toolKind =
             typeof update.kind === "string" ? update.kind : title.toLowerCase();
           const detail = extractDetail(update);
+          const output = isRecord(update.rawOutput) ? update.rawOutput : {};
           const status =
             typeof update.status === "string" ? update.status : "in_progress";
           const nextState: ToolCallItem["state"] =
@@ -1309,6 +1450,9 @@ export function ChatView({
             running: title,
             done: title,
             detail,
+            codeRun: typeof update.kind === "string" ? update.kind === "execute" : undefined,
+            result: typeof output.stdout === "string" ? output.stdout.slice(0, 32768) : undefined,
+            runDurationMs: typeof output.durationMs === "number" ? output.durationMs : undefined,
             state: nextState,
           });
         }
@@ -1318,7 +1462,7 @@ export function ChatView({
   );
 
   const sendPromptText = useCallback(
-    async (
+    async function send(
       text: string,
       selectedModel?: string,
       memoryOptions?: {
@@ -1328,11 +1472,35 @@ export function ChatView({
         attachmentSourceIds?: (string | null)[];
         effort?: string | null;
         readOnlyWorkspace?: boolean;
+        signal?: AbortSignal;
+        queuedSession?: Session;
       },
-    ) => {
-      setError(null);
+    ): Promise<boolean> {
+      const queuedSession = memoryOptions?.queuedSession;
+      if (!queuedSession || activeSessionRef.current === queuedSession.id) setError(null);
       const trimmed = text.trim();
       if (!trimmed || !isTauri()) return false;
+      if (queuedSession) {
+        const available = await (queuedSession.workspaceId
+          ? listSessions(queuedSession.workspaceId) : listStandaloneSessions()).catch(() => []);
+        if (!available.some((item) => item.id === queuedSession.id)) return false;
+      }
+      const supplied = memoryOptions?.attachments ?? [];
+      let references: AgentPromptAttachment[] = [];
+      try {
+        if (workspace && trimmed.includes("#")) {
+          references = await resolveProjectReferences(workspace.id, trimmed, MAX_ATTACHMENT_COUNT - supplied.length);
+        }
+      } catch (cause) {
+        if (!memoryOptions?.signal?.aborted && (!queuedSession || activeSessionRef.current === queuedSession.id)) {
+          setError(agentErrorMessage(cause, "Could not read the project reference."));
+        }
+        return false;
+      }
+      if (memoryOptions?.signal?.aborted) return false;
+      const attachments = [...supplied, ...references];
+      const attachmentSourceIds = supplied.map((_, index) => memoryOptions?.attachmentSourceIds?.[index] ?? null);
+      attachmentSourceIds.push(...references.map(() => null));
 
       while (permissionSaveRef.current) {
         const save = permissionSaveRef.current;
@@ -1340,8 +1508,9 @@ export function ChatView({
         if (!saved && !permissionSaveRef.current) return false;
       }
       if (modelSaveRef.current && !(await modelSaveRef.current)) return false;
+      if (memoryOptions?.signal?.aborted) return false;
 
-      if (!session && !source?.available) {
+      if (!queuedSession && !session && !source?.available) {
         setError(
           agentCatalog.loading
             ? "Local providers are still loading."
@@ -1354,7 +1523,7 @@ export function ChatView({
       let targetSession: Session | null;
       try {
         targetSession =
-          session ??
+          queuedSession ?? session ??
           (source
             ? await onEnsureSession(
                 workspace?.id ?? null,
@@ -1371,9 +1540,11 @@ export function ChatView({
         return false;
       }
       if (!targetSession) return false;
-      if (selectionRef.current.workspaceId !== targetSession.workspaceId) return false;
       const selected = selectionRef.current.sessionId;
-      if (selected !== null && selected !== targetSession.id) return false;
+      if (!queuedSession && (
+        selectionRef.current.workspaceId !== targetSession.workspaceId ||
+        (selected !== null && selected !== targetSession.id)
+      )) return false;
       const submittedEffort = memoryOptions?.effort;
       if (!session && source && submittedEffort) {
         const key = `${targetSession.id}:${defaultEffortKey(source)}`;
@@ -1382,10 +1553,10 @@ export function ChatView({
           [key]: submittedEffort,
         }));
       }
-      activeSessionRef.current = targetSession.id;
+      if (!queuedSession || selected === targetSession.id) activeSessionRef.current = targetSession.id;
       const id = targetSession.id;
       if (runningSessions.current.has(id)) return false;
-      if (isSessionGenerating && session?.id === id) {
+      if (!queuedSession && isSessionGenerating && session?.id === id) {
         setError("This chat is still generating. Stop the active turn before sending another message.");
         return false;
       }
@@ -1400,9 +1571,10 @@ export function ChatView({
             text: trimmed,
             at: Date.now(),
             status: null,
-            attachments: memoryOptions?.attachments?.map((attachment) => ({
+            attachments: attachments.map((attachment) => ({
               name: attachment.name,
               mimeType: attachment.type === "pdf" ? "application/pdf" : "text/plain",
+              projectReference: attachment.type === "text" ? attachment.projectReference : undefined,
               size: attachment.type === "pdf"
                 ? base64ByteLength(attachment.data)
                 : new TextEncoder().encode(attachment.content).byteLength,
@@ -1417,18 +1589,19 @@ export function ChatView({
       }));
       let turnError: string | null = null;
       let sent = false;
+      let completed = false;
 
       try {
-        await sendAgentPrompt(
+        const status = await sendAgentPrompt(
           id,
           {
             text: trimmed,
             includeGlobalMemory:
-              memoryOptions?.includeGlobalMemory ?? includeGlobalMemory,
+              globalKnowledgeEnabled && (memoryOptions?.includeGlobalMemory ?? includeGlobalMemory),
             includeWorkspaceMemory:
-              memoryOptions?.includeWorkspaceMemory ?? includeWorkspaceMemory,
-            attachments: memoryOptions?.attachments,
-            attachmentSourceIds: memoryOptions?.attachmentSourceIds,
+              canUseProjectKnowledge && (memoryOptions?.includeWorkspaceMemory ?? includeWorkspaceMemory),
+            attachments,
+            attachmentSourceIds,
             effort: memoryOptions?.effort ?? null,
             readOnlyWorkspace: memoryOptions?.readOnlyWorkspace ?? false,
           },
@@ -1472,6 +1645,7 @@ export function ChatView({
           },
         );
         sent = true;
+        completed = status === "completed";
       } catch (cause) {
         turnError = agentErrorMessage(cause, "Agent turn failed.");
       } finally {
@@ -1496,13 +1670,27 @@ export function ChatView({
           return next;
         });
       }
+      const queue = queueRef.current[id];
+      if (queue?.items.length) {
+        if (!completed) changeQueue(id, (value) => ({ ...value, paused: true }));
+        else if (!queue.paused) {
+          const [next] = queue.items;
+          changeQueue(id, (value) => ({ ...value, items: value.items.slice(1) }));
+          void send(next.text, undefined, { ...next, queuedSession: targetSession }).then((accepted) => {
+            if (!accepted) changeQueue(id, (value) => ({ items: [next, ...value.items], paused: true }));
+          });
+        }
+      }
       return sent;
     },
     [
       appendTurnText,
+      changeQueue,
       handleUpdateEvent,
       includeGlobalMemory,
       includeWorkspaceMemory,
+      globalKnowledgeEnabled,
+      canUseProjectKnowledge,
       onEnsureSession,
       onSessionActivityChange,
       onSessionReply,
@@ -1512,8 +1700,18 @@ export function ChatView({
       session,
       source,
       updateLiveTurn,
+      workspace,
+      agentDefaultModel,
     ],
   );
+
+  const referenceWorkspaceId = workspace?.id;
+  const searchProjectReferences = useCallback((query: string, limit?: number) =>
+    referenceWorkspaceId ? findProjectPaths(referenceWorkspaceId, query, limit)
+      : Promise.resolve({ items: [], hasMore: false, indexing: false, partial: false }), [referenceWorkspaceId]);
+  useEffect(() => {
+    if (referenceWorkspaceId && isTauri()) void findProjectPaths(referenceWorkspaceId, "", 0).catch(() => undefined);
+  }, [referenceWorkspaceId]);
 
   const startProjectInitialization = useCallback(
     async (
@@ -1523,8 +1721,8 @@ export function ChatView({
       attachments: AgentPromptAttachment[] = [],
       attachmentSourceIds: (string | null)[] = [],
     ) => {
-      if (!workspace) {
-        setError("Initialize project knowledge is only available in a project chat.");
+      if (!workspace || !canUseProjectKnowledge) {
+        setError("Enable project knowledge in Settings to initialize it in a project chat.");
         return false;
       }
       const prompt = [
@@ -1547,7 +1745,7 @@ export function ChatView({
         readOnlyWorkspace: true,
       });
     },
-    [sendPromptText, workspace, includeGlobalMemory],
+    [sendPromptText, workspace, includeGlobalMemory, canUseProjectKnowledge],
   );
 
   const handleSubmit = useCallback(
@@ -1583,6 +1781,7 @@ export function ChatView({
           attachments,
           attachmentSourceIds: options.sourceIds,
           effort: options.effort,
+          signal: options.signal,
         });
       } catch (cause) {
         if (options.signal.aborted) return false;
@@ -1636,6 +1835,10 @@ export function ChatView({
         }
       }
       if (!userPrompt) return;
+      if (userPrompt.startsWith("Initialize project knowledge for ") && !canUseProjectKnowledge) {
+        setError("Enable project knowledge in Settings to retry initialization.");
+        return;
+      }
 
       setError(null);
       const id = activeSessionRef.current;
@@ -1666,14 +1869,60 @@ export function ChatView({
         await sendPromptText(userPrompt);
       }
     },
-    [isResponding, messages, sendPromptText, includeGlobalMemory],
+    [isResponding, messages, sendPromptText, includeGlobalMemory, canUseProjectKnowledge],
   );
 
   const handleStop = useCallback(() => {
     const id = activeSessionRef.current;
     if (!id || !isTauri()) return;
+    if (queueRef.current[id]?.items.length) changeQueue(id, (queue) => ({ ...queue, paused: true }));
     void cancelAgentTurn(id).catch(() => {});
-  }, []);
+  }, [changeQueue]);
+
+  async function handleCompact() {
+    if (!sessionId || !canCompact || isResponding || modelSaveRef.current || !isTauri() ||
+      runningSessions.current.has(sessionId)) return;
+    const id = sessionId;
+    runningSessions.current.add(id);
+    setCompactingSessions((previous) => new Set(previous).add(id));
+    onSessionActivityChange(id, true);
+    try {
+      if (await compactAgentContext(id) !== "completed") return;
+      if (activeSessionRef.current === id) {
+        const request = ++historyRequestRef.current;
+        const updated = await getSessionHistory(id).catch(() => null);
+        if (updated && activeSessionRef.current === id && request === historyRequestRef.current) {
+          setHistory({ sessionId: id, messages: updated });
+        }
+      }
+      toast.success("Context compacted");
+    } catch (cause) {
+      toast.error(agentErrorMessage(cause, "Could not compact this chat."));
+    } finally {
+      runningSessions.current.delete(id);
+      setCompactingSessions((previous) => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+      onSessionActivityChange(id, false);
+    }
+  }
+
+  const queue = sessionId ? queues[sessionId] : undefined;
+  const displayedQueue = queue?.items.length ? queue : undefined;
+  function resumeQueue() {
+    if (!session || compacting) return;
+    const current = queueRef.current[session.id];
+    if (!current?.items.length) return;
+    changeQueue(session.id, (value) => ({ ...value, paused: false }));
+    if (isResponding || runningSessions.current.has(session.id)) return;
+    const [next] = current.items;
+    changeQueue(session.id, (value) => ({ ...value, items: value.items.slice(1) }));
+    void sendPromptText(next.text, undefined, { ...next, queuedSession: session }).then((accepted) => {
+      if (!accepted) changeQueue(session.id, (value) => ({ items: [next, ...value.items], paused: true }));
+    });
+  }
 
   const handleApprovalRespond = useCallback(
     (approvalId: string, approved: boolean) => {
@@ -1696,6 +1945,13 @@ export function ChatView({
   );
 
   const reportedDefault = catalog?.models.find((model) => model.isDefault);
+  const knownModel = modelId ?? reportedDefault?.id;
+  const catalogNamespace = source?.runtime === "codex" ? "openai" : source?.runtime === "claude" ? "anthropic"
+    : source?.runtime === "copilot" ? "github-copilot" : undefined;
+  const contextCatalogModel = source?.profile
+    ? source.profile.kind === "openCodeCatalog" ? knownModel : undefined
+    : knownModel?.includes("/") ? knownModel
+      : knownModel && catalogNamespace ? `${catalogNamespace}/${knownModel}` : undefined;
   const providerModels = providerCatalog.find((provider) => provider.id === catalogProviderId)?.models ?? [];
   const models: PromptModel[] = profileModel ? providerModels.map(({ id, name }) => ({ name: id, label: name })) : [
     {
@@ -1807,7 +2063,7 @@ export function ChatView({
   const hasWorkspaceTools = workspace !== null;
   const composerCommands = useMemo<PromptCommand[]>(
     () => [
-      ...(hasWorkspaceTools ? [INIT_PROJECT_COMMAND] : []),
+      ...(canUseProjectKnowledge ? [INIT_PROJECT_COMMAND] : []),
       ...(hasWorkspaceTools
         ? [{
             id: "permissions",
@@ -1844,13 +2100,13 @@ export function ChatView({
             ],
           }]
         : []),
-      {
+      ...(globalKnowledgeEnabled || canUseProjectKnowledge ? [{
         id: "knowledge",
         label: "Knowledge",
         description: "Choose what the AI can reference",
         icon: <Network className="size-3.5" />,
         subOptions: [
-          {
+          ...(globalKnowledgeEnabled ? [{
             id: "global-knowledge",
             label: "Global knowledge",
             icon: <Globe className="size-3.5" />,
@@ -1858,8 +2114,8 @@ export function ChatView({
             toggle: true,
             onSelect: () =>
               setIncludeGlobalMemory((enabled) => !enabled),
-          },
-          ...(workspace
+          }] : []),
+          ...(canUseProjectKnowledge
             ? [{
                 id: "project-knowledge",
                 label: "Project knowledge",
@@ -1871,7 +2127,7 @@ export function ChatView({
               }]
             : []),
         ],
-      },
+      }] : []),
       ...(source && modelSources.length > 0 && modelOptions.length > 0 && !isResponding
         ? [{
             id: "model",
@@ -1904,6 +2160,8 @@ export function ChatView({
       handlePickModel,
       handleSelectPermissionMode,
       hasWorkspaceTools,
+      globalKnowledgeEnabled,
+      canUseProjectKnowledge,
       includeGlobalMemory,
       includeWorkspaceMemory,
       modelId,
@@ -1938,7 +2196,10 @@ export function ChatView({
       <Dialog open={approvalOpen}>
         <DialogContent
           showCloseButton={false}
-          className="min-w-0 max-h-[calc(100dvh-2rem)] max-w-[calc(100%-2rem)] gap-3 overflow-x-hidden overflow-y-auto sm:max-w-sm"
+          className={cn(
+            "min-w-0 max-h-[calc(100dvh-2rem)] max-w-[calc(100%-2rem)] gap-3",
+            approvalCalls[0]?.knowledgeEdit ? "sm:max-w-3xl" : "overflow-x-hidden overflow-y-auto sm:max-w-sm",
+          )}
           onInteractOutside={(event) => event.preventDefault()}
           onEscapeKeyDown={(event) => event.preventDefault()}
           onOpenAutoFocus={(event) => {
@@ -2061,7 +2322,7 @@ export function ChatView({
                       )
                     : "What do you want to explore?"}
               </h1>
-              {workspace &&
+              {workspace && canUseProjectKnowledge &&
                 projectKnowledge?.workspaceId === workspace.id &&
                 projectKnowledge.status === "empty" && (
                   <div className="mt-2 flex max-w-md flex-col items-center gap-3">
@@ -2085,7 +2346,7 @@ export function ChatView({
                     </button>
                   </div>
                 )}
-              {workspace &&
+              {workspace && canUseProjectKnowledge &&
                 projectKnowledge?.workspaceId === workspace.id &&
                 projectKnowledge.status === "error" && (
                   <div className="mt-2 flex max-w-md flex-col items-center gap-2">
@@ -2107,17 +2368,24 @@ export function ChatView({
         ) : (
           <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 py-7">
             {messages.map((msg, idx) =>
-              msg.role === "user" ? (
+              msg.trace?.some((entry) => entry.type === "contextCompaction") ? (
+                <p key={msg.turnId} className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Sparkles aria-hidden="true" className="size-3" /> Context compacted
+                </p>
+              ) : msg.role === "user" ? (
                 <div
                   key={`${msg.turnId}-user-${idx}`}
                   className="group flex w-full flex-col items-end gap-1"
                 >
-                  <p className="max-w-[78%] rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 text-[14px] leading-snug text-pretty whitespace-pre-wrap text-foreground">
-                    {msg.text}
-                  </p>
-                  {msg.attachments && msg.attachments.length > 0 && (
+                  <MessageSelectionReview className="max-w-[78%]" workspaceId={workspace?.id} catalog={agentCatalog} onSessionsChanged={onInlineSessionsChanged}>
+                    <p className="rounded-2xl rounded-br-md bg-secondary px-3.5 py-2 text-[14px] leading-snug text-pretty whitespace-pre-wrap text-foreground">
+                      <ProjectReferenceText text={msg.text} attachments={msg.attachments} />
+                    </p>
+                  </MessageSelectionReview>
+                  {msg.attachments?.some((attachment) => !attachment.projectReference) && (
                     <ul aria-label="Attachments" className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
                       {msg.attachments.map((attachment, attachmentIndex) => {
+                        if (attachment.projectReference) return null;
                         const card = (
                           <div
                             className={cn(
@@ -2208,6 +2476,8 @@ export function ChatView({
                           );
                 const plan = msg.trace?.find((entry) => entry.type === "plan");
                 const expired = msg.trace?.filter((entry) => entry.type === "pendingApproval") ?? [];
+                const submitted = messages.find((candidate) => candidate.turnId === msg.turnId && candidate.role === "user");
+                const elapsedMs = submitted && msg.at >= submitted.at ? msg.at - submitted.at : null;
                 return (
                   <div
                     key={`${msg.turnId}-assistant-${idx}`}
@@ -2244,37 +2514,37 @@ export function ChatView({
                         </ul>
                       </details>
                     )}
-                    {allCalls.length > 0 && (
+                    {(allCalls.length > 0 || msg.status === "completed") && (
                       <AIToolCalls
                         calls={allCalls}
                         className="max-w-none py-0"
                         trace={trace}
+                        turnHistory={{ durationMs: elapsedMs }}
                       />
                     )}
                     {parsedMemoryProposal.content.trim() && (
-                      <MarkdownMessage
-                        content={parsedMemoryProposal.content}
-                        workspaceRoot={workspace?.path}
-                        workspaceId={workspace?.id}
-                      />
+                      <MessageSelectionReview workspaceId={workspace?.id} catalog={agentCatalog} onSessionsChanged={onInlineSessionsChanged}>
+                        <MarkdownMessage content={parsedMemoryProposal.content} workspaceRoot={workspace?.path} workspaceId={workspace?.id} />
+                      </MessageSelectionReview>
                     )}
-                    {parsedMemoryProposal.proposal && (
+                    {parsedMemoryProposal.proposal &&
+                      (parsedMemoryProposal.proposal.scope === "global" ? globalKnowledgeEnabled : canUseProjectKnowledge) && (
                       <MemoryProposalReview
                         proposal={parsedMemoryProposal.proposal}
                         turnId={msg.turnId}
                         superseded={latestProposalTurnId !== msg.turnId}
                         workspaceId={workspace?.id ?? null}
-                        allowGlobal={!isInitTurn && includeGlobalMemory}
-                        allowWorkspace={isInitTurn || Boolean(workspace && includeWorkspaceMemory)}
+                        allowGlobal={globalKnowledgeEnabled && !isInitTurn && includeGlobalMemory}
+                        allowWorkspace={canUseProjectKnowledge && (isInitTurn || includeWorkspaceMemory)}
                       />
                     )}
-                    {parsedMemoryProposal.error && (
+                    {(globalKnowledgeEnabled || canUseProjectKnowledge) && parsedMemoryProposal.error && (
                       <p role="alert" className="text-xs text-destructive">
                         Ela's knowledge proposal could not be reviewed:{" "}
                         {parsedMemoryProposal.error}
                       </p>
                     )}
-                    {isInitTurn && msg.status === "completed" &&
+                    {canUseProjectKnowledge && isInitTurn && msg.status === "completed" &&
                       !parsedMemoryProposal.proposal && !parsedMemoryProposal.error && (
                         <p role="alert" className="text-xs text-destructive">
                           No reviewable knowledge proposal was returned. Nothing was saved;
@@ -2414,10 +2684,40 @@ export function ChatView({
 
       {/* Kokonut UI AI Prompt composer */}
       <div className="row-start-4 mx-auto w-full max-w-4xl px-8 pb-3 @min-[880px]:col-start-1 @min-[880px]:row-start-3">
+        {sessionId && displayedQueue && <div className="max-h-40 overflow-y-auto rounded-lg border border-border bg-card">
+          <AIQueuedMessages queue={displayedQueue.items} paused={displayedQueue.paused}
+            onReorder={(order) => changeQueue(sessionId, (value) => ({
+              ...value, items: order.flatMap(({ id }) => value.items.filter((item) => item.id === id)),
+            }))}
+            onEdit={(id, text) => changeQueue(sessionId, (value) => ({
+              ...value, items: value.items.map((item) => item.id === id ? { ...item, text } : item),
+            }))}
+            onRemove={(id) => changeQueue(sessionId, (value) => ({ ...value, items: value.items.filter((item) => item.id !== id) }))}
+            onSendNow={({ id }) => changeQueue(sessionId, (value) => ({
+              ...value, items: [...value.items.filter((item) => item.id === id), ...value.items.filter((item) => item.id !== id)],
+            }))}
+            onClear={() => changeQueue(sessionId, () => ({ items: [], paused: false }))}
+            onPause={() => changeQueue(sessionId, (value) => ({ ...value, paused: true }))}
+            onResume={resumeQueue} />
+        </div>}
         <AI_Prompt
           key={sessionId ?? "draft"}
           className="max-w-none py-2"
           commands={composerCommands}
+          findProjectReferences={workspace ? searchProjectReferences : undefined}
+          footerTools={<ChatContextMeter usage={liveTurn?.contextUsage ?? persistedUsage}
+            runtime={contextRuntime} model={contextModel} provider={contextProvider}
+            catalogModel={contextCatalogModel} onCompact={() => void handleCompact()}
+            compactDisabled={!canCompact || isResponding} compacting={compacting} />}
+          onQueue={sessionId && !compacting ? (text, effort) => {
+            if (!runningSessions.current.has(sessionId)) return false;
+            changeQueue(sessionId, (value) => ({
+              ...value, items: [...value.items, {
+                id: String(++queueSequence.current), text, effort, includeGlobalMemory, includeWorkspaceMemory,
+              }],
+            }));
+            return true;
+          } : undefined}
           effortValue={effortValue}
           onEffortChange={(effort) => {
             if (!effortKey || !effort) return;

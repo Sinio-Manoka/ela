@@ -56,8 +56,12 @@ export function gitStatus(workspaceId: string) {
   return invoke<GitChange[]>("git_status", { workspaceId });
 }
 
-export function gitDiff(workspaceId: string, kind: DiffKind, path: string | null = null) {
-  return invoke<GitDiff>("git_diff", { workspaceId, kind, path });
+export function gitDiff(workspaceId: string, kind: DiffKind, path: string | null = null, originalPath: string | null = null) {
+  return invoke<GitDiff>("git_diff", { workspaceId, kind, path, originalPath });
+}
+
+export function gitFileContext(workspaceId: string, kind: DiffKind, path: string) {
+  return invoke<string | null>("git_file_context", { workspaceId, kind, path });
 }
 
 export function setGitStaged(workspaceId: string, paths: string[], staged: boolean) {
@@ -66,6 +70,21 @@ export function setGitStaged(workspaceId: string, paths: string[], staged: boole
 
 export function commitGitChanges(workspaceId: string, message: string) {
   return invoke<{ id: string }>("git_commit", { workspaceId, message });
+}
+
+export interface GitPushTarget {
+  branch: string;
+  remote: string;
+  remoteBranch: string;
+  hasUpstream: boolean;
+}
+
+export function gitPushTarget(workspaceId: string) {
+  return invoke<GitPushTarget | null>("git_push_target", { workspaceId });
+}
+
+export function pushGitBranch(workspaceId: string, target: GitPushTarget) {
+  return invoke<void>("git_push", { workspaceId, target });
 }
 
 export function listGitBranches(workspaceId: string) {

@@ -1,12 +1,13 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::{Change, MAX_OUTPUT, git, status};
+use super::{Change, DiffKind, MAX_OUTPUT, git, status};
 use crate::backend::{
     error::{Error, Result},
     files, process,
@@ -16,6 +17,179 @@ use crate::backend::{
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Commit {
     pub id: String,
+}
+
+pub(in crate::backend) fn file_context(
+    root: &Path,
+    kind: DiffKind,
+    path: &str,
+) -> Result<Option<String>> {
+    let relative = files::relative(path)?;
+    if !files::safe_reference(relative) {
+        return Err(Error::InvalidInput(
+            "Files that may contain credentials cannot be referenced.",
+        ));
+    }
+    if !matches!(kind, DiffKind::Staged) {
+        let current = files::reference_context(root, path, None, None)?;
+        if current.is_some() || matches!(kind, DiffKind::Untracked) {
+            return Ok(current);
+        }
+    }
+    let prefix = run(
+        git(root)?.args(["rev-parse", "--show-prefix"]),
+        "locate the file in Git",
+    )?;
+    let full_path = format!("{}{path}", prefix.trim_end_matches(['\r', '\n']));
+    let versions: &[(&str, &str)] = if matches!(kind, DiffKind::Staged) {
+        &[
+            ("", "staged index"),
+            ("HEAD", "last committed version of deleted file"),
+        ]
+    } else {
+        &[("", "index version of deleted file")]
+    };
+    for (revision, label) in versions {
+        let spec = format!("{revision}:{full_path}");
+        let blob = process::output(
+            git(root)?.args(["cat-file", "blob", &spec]),
+            "Git",
+            500 * 1024,
+        )?;
+        if blob.truncated {
+            return Err(Error::InvalidInput(
+                "This file is too large. Select lines in the diff instead.",
+            ));
+        }
+        if blob.code != Some(0) {
+            continue;
+        }
+        if blob.bytes.contains(&0) {
+            return Err(Error::InvalidInput("Only text files can be referenced."));
+        }
+        let content = String::from_utf8(blob.bytes)
+            .map_err(|_| Error::InvalidInput("Only UTF-8 text files can be referenced."))?;
+        return Ok(Some(format!("Project file: {path} ({label})\n\n{content}")));
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::backend) struct PushTarget {
+    branch: String,
+    remote: String,
+    remote_branch: String,
+    has_upstream: bool,
+}
+
+pub(in crate::backend) fn push_target(root: &Path) -> Result<Option<PushTarget>> {
+    require_root(root)?;
+    let branch = run(
+        git(root)?.args(["branch", "--show-current"]),
+        "read the current branch",
+    )?;
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    let remotes = run(git(root)?.arg("remote"), "list configured remotes")?;
+    let configured_remote = push_config(root, &format!("branch.{branch}.remote"))?;
+    let configured_ref = push_config(root, &format!("branch.{branch}.merge"))?;
+    let (remote, remote_branch, has_upstream) = match (configured_remote, configured_ref) {
+        (Some(remote), Some(reference)) => {
+            let Some(name) = reference.strip_prefix("refs/heads/") else {
+                return Ok(None);
+            };
+            (remote, name.to_owned(), true)
+        }
+        (None, None) => {
+            let targets: Vec<_> = remotes.lines().collect();
+            let remote = if targets.contains(&"origin") {
+                "origin"
+            } else if let [only] = targets.as_slice() {
+                only
+            } else {
+                return Ok(None);
+            };
+            (remote.to_owned(), branch.to_owned(), false)
+        }
+        _ => return Ok(None),
+    };
+    if !remotes.lines().any(|name| name == remote) {
+        return Ok(None);
+    }
+    validate_branch(root, &remote_branch)?;
+    Ok(Some(PushTarget {
+        branch: branch.into(),
+        remote,
+        remote_branch,
+        has_upstream,
+    }))
+}
+
+fn push_config(root: &Path, key: &str) -> Result<Option<String>> {
+    let result = process::output(git(root)?.args(["config", "--get", key]), "Git", 4096)?;
+    match (result.code, result.truncated) {
+        (Some(0), false) => Ok(Some(
+            String::from_utf8_lossy(&result.bytes).trim().to_owned(),
+        )),
+        (Some(1), false) => Ok(None),
+        _ => Err(Error::Runtime(
+            "Git could not read the branch's push configuration.".into(),
+        )),
+    }
+}
+
+pub(in crate::backend) fn push(root: &Path, expected: &PushTarget) -> Result<()> {
+    if push_target(root)?.as_ref() != Some(expected) {
+        return Err(Error::Conflict(
+            "The push destination changed. Review it before pushing.",
+        ));
+    }
+    let mut command = git(root)?;
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-c")
+        .arg(format!("remote.{}.mirror=false", expected.remote))
+        .args(["push", "--no-follow-tags", "--recurse-submodules=no"]);
+    if !expected.has_upstream {
+        command.arg("--set-upstream");
+    }
+    command.args([
+        "--",
+        &expected.remote,
+        &format!(
+            "refs/heads/{}:refs/heads/{}",
+            expected.branch, expected.remote_branch,
+        ),
+    ]);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = process::spawn(&mut command, "Git push")?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(Error::Runtime(
+                    "Git could not push the branch. Check credentials and the remote branch."
+                        .into(),
+                ))
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Runtime(
+                "Git push timed out. Check the remote branch before retrying.".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 #[derive(Debug, Serialize)]

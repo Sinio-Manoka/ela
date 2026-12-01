@@ -78,6 +78,7 @@ export function SettingsPanel({
   const [fonts, setFonts] = useState<AvailableFont[]>(() => [...BUNDLED_FONTS]);
   const [fontQuery, setFontQuery] = useState("");
   const [themeQuery, setThemeQuery] = useState("");
+  const [themeAppearanceFilter, setThemeAppearanceFilter] = useState<"all" | "light" | "dark">("all");
   const [iconQuery, setIconQuery] = useState("");
   const [providerToEdit, setProviderToEdit] = useState<string>();
   const themesSectionRef = useRef<HTMLElement>(null);
@@ -116,12 +117,29 @@ export function SettingsPanel({
     if (!q) return fonts;
     return fonts.filter((font) => font.name.toLowerCase().includes(q));
   }, [fonts, fontQuery]);
-  const filteredThemes = themes.filter((item) =>
-    item.name.toLowerCase().includes(themeQuery.trim().toLowerCase()),
-  );
-  const filteredPacks = packs.filter((item) =>
-    item.name.toLowerCase().includes(iconQuery.trim().toLowerCase()),
-  );
+  const filteredThemes = useMemo(() => {
+    const q = themeQuery.trim().toLowerCase();
+    return themes.filter((item) => {
+      if (themeAppearanceFilter !== "all" && item.appearance !== themeAppearanceFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.appearance.includes(q)
+      );
+    });
+  }, [themes, themeQuery, themeAppearanceFilter]);
+
+  const filteredPacks = useMemo(() => {
+    const q = iconQuery.trim().toLowerCase();
+    if (!q) return packs;
+    return packs.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q),
+    );
+  }, [packs, iconQuery]);
 
   const themeDefaultFontName =
     BUNDLED_FONTS.find((f) => f.id === (theme.defaultFont ?? "space-grotesk"))
@@ -208,21 +226,55 @@ export function SettingsPanel({
               onAnimationComplete={showAppearanceTarget}
             >
               <section ref={themesSectionRef} className="space-y-2">
-                <h3 className="text-[11px] font-medium text-foreground/85">
-                  Themes
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11px] font-medium text-foreground/85">
+                    Themes
+                  </h3>
+                  <div
+                    role="group"
+                    aria-label="Filter themes by appearance"
+                    className="inline-flex items-center rounded-md border border-border/70 bg-background/50 p-0.5"
+                  >
+                    {(["all", "light", "dark"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setThemeAppearanceFilter(mode)}
+                        aria-pressed={themeAppearanceFilter === mode}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 text-[10px] capitalize transition-colors",
+                          themeAppearanceFilter === mode
+                            ? "bg-accent text-foreground font-medium"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="relative flex items-center">
                   <Search className="pointer-events-none absolute left-2 size-3 text-muted-foreground" />
                   <input
                     type="text"
                     value={themeQuery}
                     onChange={(event) => setThemeQuery(event.target.value)}
-                    placeholder={`Search ${themes.length} themes…`}
+                    placeholder={`Search ${filteredThemes.length} themes…`}
                     aria-label="Search themes"
-                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-2 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
+                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-6 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
                   />
+                  {themeQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setThemeQuery("")}
+                      aria-label="Clear theme search"
+                      className="absolute right-1.5 grid size-4 place-items-center rounded text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
                 </div>
-                <div className="flex max-h-[154px] flex-col gap-0.5 overflow-y-auto">
+                <div className="flex max-h-[184px] flex-col gap-0.5 overflow-y-auto pr-1">
                   {filteredThemes.map((item) => (
                     <button
                       key={item.id}
@@ -424,10 +476,20 @@ export function SettingsPanel({
                     onChange={(event) => setIconQuery(event.target.value)}
                     placeholder={`Search ${packs.length} icon sets…`}
                     aria-label="Search icon sets"
-                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-2 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
+                    className="h-7 w-full rounded-md border border-border/80 bg-background/60 pr-6 pl-6.5 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-input focus:outline-none"
                   />
+                  {iconQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setIconQuery("")}
+                      aria-label="Clear icon set search"
+                      className="absolute right-1.5 grid size-4 place-items-center rounded text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
                 </div>
-                <div className="flex max-h-[154px] flex-col gap-0.5 overflow-y-auto">
+                <div className="flex max-h-[184px] flex-col gap-0.5 overflow-y-auto pr-1">
                   {filteredPacks.map((item) => {
                     const PreviewIcon = item.icons.workspaces;
                     const isSelected = item.id === activePack.id;

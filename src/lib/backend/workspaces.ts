@@ -25,6 +25,10 @@ export function selectWorkspace(id: string | null) {
   return invoke<void>("select_workspace", { id });
 }
 
+export function openWorkspaceFolder(id: string) {
+  return invoke<void>("open_workspace_folder", { id });
+}
+
 export function renameWorkspace(id: string, name: string) {
   return invoke<Workspace>("rename_workspace", { id, name });
 }

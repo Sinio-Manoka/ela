@@ -57,17 +57,34 @@ fn project_references_resolve_folders_and_exact_lines() {
     let all = index.find(root, "chunk-", 72);
     assert_eq!(all.items.len(), 50);
     assert!(!all.has_more);
+    assert!(index.find(root, "", 0).watching);
     fs::write(root.join("dist/assets/extra-added.js"), "").unwrap();
-    index.invalidate(root);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while index.find(root, "extra-added", 24).indexing {
+    while index.find(root, "extra-added", 24).items.is_empty() {
         assert!(Instant::now() < deadline, "index did not refresh");
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(find("extra-added"), json!([{"path":"dist/assets/extra-added.js","directory":false}]));
+    fs::rename(root.join("dist/assets/extra-added.js"), root.join("dist/assets/renamed-entry.js")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while index.find(root, "renamed-entry", 24).items.is_empty()
+        || !index.find(root, "extra-added", 24).items.is_empty()
+    {
+        assert!(Instant::now() < deadline, "index did not reconcile rename");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(index.find(root, "", 0).progress, Some(100));
+    fs::rename(root.join("dist/assets"), root.join("dist/bundle")).unwrap();
+    let updated = json!([{"path":"dist/bundle/build-entry.js","directory":false}]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while find("build-entry") != updated {
+        assert!(Instant::now() < deadline, "index did not update the renamed folder's children");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let lines = files::reference_context(root, "src/main.rs", Some(2), Some(3))
         .unwrap()
         .unwrap();
+    let files::ReferencePayload::Text(lines) = lines else { panic!("expected text lines") };
     assert_eq!(
         lines,
         "Project file: src/main.rs, lines 2–3\n\nsecond\nthird"
@@ -75,12 +92,35 @@ fn project_references_resolve_folders_and_exact_lines() {
     let directory = files::reference_context(root, "src", None, None)
         .unwrap()
         .unwrap();
+    let files::ReferencePayload::Text(directory) = directory else { panic!("expected folder listing") };
     assert!(directory.contains("src/main.rs"));
     assert!(!directory.contains(".env"));
     assert!(directory.contains("generated.rs"));
     assert!(files::reference_context(root, "src/main.rs", Some(3), Some(9)).is_err());
     assert!(files::reference_context(root, "src/.env", None, None).is_err());
     assert!(files::reference_context(root, "../other", None, None).is_err());
+}
+
+#[test]
+fn project_references_route_media_and_preview_large_or_binary_files() {
+    let temp = TestDirectory::new();
+    let folder = temp.workspace("reference media");
+    let root = Path::new(&folder);
+    fs::write(root.join("32x32.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+    fs::write(root.join("document.pdf"), b"%PDF-1.4 fixture").unwrap();
+    fs::write(root.join("package.bin"), b"\0\x80\xff").unwrap();
+    let png = files::reference_context(root, "32x32.png", None, None).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(png).unwrap()["mimeType"], "image/png");
+    let pdf = files::reference_context(root, "document.pdf", None, None).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(pdf).unwrap()["mimeType"], "application/pdf");
+    let unsupported = files::reference_context(root, "package.bin", None, None).unwrap().unwrap();
+    assert!(matches!(unsupported, files::ReferencePayload::Text(text) if text.contains("File contents were not included")));
+    assert!(files::reference_context(root, "32x32.png", Some(1), None).is_err());
+    fs::write(root.join("large.txt"), format!("{}\nlast line", "long line\n".repeat(500_000))).unwrap();
+    let preview = files::reference_context(root, "large.txt", None, None).unwrap().unwrap();
+    assert!(matches!(preview, files::ReferencePayload::Text(text) if text.contains("Preview truncated") && text.len() < 33_000));
+    let tail = files::reference_context(root, "large.txt", Some(500_002), None).unwrap().unwrap();
+    assert!(matches!(tail, files::ReferencePayload::Text(text) if text.ends_with("last line")));
 }
 
 #[test]

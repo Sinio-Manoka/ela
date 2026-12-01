@@ -6,7 +6,7 @@ use tauri::Manager;
 pub fn run() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--ela-mcp-stdio") {
         if let Err(error) = backend::relay_stdio() {
-            eprintln!("Ela MCP bridge: {error}");
+            eprintln!("Workspace tools bridge: {error}");
             std::process::exit(1);
         }
         return;

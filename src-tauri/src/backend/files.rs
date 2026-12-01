@@ -1,13 +1,15 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, mpsc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -132,12 +134,15 @@ pub(super) fn safe_reference(path: &Path) -> bool {
 pub(super) struct ReferenceIndex(Arc<Mutex<HashMap<PathBuf, ReferenceSlot>>>);
 
 struct ReferenceSlot {
-    snapshot: Option<Arc<IndexedReferences>>,
+    index: Arc<RwLock<IndexedReferences>>,
     touched: Instant,
-    started: Option<Instant>,
-    dirty: bool,
-    building: bool,
-    failed: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for ReferenceSlot {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -147,11 +152,17 @@ pub(super) struct ReferenceResults {
     pub has_more: bool,
     pub indexing: bool,
     pub partial: bool,
+    pub progress: Option<u8>,
+    pub watching: bool,
+    pub indexed_count: usize,
 }
 
 struct IndexedReferences {
     partial: bool,
-    paths: Vec<IndexedReference>,
+    indexing: bool,
+    progress: Option<u8>,
+    watching: bool,
+    paths: BTreeMap<String, IndexedReference>,
 }
 
 struct IndexedReference {
@@ -161,61 +172,44 @@ struct IndexedReference {
 }
 
 impl ReferenceIndex {
-    pub fn invalidate(&self, root: &Path) {
-        if let Some(slot) = self.0.lock().unwrap().get_mut(root) {
-            slot.dirty = true;
-        }
-    }
-
     pub fn find(&self, root: &Path, query: &str, limit: usize) -> ReferenceResults {
-        let (snapshot, indexing, failed) = {
+        let index = {
             let mut slots = self.0.lock().unwrap();
             if !slots.contains_key(root) && slots.len() >= 4
-                && let Some(oldest) = slots.iter().filter(|(_, slot)| !slot.building)
+                && let Some(oldest) = slots.iter()
                     .min_by_key(|(_, slot)| slot.touched).map(|(path, _)| path.clone())
             {
                 slots.remove(&oldest);
             }
-            let slot = slots.entry(root.to_owned()).or_insert_with(|| ReferenceSlot {
-                snapshot: None, touched: Instant::now(), started: None, dirty: true, building: false, failed: false,
+            let slot = slots.entry(root.to_owned()).or_insert_with(|| {
+                let index = Arc::new(RwLock::new(IndexedReferences {
+                    partial: false, indexing: true, progress: None, watching: false, paths: BTreeMap::new(),
+                }));
+                let stop = Arc::new(AtomicBool::new(false));
+                let (worker_index, worker_stop, path) = (index.clone(), stop.clone(), root.to_owned());
+                std::thread::spawn(move || watch_reference_index(&path, &worker_index, &worker_stop));
+                ReferenceSlot { index, touched: Instant::now(), stop }
             });
             slot.touched = Instant::now();
-            let refresh = slot.started.is_none_or(|started| started.elapsed() >= Duration::from_secs(30));
-            let changed = slot.dirty && slot.started.is_none_or(|started| started.elapsed() >= Duration::from_millis(750));
-            if !slot.building && (refresh || changed) {
-                slot.started = Some(Instant::now());
-                slot.dirty = false;
-                slot.building = true;
-                let slots = self.0.clone();
-                let root = root.to_owned();
-                std::thread::spawn(move || {
-                    let result = build_reference_index(&root);
-                    if let Some(slot) = slots.lock().unwrap().get_mut(&root) {
-                        slot.building = false;
-                        slot.failed = result.is_err();
-                        if let Ok(snapshot) = result {
-                            slot.snapshot = Some(Arc::new(snapshot));
-                        }
-                    }
-                });
-            }
-            (slot.snapshot.clone(), slot.building || slot.dirty, slot.failed)
+            slot.index.clone()
         };
-        let partial = failed || snapshot.as_ref().is_some_and(|entry| entry.partial);
-        if limit == 0 {
-            return ReferenceResults { items: Vec::new(), has_more: false, indexing, partial };
-        }
-        let exact = exact_reference(root, query);
-        let (mut items, mut has_more) = snapshot.as_ref()
-            .map(|snapshot| snapshot.search(query, limit.saturating_add(1)))
-            .unwrap_or_default();
+        let exact = (limit > 0).then(|| exact_reference(root, query)).flatten();
+        let snapshot = index.read().unwrap();
+        let (mut items, mut has_more) = if limit == 0 {
+            (Vec::new(), false)
+        } else {
+            snapshot.search(query, limit.saturating_add(1))
+        };
         if let Some(exact) = exact {
             items.retain(|item| item.path != exact.path);
             items.insert(0, exact);
         }
         has_more |= items.len() > limit;
         items.truncate(limit);
-        ReferenceResults { items, has_more, indexing, partial }
+        ReferenceResults {
+            items, has_more, indexing: snapshot.indexing, partial: snapshot.partial,
+            progress: snapshot.progress, watching: snapshot.watching, indexed_count: snapshot.paths.len(),
+        }
     }
 }
 
@@ -237,16 +231,136 @@ fn exact_reference(root: &Path, query: &str) -> Option<ReferencePath> {
     })
 }
 
-fn build_reference_index(root: &Path) -> Result<IndexedReferences> {
-    let (entries, partial) = workspace_entries(root, None, true, true)?;
-    Ok(IndexedReferences {
-        partial,
-        paths: entries.into_iter().map(|item| {
-            let lower = item.path.to_lowercase();
-            let folded_name = fold_reference_name(lower.rsplit('/').next().unwrap_or(&lower));
-            IndexedReference { item, lower, folded_name }
-        }).collect(),
-    })
+fn index_entry(item: ReferencePath) -> (String, IndexedReference) {
+    let lower = item.path.to_lowercase();
+    let folded_name = fold_reference_name(lower.rsplit('/').next().unwrap_or(&lower));
+    (item.path.clone(), IndexedReference { item, lower, folded_name })
+}
+
+fn rebuild_reference_index(root: &Path, index: &RwLock<IndexedReferences>) {
+    {
+        let mut state = index.write().unwrap();
+        state.indexing = true;
+        state.progress = None;
+    }
+    let result = workspace_entries(root, None, true, true);
+    if let Ok((entries, partial)) = result {
+        let count = entries.len().max(1);
+        let mut paths = BTreeMap::new();
+        for (i, entry) in entries.into_iter().enumerate() {
+            if i % 256 == 0 {
+                index.write().unwrap().progress = Some((i * 100 / count) as u8);
+            }
+            let (path, entry) = index_entry(entry);
+            paths.insert(path, entry);
+        }
+        let mut state = index.write().unwrap();
+        state.paths = paths;
+        state.partial = partial;
+        state.indexing = false;
+        state.progress = Some(100);
+    } else {
+        let mut state = index.write().unwrap();
+        state.partial = true;
+        state.indexing = false;
+        state.progress = None;
+    }
+}
+
+fn watch_reference_index(root: &Path, index: &RwLock<IndexedReferences>, stop: &AtomicBool) {
+    let (send, receive) = mpsc::sync_channel(1024);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let event_overflow = overflow.clone();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        if event.as_ref().is_ok_and(|event| !event.need_rescan() && !affects_reference_paths(event.kind)) {
+            return;
+        }
+        if let Err(mpsc::TrySendError::Full(_)) = send.try_send(event) {
+            event_overflow.store(true, Ordering::Release);
+        }
+    }).and_then(|mut watcher| {
+        watcher.watch(root, RecursiveMode::Recursive)?;
+        Ok(watcher)
+    });
+    index.write().unwrap().watching = watcher.is_ok();
+    rebuild_reference_index(root, index);
+    let Ok(_watcher) = watcher else { return };
+    while !stop.load(Ordering::Relaxed) {
+        let first = match receive.recv_timeout(Duration::from_millis(200)) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let mut rescan = overflow.swap(false, Ordering::AcqRel);
+        let mut paths = BTreeSet::new();
+        for event in std::iter::once(first).chain(receive.try_iter().take(1023)) {
+            match event {
+                Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                    for path in event.paths {
+                        if path == root {
+                            rescan = true;
+                            continue;
+                        }
+                        if let Some(path) = path.strip_prefix(root).ok().and_then(Path::to_str) {
+                            let path = portable_path(path);
+                            if relative(&path).is_ok_and(safe_reference) {
+                                paths.insert(path);
+                            }
+                        }
+                    }
+                }
+                _ => rescan = true,
+            }
+        }
+        if rescan {
+            rebuild_reference_index(root, index);
+        } else if !paths.is_empty() {
+            refresh_reference_paths(root, index, paths);
+        }
+    }
+}
+
+fn affects_reference_paths(kind: EventKind) -> bool {
+    matches!(kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any | EventKind::Other
+        | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other))
+}
+
+fn refresh_reference_paths(root: &Path, index: &RwLock<IndexedReferences>, paths: BTreeSet<String>) {
+    {
+        let mut state = index.write().unwrap();
+        state.indexing = true;
+        state.progress = Some(0);
+    }
+    let count = paths.len();
+    for (i, path) in paths.into_iter().enumerate() {
+        let entry = exact_reference(root, &path);
+        let subtree = entry.as_ref().filter(|item| item.directory)
+            .map(|item| workspace_entries(root, Some(&item.path), true, true)
+                .map(|(entries, partial)| (entries.into_iter().map(index_entry).collect::<Vec<_>>(), partial)));
+        let mut state = index.write().unwrap();
+        if let Some(Err(_)) = subtree {
+            state.partial = true;
+        } else {
+            let prefix = format!("{path}/");
+            let children: Vec<_> = state.paths.range(prefix.clone()..)
+                .take_while(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, _)| path.clone()).collect();
+            state.paths.remove(&path);
+            for path in children {
+                state.paths.remove(&path);
+            }
+            if let Some(entry) = entry {
+                let (path, entry) = index_entry(entry);
+                state.paths.insert(path, entry);
+            }
+            if let Some(Ok((entries, partial))) = subtree {
+                state.partial |= partial;
+                state.paths.extend(entries);
+            }
+        }
+        state.progress = Some(((i + 1) * 100 / count) as u8);
+    }
+    index.write().unwrap().indexing = false;
 }
 
 impl IndexedReferences {
@@ -254,7 +368,7 @@ impl IndexedReferences {
         let query = query.trim().replace('\\', "/").to_lowercase();
         let terms: Vec<_> = query.split_whitespace().collect();
         let folded_query = fold_reference_name(&query);
-        let mut matches: Vec<_> = self.paths.iter().filter_map(|IndexedReference { item, lower, folded_name }| {
+        let mut matches: Vec<_> = self.paths.values().filter_map(|IndexedReference { item, lower, folded_name }| {
             let name = lower.rsplit('/').next().unwrap_or(lower);
             let score = if query.is_empty() || lower == &query || name == query {
                 0
@@ -321,12 +435,14 @@ fn nearby_reference_name(name: &str, query: &str) -> bool {
     previous[query.len()] <= 2
 }
 
-pub(super) fn reference_context(
-    root: &Path,
-    path: &str,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-) -> Result<Option<String>> {
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum ReferencePayload {
+    Text(String),
+    Media { #[serde(rename = "mimeType")] mime_type: String, data: String },
+}
+
+fn resolve_reference_path(root: &Path, path: &str) -> Result<Option<PathBuf>> {
     let relative_path = relative(path)?;
     if !safe_reference(relative_path) {
         return Err(Error::InvalidInput(
@@ -345,6 +461,25 @@ pub(super) fn reference_context(
             "Files that may contain credentials cannot be referenced.",
         ));
     }
+    Ok(Some(canonical))
+}
+
+pub(super) fn reference_text_file(root: &Path, path: &str) -> Result<Option<String>> {
+    let Some(canonical) = resolve_reference_path(root, path)? else { return Ok(None) };
+    let content = format!("Project file: {path}\n\n{}", read_text(&canonical)?.text);
+    if content.len() > 512 * 1024 {
+        return Err(Error::InvalidInput("This reference is too large. Select a smaller line range."));
+    }
+    Ok(Some(content))
+}
+
+pub(super) fn reference_context(
+    root: &Path,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<Option<ReferencePayload>> {
+    let Some(canonical) = resolve_reference_path(root, path)? else { return Ok(None) };
     if canonical.is_dir() {
         if start_line.is_some() || end_line.is_some() {
             return Err(Error::InvalidInput("Line references require a file."));
@@ -359,38 +494,90 @@ pub(super) fn reference_context(
         } else {
             ""
         };
-        return Ok(Some(format!(
+        return Ok(Some(ReferencePayload::Text(format!(
             "Project folder: {path}\nWorkspace-relative file listing:\n{listing}{more}"
-        )));
+        ))));
     }
-    let source = read_text(&canonical)?.text;
-    let content = match (start_line, end_line) {
-        (None, None) => format!("Project file: {path}\n\n{source}"),
-        (Some(start), end) if start > 0 && end.unwrap_or(start) >= start => {
-            let end = end.unwrap_or(start);
-            let lines = source
-                .split('\n')
-                .skip(start - 1)
-                .take(end - start + 1)
-                .collect::<Vec<_>>();
-            if lines.len() != end - start + 1 {
-                return Err(Error::InvalidInput(
-                    "The selected line range is outside the file.",
-                ));
+    let metadata = canonical.metadata()?;
+    let bytes = metadata.len();
+    let fallback = |reason: &str| ReferencePayload::Text(format!(
+        "Project file: {path}\nSize: {bytes} bytes\n{reason} File contents were not included."
+    ));
+    if !metadata.is_file() {
+        return Ok(Some(fallback("This is not a regular file.")));
+    }
+    let mut file = File::open(&canonical)?;
+    let mut header = Vec::new();
+    (&mut file).take(16).read_to_end(&mut header)?;
+    file.rewind()?;
+    if let Some((mime, limit)) = reference_media_type(&header) {
+        if start_line.is_some() || end_line.is_some() {
+            return Err(Error::InvalidInput("Line ranges require a text file."));
+        }
+        let mut data = Vec::new();
+        if bytes <= limit {
+            file.take(limit + 1).read_to_end(&mut data)?;
+            if data.len() as u64 <= limit {
+                return Ok(Some(ReferencePayload::Media { mime_type: mime.into(), data: STANDARD.encode(data) }));
             }
-            format!(
-                "Project file: {path}, lines {start}–{end}\n\n{}",
-                lines.join("\n")
-            )
+        }
+        return Ok(Some(fallback("This media file exceeds the inline attachment limit.")));
+    }
+
+    let mut reader = BufReader::new(file);
+    let range = match (start_line, end_line) {
+        (None, None) => None,
+        (Some(start), end) if start > 0 && end.unwrap_or(start) >= start => {
+            for _ in 1..start {
+                if reader.skip_until(b'\n')? == 0 {
+                    return Err(Error::InvalidInput("The selected line range is outside the file."));
+                }
+            }
+            Some((start, end.unwrap_or(start)))
         }
         _ => return Err(Error::InvalidInput("Enter a valid file line range.")),
     };
-    if content.len() > 512 * 1024 {
-        return Err(Error::InvalidInput(
-            "This reference is too large. Select a smaller line range.",
-        ));
-    }
-    Ok(Some(content))
+    const PREVIEW_BYTES: usize = 32 * 1024;
+    let mut buffer = Vec::new();
+    reader.take(PREVIEW_BYTES as u64 + 1).read_to_end(&mut buffer)?;
+    let truncated = buffer.len() > PREVIEW_BYTES;
+    buffer.truncate(PREVIEW_BYTES);
+    let text = match std::str::from_utf8(&buffer) {
+        Ok(text) if !text.contains('\0') => Some(text),
+        Err(error) if truncated && error.error_len().is_none() && !buffer.contains(&0) =>
+            std::str::from_utf8(&buffer[..error.valid_up_to()]).ok(),
+        _ => None,
+    };
+    let Some(text) = text else {
+        if range.is_some() {
+            return Err(Error::InvalidInput("Line ranges require a UTF-8 text file."));
+        }
+        return Ok(Some(fallback("This format has no inline preview.")));
+    };
+    let (heading, text, limited) = if let Some((start, end)) = range {
+        let mut lines = text.split('\n');
+        let requested = end - start + 1;
+        let lines: Vec<_> = lines.by_ref().take(requested).collect();
+        if lines.len() < requested && !truncated {
+            return Err(Error::InvalidInput("The selected line range is outside the file."));
+        }
+        let limited = truncated && lines.len() <= requested && text.matches('\n').count() < requested;
+        (format!("Project file: {path}, lines {start}–{end}"), lines.join("\n"), limited)
+    } else {
+        (format!("Project file: {path}"), text.to_owned(), truncated)
+    };
+    let note = if limited { "\n[Preview truncated. Request a smaller line range for more detail.]" } else { "" };
+    Ok(Some(ReferencePayload::Text(format!("{heading}\n\n{text}{note}"))))
+}
+
+fn reference_media_type(header: &[u8]) -> Option<(&'static str, u64)> {
+    let mime = if header.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+        else if header.starts_with(b"\xff\xd8\xff") { "image/jpeg" }
+        else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") { "image/gif" }
+        else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP") { "image/webp" }
+        else if header.starts_with(b"%PDF-") { return Some(("application/pdf", 10 * 1024 * 1024)); }
+        else { return None };
+    Some((mime, 2 * 1024 * 1024))
 }
 
 pub(super) fn search(root: &Path, query: &str) -> Result<Listing<SearchHit>> {

@@ -31,7 +31,7 @@ pub(in crate::backend) fn file_context(
         ));
     }
     if !matches!(kind, DiffKind::Staged) {
-        let current = files::reference_context(root, path, None, None)?;
+        let current = files::reference_text_file(root, path)?;
         if current.is_some() || matches!(kind, DiffKind::Untracked) {
             return Ok(current);
         }

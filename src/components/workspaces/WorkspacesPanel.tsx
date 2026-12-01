@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactElement } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ChevronRight, Plus } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { toast } from "sonner";
 
 import {
   AlertDialog,
@@ -41,7 +43,7 @@ import {
 } from "@/components/ui/tooltip";
 import type { Session } from "@/lib/backend/agents";
 import { searchStandaloneSessions } from "@/lib/backend/agents";
-import type { Workspace } from "@/lib/backend/workspaces";
+import { openWorkspaceFolder, type Workspace } from "@/lib/backend/workspaces";
 import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
 
@@ -74,6 +76,37 @@ type RenameTarget =
 type DeleteTarget =
   | { kind: "workspace"; id: string; name: string }
   | { kind: "session"; workspaceId: string | null; id: string; title: string };
+
+function ChatTitle({ title }: { title: string }) {
+  const reduceMotion = useReducedMotion();
+  return (
+    <span aria-hidden="true" className="min-w-0 overflow-hidden text-xs">
+      <AnimatePresence initial={false} mode="wait">
+        <motion.span
+          key={title}
+          className="block truncate"
+          initial={{ opacity: 0, y: 3 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -3 }}
+          transition={{ duration: reduceMotion ? 0 : 0.1, ease: "easeOut" }}
+        >
+          {title}
+        </motion.span>
+      </AnimatePresence>
+    </span>
+  );
+}
+
+function ChatTitleTooltip({ title, children }: { title: string; children: ReactElement }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent side="right" sideOffset={8} className="wrap-anywhere">
+        {title}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 export function WorkspacesPanel({
   workspaces,
@@ -169,7 +202,7 @@ export function WorkspacesPanel({
 
   async function submitRename(event: React.FormEvent) {
     event.preventDefault();
-    if (!renameTarget) return;
+    if (!renameTarget || isSavingRename) return;
     const trimmed = renameValue.trim();
     if (!trimmed) return;
     setIsSavingRename(true);
@@ -180,6 +213,11 @@ export function WorkspacesPanel({
         await onRenameSession(renameTarget.id, trimmed);
       }
       setRenameTarget(null);
+    } catch (error) {
+      const message = typeof error === "object" && error !== null && "message" in error
+        ? error.message
+        : error;
+      toast.error(typeof message === "string" ? message : "Could not save the name.");
     } finally {
       setIsSavingRename(false);
     }
@@ -276,26 +314,29 @@ export function WorkspacesPanel({
                             : "text-foreground/75 hover:bg-accent/40 hover:text-foreground",
                         )}
                       >
-                        <button
-                          type="button"
-                          aria-current={isSelected ? "true" : undefined}
-                          aria-description={
-                            isGenerating
-                              ? "AI is working"
-                              : unread
-                                ? "Unread reply"
-                                : undefined
-                          }
-                          onClick={() => onSelectStandaloneSession(session.id)}
-                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                        >
-                          <ChatActivityIndicator
-                            icon={<ChatIcon className="size-3.5 opacity-65" />}
-                            isGenerating={isGenerating}
-                            hasUnread={unread}
-                          />
-                          <span className="truncate text-xs">{session.title}</span>
-                        </button>
+                        <ChatTitleTooltip title={session.title}>
+                          <button
+                            type="button"
+                            aria-label={session.title}
+                            aria-current={isSelected ? "true" : undefined}
+                            aria-description={
+                              isGenerating
+                                ? "AI is working"
+                                : unread
+                                  ? "Unread reply"
+                                  : undefined
+                            }
+                            onClick={() => onSelectStandaloneSession(session.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          >
+                            <ChatActivityIndicator
+                              icon={<ChatIcon className="size-3.5 opacity-65" />}
+                              isGenerating={isGenerating}
+                              hasUnread={unread}
+                            />
+                            <ChatTitle title={session.title} />
+                          </button>
+                        </ChatTitleTooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <button
@@ -469,6 +510,15 @@ export function WorkspacesPanel({
                         <span>New chat</span>
                       </ContextMenuItem>
                       <ContextMenuItem
+                        onSelect={() => void openWorkspaceFolder(ws.id).catch(() => {
+                          toast.error("Could not open the project folder.");
+                        })}
+                        className="gap-2 text-xs"
+                      >
+                        <FolderIcon className="size-3.5" />
+                        <span>Open in File Manager</span>
+                      </ContextMenuItem>
+                      <ContextMenuItem
                         onSelect={() =>
                           openRename({
                             kind: "workspace",
@@ -528,30 +578,31 @@ export function WorkspacesPanel({
                                         : "text-foreground/75 hover:bg-accent/40 hover:text-foreground",
                                     )}
                                   >
-                                    <button
-                                      type="button"
-                                      aria-current={isSelected ? "true" : undefined}
-                                      aria-description={
-                                        isGenerating
-                                          ? "AI is working"
-                                          : unread
-                                            ? "Unread reply"
-                                            : undefined
-                                      }
-                                      onClick={() =>
-                                        onSelectSession(ws.id, session.id)
-                                      }
-                                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                                    >
-                                      <ChatActivityIndicator
-                                        icon={<ChatIcon className="size-3.5 opacity-65" />}
-                                        isGenerating={isGenerating}
-                                        hasUnread={unread}
-                                      />
-                                      <span className="truncate text-xs">
-                                        {session.title}
-                                      </span>
-                                    </button>
+                                    <ChatTitleTooltip title={session.title}>
+                                      <button
+                                        type="button"
+                                        aria-label={session.title}
+                                        aria-current={isSelected ? "true" : undefined}
+                                        aria-description={
+                                          isGenerating
+                                            ? "AI is working"
+                                            : unread
+                                              ? "Unread reply"
+                                              : undefined
+                                        }
+                                        onClick={() =>
+                                          onSelectSession(ws.id, session.id)
+                                        }
+                                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                                      >
+                                        <ChatActivityIndicator
+                                          icon={<ChatIcon className="size-3.5 opacity-65" />}
+                                          isGenerating={isGenerating}
+                                          hasUnread={unread}
+                                        />
+                                        <ChatTitle title={session.title} />
+                                      </button>
+                                    </ChatTitleTooltip>
 
                                     <Tooltip>
                                       <TooltipTrigger asChild>
@@ -628,7 +679,7 @@ export function WorkspacesPanel({
       <Dialog
         open={renameTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setRenameTarget(null);
+          if (!open && !isSavingRename) setRenameTarget(null);
         }}
       >
         <DialogContent className="sm:max-w-sm">
@@ -642,6 +693,7 @@ export function WorkspacesPanel({
             className="space-y-4"
           >
             <Input
+              aria-label={renameTarget?.kind === "workspace" ? "Project name" : "Chat name"}
               value={renameValue}
               onChange={(event) => setRenameValue(event.target.value)}
               autoFocus
@@ -652,6 +704,7 @@ export function WorkspacesPanel({
                 type="button"
                 variant="ghost"
                 onClick={() => setRenameTarget(null)}
+                disabled={isSavingRename}
               >
                 Cancel
               </Button>

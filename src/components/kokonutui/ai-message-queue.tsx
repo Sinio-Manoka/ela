@@ -731,8 +731,8 @@ function ComposerAction({
   );
 }
 
-export function AIQueuedMessages(props: Omit<Parameters<typeof QueueList>[0], "onMoved" | "progress" | "priorityLabel">) {
-  return <QueueList {...props} progress={0} priorityLabel="Move to front" onMoved={() => undefined} />;
+export function AIQueuedMessages(props: Omit<Parameters<typeof QueueList>[0], "onMoved" | "progress" | "onResume" | "embedded">) {
+  return <QueueList {...props} embedded progress={0} onMoved={() => undefined} />;
 }
 
 function QueueList({
@@ -746,8 +746,9 @@ function QueueList({
   onSendNow,
   onClear,
   onResume,
-  onPause,
   priorityLabel = "Send now",
+  priorityDisabled,
+  embedded = false,
 }: {
   queue: QueuedMessage[];
   paused: boolean;
@@ -759,9 +760,10 @@ function QueueList({
   onRemove: (id: string) => void;
   onSendNow: (message: QueuedMessage) => void;
   onClear: () => void;
-  onResume: () => void;
-  onPause?: () => void;
+  onResume?: () => void;
   priorityLabel?: string;
+  priorityDisabled?: boolean;
+  embedded?: boolean;
 }) {
   const move = (index: number, by: number) => {
     const to = index + by;
@@ -785,13 +787,14 @@ function QueueList({
           initial={{ height: 0, opacity: 0 }}
           transition={{ duration: 0.25, ease: EASE_OUT }}
         >
-          <div className="border-black/[0.06] border-b px-1.5 pt-1.5 pb-1 dark:border-white/[0.08]">
-            <div className="flex h-6 items-center gap-2 px-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+          <div className={cn(embedded ? "pb-1" : "border-black/[0.06] border-b px-1.5 pt-1.5 pb-1 dark:border-white/[0.08]")}>
+            <div className={cn("flex h-6 items-center gap-2 px-1.5 text-[11px]",
+              embedded ? "text-muted-foreground" : "text-zinc-500 dark:text-zinc-400")}>
               <span>
-                {paused ? "Queue paused" : "Queued"}
+                {paused ? embedded ? "Queue on hold" : "Queue paused" : "Queued"}
                 <span className="ml-1 tabular-nums">{queue.length}</span>
               </span>
-              {paused && (
+              {paused && onResume && (
                 <button
                   className="flex items-center gap-1 rounded-full px-1 font-medium text-zinc-800 transition-colors duration-100 hover:bg-zinc-900/[0.06] dark:text-zinc-100 dark:hover:bg-white/10"
                   onClick={onResume}
@@ -801,7 +804,6 @@ function QueueList({
                   Resume
                 </button>
               )}
-              {!paused && onPause && <button className="rounded-full px-1 hover:bg-accent" type="button" onClick={onPause}>Pause</button>}
               <button
                 className="ml-auto rounded-full px-1 transition-colors duration-100 hover:bg-zinc-900/[0.06] hover:text-zinc-800 dark:hover:bg-white/10 dark:hover:text-zinc-100"
                 onClick={onClear}
@@ -812,13 +814,15 @@ function QueueList({
             </div>
             <Reorder.Group
               axis="y"
-              className="space-y-0.5"
+              className={cn("space-y-0.5", embedded && "max-h-[min(202px,30dvh)] overflow-y-auto overscroll-contain")}
+              layoutScroll={embedded}
               onReorder={onReorder}
               values={queue}
             >
               <AnimatePresence initial={false}>
                 {queue.map((message, index) => (
                   <QueueRow
+                    embedded={embedded}
                     index={index}
                     key={message.id}
                     message={message}
@@ -828,6 +832,7 @@ function QueueList({
                     onRemove={() => onRemove(message.id)}
                     onSendNow={() => onSendNow(message)}
                     priorityLabel={priorityLabel}
+                    priorityDisabled={priorityDisabled}
                     progress={paused ? 0 : progress}
                   />
                 ))}
@@ -841,6 +846,7 @@ function QueueList({
 }
 
 function QueueRow({
+  embedded,
   message,
   index,
   next,
@@ -850,7 +856,9 @@ function QueueRow({
   onRemove,
   onSendNow,
   priorityLabel,
+  priorityDisabled,
 }: {
+  embedded: boolean;
   message: QueuedMessage;
   index: number;
   next: boolean;
@@ -860,6 +868,7 @@ function QueueRow({
   onRemove: () => void;
   onSendNow: () => void;
   priorityLabel: string;
+  priorityDisabled?: boolean;
 }) {
   const controls = useDragControls();
   const [editing, setEditing] = useState(false);
@@ -895,13 +904,19 @@ function QueueRow({
     }
   };
 
-  const icon =
-    "flex size-6 shrink-0 items-center justify-center rounded-full text-zinc-400 outline-hidden transition-colors duration-100 hover:bg-zinc-900/[0.06] hover:text-zinc-800 focus-visible:bg-zinc-900/[0.06] active:bg-zinc-900/[0.1] dark:active:bg-white/15 focus-visible:text-zinc-800 dark:text-zinc-500 dark:focus-visible:bg-white/10 dark:focus-visible:text-zinc-100 dark:hover:bg-white/10 dark:hover:text-zinc-100";
+  const icon = cn(
+    "flex size-6 shrink-0 items-center justify-center outline-hidden transition-colors duration-100",
+    embedded
+      ? "rounded-md hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring active:bg-foreground/15"
+      : "rounded-full text-zinc-400 hover:bg-zinc-900/[0.06] hover:text-zinc-800 focus-visible:bg-zinc-900/[0.06] active:bg-zinc-900/[0.1] dark:active:bg-white/15 focus-visible:text-zinc-800 dark:text-zinc-500 dark:focus-visible:bg-white/10 dark:focus-visible:text-zinc-100 dark:hover:bg-white/10 dark:hover:text-zinc-100",
+  );
 
   return (
     <Reorder.Item
       animate={{ opacity: 1, y: 0 }}
-      className="group/row relative flex h-8 items-center gap-1 overflow-hidden rounded-xl bg-white pr-1 pl-0.5 ring-1 ring-black/[0.05] dark:bg-zinc-900 dark:ring-white/[0.06]"
+      className={cn("group/row relative flex items-center gap-1 overflow-hidden pr-1 pl-0.5",
+        embedded ? "h-7 rounded-md hover:bg-accent/60 focus-within:bg-accent/60"
+          : "h-8 rounded-xl bg-white ring-1 ring-black/[0.05] dark:bg-zinc-900 dark:ring-white/[0.06]")}
       dragControls={controls}
       dragListener={false}
       exit={{ opacity: 0, y: -6, transition: { duration: 0.15 } }}
@@ -915,7 +930,7 @@ function QueueRow({
     >
       <button
         aria-label={`Move "${message.text}". Use the arrow keys to reorder`}
-        className={cn(icon, "cursor-grab touch-none active:cursor-grabbing")}
+        className={cn(icon, "cursor-grab touch-none active:cursor-grabbing", embedded && "text-muted-foreground hover:text-foreground")}
         onKeyDown={(event) => {
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
             event.preventDefault();
@@ -961,14 +976,14 @@ function QueueRow({
           value={value}
         />
       ) : (
-        <p className="min-w-0 flex-1 truncate px-1.5 text-[12px] text-zinc-700 dark:text-zinc-200">
+        <p className={cn("min-w-0 flex-1 truncate px-1.5 text-[12px]", embedded ? "text-foreground" : "text-zinc-700 dark:text-zinc-200")} title={message.text}>
           {message.text}
         </p>
       )}
       <div className="flex shrink-0 items-center opacity-100 transition-opacity duration-150 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:focus-within:opacity-100 [@media(hover:hover)]:group-hover/row:opacity-100">
         <button
           aria-label="Edit"
-          className={icon}
+          className={cn(icon, embedded && "text-blue-600 dark:text-blue-400")}
           onClick={() => setEditing(true)}
           ref={editRef}
           type="button"
@@ -977,7 +992,8 @@ function QueueRow({
         </button>
         <button
           aria-label={priorityLabel}
-          className={icon}
+          className={cn(icon, embedded && "text-emerald-700 disabled:opacity-40 dark:text-emerald-400")}
+          disabled={priorityDisabled}
           onClick={onSendNow}
           title={priorityLabel}
           type="button"
@@ -986,7 +1002,7 @@ function QueueRow({
         </button>
         <button
           aria-label="Remove from queue"
-          className={icon}
+          className={cn(icon, embedded && "text-destructive")}
           onClick={onRemove}
           type="button"
         >

@@ -21,6 +21,9 @@ pub(super) use bridge::Bridge;
 pub(crate) use bridge::relay_stdio;
 pub(super) use gateway::ToolEvent;
 
+pub(super) const WORKSPACE_TOOLS_ID: &str = "workspace_tools";
+pub(super) const WORKSPACE_TOOLS_NAME: &str = "Workspace tools";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "type",
@@ -108,7 +111,7 @@ impl Hub {
         self.store.update(|data| {
             let old = data.mcp_servers.iter().find(|s| s.id == id);
             if old.is_none() && data.mcp_servers.len() >= 32 {
-                return Err(Error::InvalidInput("Ela supports up to 32 MCP servers."));
+                return Err(Error::InvalidInput("You can configure up to 32 MCP servers."));
             }
             if old.is_some_and(|s| s.settings.transport != server.settings.transport) {
                 self.vault.remove_key(id)?;

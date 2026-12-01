@@ -272,7 +272,10 @@ pub(super) fn evaluate(
         if request.tool == ToolCategory::Mcp {
             return store.read(|data| {
                 let state = PermissionState {
-                    global: PolicyLevel { mode: Some(PermissionMode::Ask), ..data.permissions.global.clone() },
+                    global: PolicyLevel {
+                        mode: if is_knowledge_edit(request) { data.permissions.global.mode } else { Some(PermissionMode::Ask) },
+                        ..data.permissions.global.clone()
+                    },
                     workspaces: HashMap::new(),
                     sessions: HashMap::new(),
                 };
@@ -289,6 +292,10 @@ pub(super) fn evaluate(
             request,
         ))
     })
+}
+
+fn is_knowledge_edit(request: &PermissionRequest) -> bool {
+    request.tool == ToolCategory::Mcp && request.targets == ["mcp:ela:edit_knowledge"]
 }
 
 pub(super) fn evaluate_state(
@@ -317,6 +324,19 @@ pub(super) fn evaluate_state(
         }
     }
 
+    let effective_mode = session
+        .and_then(|p| p.mode)
+        .or_else(|| workspace.and_then(|p| p.mode))
+        .or(global.mode)
+        .unwrap_or(PermissionMode::Ask);
+
+    if is_knowledge_edit(request) {
+        return match effective_mode {
+            PermissionMode::Auto | PermissionMode::AllowAll if request.can_allow => Verdict::Allow,
+            _ => Verdict::Ask,
+        };
+    }
+
     // 2. Saved Always-Allow rules across Session → Workspace → Global.
     if request.can_allow {
         for level in levels.into_iter().flatten() {
@@ -333,13 +353,6 @@ pub(super) fn evaluate_state(
             }
         }
     }
-
-    // 3. Effective mode (most specific non-inherited mode).
-    let effective_mode = session
-        .and_then(|p| p.mode)
-        .or_else(|| workspace.and_then(|p| p.mode))
-        .or(global.mode)
-        .unwrap_or(PermissionMode::Ask);
 
     match effective_mode {
         PermissionMode::AllowAll => {
@@ -440,6 +453,28 @@ mod tests {
             targets: vec![command.into()],
             can_allow: true,
         }
+    }
+
+    #[test]
+    fn knowledge_edits_follow_review_mode_in_project_and_standalone_chats() {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("knowledge")).unwrap();
+        let project = sessions::create(&store, workspace.id, RuntimeKind::Codex, "Project".into(), None).unwrap();
+        let standalone = sessions::create_standalone(&store, RuntimeKind::Codex, "Standalone".into(), None).unwrap();
+        let request = PermissionRequest {
+            tool: ToolCategory::Mcp,
+            targets: vec!["mcp:ela:edit_knowledge".into()],
+            can_allow: true,
+        };
+        for (mode, expected) in [(PermissionMode::Ask, Verdict::Ask), (PermissionMode::Auto, Verdict::Allow), (PermissionMode::AllowAll, Verdict::Allow)] {
+            set_mode(&store, PermissionScope::Global, Some(mode)).unwrap();
+            assert_eq!(evaluate(&store, Some(workspace.id), project.id, &request).unwrap(), expected);
+            assert_eq!(evaluate(&store, None, standalone.id, &request).unwrap(), expected);
+        }
+        add_rule(&store, PermissionScope::Global, RuleAction::Deny, ToolCategory::Mcp, Some("mcp:ela:edit_knowledge".into()), None).unwrap();
+        assert_eq!(evaluate(&store, Some(workspace.id), project.id, &request).unwrap(), Verdict::Deny);
+        assert_eq!(evaluate(&store, None, standalone.id, &request).unwrap(), Verdict::Deny);
     }
 
     #[test]

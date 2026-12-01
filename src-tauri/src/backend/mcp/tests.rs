@@ -218,7 +218,7 @@ async fn knowledge_wire_enforces_turn_scopes_current_project_and_revocation() {
         client.cancel().await.unwrap();
     }
     let (client, _stop, _events) = wire(hub, None, false, true).await;
-    assert!(client.list_all_tools().await.unwrap().is_empty());
+    assert!(client.list_all_tools().await.unwrap().iter().all(|tool| !tool.name.ends_with("_knowledge")));
     assert_eq!(
         call(
             &client,
@@ -286,6 +286,31 @@ async fn knowledge_model_lives_only_for_the_active_bridge_turn() {
         }
         client.cancel().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chat_title_tool_is_available_without_knowledge_and_validates_suggestions() {
+    let temp = TestDirectory::new();
+    let (client, _stop, events) = wire(hub(&temp), None, false, false).await;
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "suggest_chat_title"));
+    assert!(!tools.iter().any(|tool| tool.name == "edit_knowledge"));
+    let (result, ()) = tokio::join!(
+        call(&client, "suggest_chat_title", json!({"title":"  Project setup  "})),
+        async {
+            let gateway::ToolEvent::ChatTitleSuggested { title, accepted } = next_event(&events).await else {
+                panic!("Expected a title suggestion");
+            };
+            assert_eq!(title, "Project setup");
+            accepted.send(true).unwrap();
+        }
+    );
+    assert_ne!(result.is_error, Some(true));
+    assert_eq!(
+        call(&client, "suggest_chat_title", json!({"title":"\n"})).await.is_error,
+        Some(true)
+    );
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
@@ -396,7 +421,7 @@ async fn knowledge_edits_require_approval_and_stop_at_disabled_or_stale_scopes()
         answer.send(true).unwrap();
     });
     assert_eq!(blocked.is_error, Some(true));
-    assert!(client.list_all_tools().await.unwrap().is_empty());
+    assert!(client.list_all_tools().await.unwrap().iter().all(|tool| !tool.name.ends_with("_knowledge")));
     assert_eq!(
         call(&client, "query_knowledge", json!({"query":"Cache"}))
             .await
@@ -883,7 +908,7 @@ async fn installed_codex_uses_the_bridge_on_start_and_resume_without_a_model_req
     for _ in 0..2 {
         let bridge = hub.bridge(None, true, false).unwrap();
         let mut config = bridge.codex_config().unwrap();
-        config["mcp_servers"]["ela"]["command"] =
+        config["mcp_servers"][WORKSPACE_TOOLS_ID]["command"] =
             json!(std::env::var("ELA_TEST_RELAY_EXE").unwrap());
         config["model_provider"] = json!("fixture");
         config["model_providers"] = json!({"fixture":{"name":"Offline fixture",
@@ -921,7 +946,7 @@ async fn installed_codex_uses_the_bridge_on_start_and_resume_without_a_model_req
         let catalog = rpc
             .begin(
                 "mcpServerStatus/list",
-                json!({"threadId":current,"serverName":"ela"}),
+                json!({"threadId":current,"serverName":WORKSPACE_TOOLS_ID}),
             )
             .unwrap()
             .wait(Duration::from_secs(30))
@@ -931,14 +956,14 @@ async fn installed_codex_uses_the_bridge_on_start_and_resume_without_a_model_req
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|server| server["name"] == "ela"
+                .any(|server| server["name"] == WORKSPACE_TOOLS_ID
                     && server["tools"].get("query_knowledge").is_some()),
             "{catalog}"
         );
         let result = rpc
             .request(
                 "mcpServer/tool/call",
-                json!({"threadId":current,"server":"ela",
+                json!({"threadId":current,"server":WORKSPACE_TOOLS_ID,
             "tool":"query_knowledge","arguments":{"query":"offline smoke"}}),
             )
             .unwrap();

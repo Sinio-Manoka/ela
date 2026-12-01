@@ -53,6 +53,8 @@ pub(super) struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_manually_set: bool,
     pub created_at: u64,
     pub last_used_at: u64,
     #[serde(default)]
@@ -269,6 +271,7 @@ fn create_scoped(
             archived: false,
             deleted: false,
             provider_handoff_pending: false,
+            title_manually_set: false,
             runtime_session_id: None,
         };
         data.sessions.0.push(session.clone());
@@ -436,7 +439,7 @@ pub(super) fn mark_used(store: &Store, id: Uuid, remote_id: Option<&str>) -> Res
     })
 }
 
-fn validate_title(title: &str) -> Result<&str> {
+pub(super) fn validate_title(title: &str) -> Result<&str> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 120 || title.chars().any(char::is_control) {
         return Err(Error::InvalidInput(
@@ -448,7 +451,10 @@ fn validate_title(title: &str) -> Result<&str> {
 
 pub(super) fn rename(store: &Store, id: Uuid, title: &str) -> Result<Session> {
     let title = validate_title(title)?;
-    edit(store, id, |session| session.title = title.to_owned())
+    edit(store, id, |session| {
+        session.title = title.to_owned();
+        session.title_manually_set = true;
+    })
 }
 
 pub(super) fn move_to_scope(
@@ -456,7 +462,9 @@ pub(super) fn move_to_scope(
     id: Uuid,
     workspace_id: Option<Uuid>,
 ) -> Result<Session> {
-    let _lock = Journal::new(store, id).reserve_turn()?;
+    let journal = Journal::new(store, id);
+    let _lock = journal.reserve_turn()?;
+    let has_messages = !journal.read()?.is_empty();
     store.update(|data| {
         if let Some(workspace_id) = workspace_id {
             data.workspaces.get(workspace_id)?;
@@ -468,6 +476,9 @@ pub(super) fn move_to_scope(
             .position(|session| session.id == id && !session.deleted)
             .ok_or(Error::NotFound("Session not found."))?;
         if data.sessions.0[index].workspace_id != workspace_id {
+            if has_messages {
+                return Err(Error::Conflict("A chat with messages cannot change projects."));
+            }
             let context_revision = data.sessions.0[index]
                 .context_revision
                 .checked_add(1)
@@ -567,18 +578,30 @@ pub(super) fn auto_rename_if_default(
     id: Uuid,
     prompt: &str,
 ) -> Result<Option<String>> {
-    let session = get(store, id)?;
-    if !is_default_title(&session.title) {
-        return Ok(None);
-    }
     let Some(next_title) = suggest_title(prompt) else {
         return Ok(None);
     };
-    if next_title == session.title {
-        return Ok(None);
-    }
-    rename(store, id, &next_title)?;
-    Ok(Some(next_title))
+    apply_suggested_title(store, id, &next_title, true)
+}
+
+pub(super) fn apply_suggested_title(
+    store: &Store,
+    id: Uuid,
+    title: &str,
+    only_default: bool,
+) -> Result<Option<String>> {
+    let title = validate_title(title)?;
+    let mut changed = false;
+    let session = edit(store, id, |session| {
+        if !session.title_manually_set
+            && session.title != title
+            && (!only_default || is_default_title(&session.title))
+        {
+            session.title = title.to_owned();
+            changed = true;
+        }
+    })?;
+    Ok(changed.then_some(session.title))
 }
 
 pub(super) fn archive(store: &Store, id: Uuid, archived: bool) -> Result<Session> {
@@ -1148,9 +1171,13 @@ mod tests {
             session.id
         );
 
-        let moved_back = move_to_scope(&store, session.id, Some(workspace.id)).unwrap();
-        assert_eq!(moved_back.workspace_id, Some(workspace.id));
-        assert_eq!(moved_back.context_revision, 2);
+        assert!(matches!(
+            move_to_scope(&store, session.id, Some(workspace.id)),
+            Err(Error::Conflict(_))
+        ));
+        let unchanged = get(&store, session.id).unwrap();
+        assert_eq!(unchanged.workspace_id, None);
+        assert_eq!(unchanged.context_revision, 1);
     }
 
     #[test]
@@ -1464,5 +1491,17 @@ mod tests {
         let second =
             auto_rename_if_default(&store, session.id, "Something completely different").unwrap();
         assert!(second.is_none());
+
+        assert_eq!(
+            apply_suggested_title(&store, session.id, "Project file setup", false)
+                .unwrap()
+                .as_deref(),
+            Some("Project file setup")
+        );
+        rename(&store, session.id, "New chat 3").unwrap();
+        let reopened = temp.store();
+        assert!(auto_rename_if_default(&reopened, session.id, "Try this").unwrap().is_none());
+        assert!(apply_suggested_title(&reopened, session.id, "AI title", false).unwrap().is_none());
+        assert_eq!(get(&reopened, session.id).unwrap().title, "New chat 3");
     }
 }

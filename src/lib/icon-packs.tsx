@@ -45,6 +45,7 @@ import {
 
 import { cn } from "@/lib/utils";
 import { recentThemeIds, recordRecentTheme } from "@/lib/recent-themes";
+import { EXTRA_ICON_PACKS } from "./icon-pack-catalog";
 
 export type RailIconKey =
   | "workspaces"
@@ -62,13 +63,7 @@ export type RailIconKey =
   | "pencil"
   | "archive";
 
-export type IconPackId =
-  | "nothing-dot"
-  | "minimal"
-  | "duotone"
-  | "bold-geo"
-  | "solid"
-  | "cyber-mono";
+export type IconPackId = string;
 
 export interface RailIconProps {
   className?: string;
@@ -627,6 +622,7 @@ export const ICON_PACKS: readonly IconPack[] = [
       archive: Archive,
     },
   },
+  ...EXTRA_ICON_PACKS,
 ];
 
 function loadIconPackId(): IconPackId {

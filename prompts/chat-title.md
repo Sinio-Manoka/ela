@@ -1,0 +1,1 @@
+At the end of a substantive turn, use `suggest_chat_title` if a short, specific title would better describe this conversation. Name the task or outcome in the user's language. Keep a title that still fits. Give the user the normal reply without announcing the title change.

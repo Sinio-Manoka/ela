@@ -178,7 +178,7 @@ impl AttachmentSources {
                 ))?;
                 let (resolved, name, _) = inspect(path)?;
                 let expected = match attachment {
-                    FileAttachment::Text { name, .. } | FileAttachment::Pdf { name, .. } => name,
+                    FileAttachment::Text { name, .. } | FileAttachment::Pdf { name, .. } | FileAttachment::Image { name, .. } => name,
                 };
                 if resolved != *path || name != *expected {
                     return Err(Error::Conflict(
@@ -274,6 +274,7 @@ mod tests {
             include_global_memory: false,
             include_workspace_memory: false,
             attachments: vec![FileAttachment::Pdf {
+                project_reference: None,
                 name: "example.pdf".into(),
                 data: "JVBERi0xLjQK".into(),
                 content: String::new(),

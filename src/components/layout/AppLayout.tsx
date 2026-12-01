@@ -5,8 +5,6 @@ import { Copy, Minus, Square, X } from "lucide-react";
 import { ChatView } from "@/components/chat/ChatView";
 import type { SettingsTabId } from "@/components/settings/SettingsNav";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
-import { ProvidersSettings } from "@/components/settings/ProvidersSettings";
-import { RuntimeSettings } from "@/components/settings/RuntimeSettings";
 import { ThemeMenu } from "@/components/theme/ThemeMenu";
 import { Button } from "@/components/ui/button";
 import {
@@ -69,7 +67,7 @@ const DEFAULT_SIDEBAR_WIDTH = 220;
 const MIN_SIDEBAR_WIDTH = 160;
 const MAX_SIDEBAR_WIDTH = 340;
 
-type RailSection = "workspaces" | "knowledge" | "git" | "agents" | "settings";
+type RailSection = "workspaces" | "knowledge" | "git" | "settings";
 
 interface RailItem {
   id: RailSection;
@@ -80,7 +78,6 @@ const TOP_RAIL_ITEMS: readonly RailItem[] = [
   { id: "workspaces", label: "Workspaces" },
   { id: "knowledge", label: "Knowledge" },
   { id: "git", label: "Source Control" },
-  { id: "agents", label: "Agents & Providers" },
 ];
 
 const BOTTOM_RAIL_ITEMS: readonly RailItem[] = [
@@ -504,14 +501,27 @@ export function AppLayout() {
     [activeWorkspaceId],
   );
 
+  const updateSessionTitle = useCallback((workspaceId: string | null, sessionId: string, title: string) => {
+    const update = (items: Session[]) => items.map((item) =>
+      item.id === sessionId ? { ...item, title } : item,
+    );
+    if (workspaceId) {
+      setSessionsByWorkspace((previous) => {
+        const items = previous[workspaceId];
+        return items ? { ...previous, [workspaceId]: update(items) } : previous;
+      });
+    } else {
+      setStandaloneSessions(update);
+    }
+  }, []);
+
   const handleRenameSession = useCallback(
     async (sessionId: string, title: string) => {
       if (!isTauri()) return;
       const updated = await renameSession(sessionId, title);
-      if (updated.workspaceId) await refreshSessionsFor(updated.workspaceId);
-      else await refreshStandaloneSessions();
+      updateSessionTitle(updated.workspaceId, updated.id, updated.title);
     },
-    [refreshSessionsFor, refreshStandaloneSessions],
+    [updateSessionTitle],
   );
 
   const handleDeleteSession = useCallback(
@@ -1016,12 +1026,6 @@ export function AppLayout() {
                   onResetZoom={resetZoom}
                 />
               )}
-              {activeSection === "agents" && (
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-2">
-                  <RuntimeSettings catalog={agentCatalog} />
-                  <ProvidersSettings catalog={agentCatalog} />
-                </div>
-              )}
             </aside>
           </div>
 
@@ -1137,27 +1141,7 @@ export function AppLayout() {
                         );
                       }
                     }}
-                    onSessionTitleUpdated={(workspaceId, sessionId, title) => {
-                      if (!workspaceId) {
-                        setStandaloneSessions((previous) =>
-                          previous.map((item) =>
-                            item.id === sessionId ? { ...item, title } : item,
-                          ),
-                        );
-                        return;
-                      }
-                      const targetWorkspaceId = workspaceId;
-                      setSessionsByWorkspace((prev) => {
-                        const list = prev[targetWorkspaceId];
-                        if (!list) return prev;
-                        return {
-                          ...prev,
-                          [targetWorkspaceId]: list.map((s) =>
-                            s.id === sessionId ? { ...s, title } : s,
-                          ),
-                        };
-                      });
-                    }}
+                    onSessionTitleUpdated={updateSessionTitle}
                   />
                 )}
               </div>

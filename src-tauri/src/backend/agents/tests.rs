@@ -223,12 +223,12 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
         ),
         (
             RuntimeKind::OpenCode,
-            json!({"kind":"other","name":"ela_query_knowledge","rawInput":{"query":"test"}}),
+            json!({"kind":"other","name":"workspace_tools_query_knowledge","rawInput":{"query":"test"}}),
         ),
         (
             RuntimeKind::Claude,
             json!({"rawInput":{"query":"test"},"_meta":{"claudeCode":{
-            "toolName":"mcp__ela__query_knowledge","mcpServer":{"name":"ela","source":"sdk"}}}}),
+            "toolName":"mcp__workspace_tools__query_knowledge","mcpServer":{"name":crate::backend::mcp::WORKSPACE_TOOLS_ID,"source":"sdk"}}}}),
         ),
     ] {
         let approval = Approval::from_bridge_request(&request(call), runtime, &bridge).unwrap();
@@ -263,7 +263,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
         );
     }
     let mut codex = json!({"id":2,"method":"mcpServer/elicitation/request","params":{
-        "serverName":"ela","mode":"form","requestedSchema":{"type":"object","properties":{}},
+        "serverName":crate::backend::mcp::WORKSPACE_TOOLS_ID,"mode":"form","requestedSchema":{"type":"object","properties":{}},
         "_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"query_knowledge","tool_params":{"query":"test"}}
     }});
     let approval = Approval::from_bridge_request(&codex, RuntimeKind::Codex, &bridge).unwrap();
@@ -291,7 +291,7 @@ async fn native_mcp_approvals_require_advertised_names_and_never_grant_shell_acc
     assert!(
         Approval::from_bridge_request(
             &request(json!({
-                "kind":"other","name":"execute","rawInput":{"code":"tools.ela_query_knowledge({})"}
+                "kind":"other","name":"execute","rawInput":{"code":"tools.workspace_tools_query_knowledge({})"}
             })),
             RuntimeKind::OpenCode,
             &bridge
@@ -384,6 +384,7 @@ fn pdf_attachment(content: &str, page_images: Vec<PdfPageImage>) -> FileAttachme
         Vec::new()
     };
     FileAttachment::Pdf {
+        project_reference: None,
         name: "document.pdf".into(),
         data: "JVBERi0xLjQK".into(),
         content: content.into(),
@@ -627,6 +628,7 @@ fn acp_pdf_prompts_follow_advertised_capabilities() {
             .any(|block| block["mimeType"] == "image/jpeg")
     );
     let incomplete_pdf = FileAttachment::Pdf {
+        project_reference: None,
         name: "large-scan.pdf".into(),
         data: "JVBERi0xLjQK".into(),
         content: String::new(),
@@ -695,6 +697,7 @@ fn antigravity_receives_all_pdf_pages_as_images_even_with_embedded_context() {
         .unwrap();
     let attachments: Vec<_> = (0..5)
         .map(|index| FileAttachment::Pdf {
+            project_reference: None,
             name: format!("document-{index}.pdf"),
             data: "JVBERi0xLjQK".into(),
             content: String::new(),
@@ -719,6 +722,7 @@ fn antigravity_receives_all_pdf_pages_as_images_even_with_embedded_context() {
         .unwrap();
     turn.acp_prompt.unwrap().wait(WAIT).unwrap();
     let incomplete = FileAttachment::Pdf {
+        project_reference: None,
         name: "missing.pdf".into(),
         data: "JVBERi0xLjQK".into(),
         content: "partial".into(),
@@ -744,6 +748,7 @@ fn multiple_pdf_resources_reach_the_acp_prompt() {
     let mut request = prompt(false);
     request.attachments = (0..5)
         .map(|index| FileAttachment::Pdf {
+            project_reference: None,
             name: format!("document-{index}.pdf"),
             data: "JVBERi0xLjQK".into(),
             content: "document text".into(),
@@ -787,6 +792,7 @@ fn new_chats_send_multiple_pdf_attachments() {
         let mut request = prompt(false);
         request.attachments = (0..5)
             .map(|index| FileAttachment::Pdf {
+                project_reference: None,
                 name: format!("document-{index}.pdf"),
                 data: "JVBERi0xLjQK".into(),
                 content: String::new(),
@@ -834,6 +840,7 @@ fn selected_pdf_source_is_saved_with_the_message_not_sent_as_prompt_text() {
         sessions::create_standalone(&store, RuntimeKind::Copilot, "PDF".into(), None).unwrap();
     let mut request = prompt(false);
     request.attachments = vec![FileAttachment::Pdf {
+        project_reference: None,
         name: "example.pdf".into(),
         data: "JVBERi0xLjQK".into(),
         content: String::new(),
@@ -1183,6 +1190,36 @@ fn agent_system_instructions_include_progress_and_scope_memory_rules() {
         agent_system_prompt(None, &scoped_prompt(false, false))
             .contains("do not reveal chain-of-thought")
     );
+}
+
+#[test]
+fn project_image_references_use_runtime_image_input_or_path_fallback() {
+    for (kind, scenario) in [
+        (RuntimeKind::Codex, "reference-image"),
+        (RuntimeKind::Antigravity, "reference-image"),
+        (RuntimeKind::Copilot, "reference-image-fallback"),
+    ] {
+        let temp = TestDirectory::new();
+        let store = temp.store();
+        let workspace = workspaces::open(&store, &temp.workspace("workspace")).unwrap();
+        let session = sessions::create(&store, workspace.id, kind, "Media context".into(), None).unwrap();
+        let mut request = prompt(false);
+        request.attachments.push(FileAttachment::Image {
+            name: "32x32.png".into(), mime_type: "image/png".into(), data: "AAAA".into(),
+            project_reference: ProjectReference {
+                path: "assets/32x32.png".into(), directory: false, start_line: None, end_line: None,
+            },
+        });
+        let result = Agents::default().run(&store, session.id, request, |_| true, |kind, root, _, _| {
+            fixture(kind, root, scenario)
+        }).unwrap();
+        assert_eq!(result, TurnStatus::Completed);
+        let history = sessions::history(&temp.store(), session.id).unwrap();
+        let attachment = &history[0].attachments[0];
+        assert_eq!(attachment.mime_type, "image/png");
+        assert_eq!(attachment.project_reference.as_ref().unwrap().path, "assets/32x32.png");
+        assert!(!serde_json::to_string(&history).unwrap().contains("AAAA"));
+    }
 }
 
 #[test]

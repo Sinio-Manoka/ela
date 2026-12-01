@@ -20,17 +20,13 @@ export interface ProjectPathResults {
   hasMore: boolean;
   indexing: boolean;
   partial: boolean;
+  progress: number | null;
+  watching: boolean;
+  indexedCount: number;
 }
 
 export function findProjectPaths(workspaceId: string, query: string, limit = 24) {
   return invoke<ProjectPathResults>("project_reference_paths", { workspaceId, query, limit });
-}
-
-export async function projectReferenceAttachment(workspaceId: string, path: string, startLine?: number, endLine?: number) {
-  const content = await invoke<string | null>("project_reference_context", { workspaceId, path, startLine, endLine });
-  if (content === null) return null;
-  const projectReference = { path, directory: content.startsWith("Project folder: "), startLine, endLine };
-  return { type: "text", name: projectPathName(path), content, projectReference } satisfies AgentPromptAttachment;
 }
 
 export function referenceAtCursor(text: string, caret: number) {
@@ -61,9 +57,28 @@ export function projectReferenceSpans(text: string) {
   }).filter(({ path }) => path.length > 0);
 }
 
-export async function resolveProjectReferences(workspaceId: string, text: string, limit: number) {
+type PdfAttachment = Extract<AgentPromptAttachment, { type: "pdf" }>;
+
+export async function resolveProjectReferences(
+  workspaceId: string, text: string, supplied: AgentPromptAttachment[],
+  preparePdf: (file: File, maxText: number, maxImages: number) => Promise<Omit<PdfAttachment, "type" | "name">>,
+  signal?: AbortSignal,
+) {
   const attachments: AgentPromptAttachment[] = [];
   const dedup = new Set<string>();
+  const encoder = new TextEncoder();
+  let textBudget = 512 * 1024;
+  let imageBudget = 8 * 1024 * 1024;
+  let pdfBudget = 10 * 1024 * 1024;
+  const dataBytes = (data: string) => data.length / 4 * 3 - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0);
+  for (const attachment of supplied) {
+    if (attachment.type === "image") imageBudget -= dataBytes(attachment.data);
+    else textBudget -= encoder.encode(attachment.content).byteLength;
+    if (attachment.type === "pdf") {
+      pdfBudget -= dataBytes(attachment.data);
+      imageBudget -= attachment.pageImages.reduce((sum, page) => sum + dataBytes(page.data), 0);
+    }
+  }
   for (const { path, startLine: start, endLine: end, quoted } of projectReferenceSpans(text)) {
     if ((start !== undefined && (!Number.isSafeInteger(start) || start < 1)) ||
         (end !== undefined && (!Number.isSafeInteger(end) || end < (start ?? 1)))) {
@@ -73,12 +88,49 @@ export async function resolveProjectReferences(workspaceId: string, text: string
     if (dedup.has(key)) continue;
     dedup.add(key);
     if (dedup.size > 24) throw new Error("Use at most 24 project references in one message.");
-    const attachment = await projectReferenceAttachment(workspaceId, path, start, end);
-    if (!attachment) {
+    signal?.throwIfAborted();
+    const payload = await invoke<string | { mimeType: string; data: string } | null>(
+      "project_reference_context", { workspaceId, path, startLine: start, endLine: end },
+    );
+    if (payload === null) {
       if (quoted || start !== undefined || path.includes("/")) throw new Error(`Project reference not found: ${path}`);
       continue;
     }
-    if (attachments.length >= limit) throw new Error("Use at most 12 project references and attachments per message.");
+    if (attachments.length + supplied.length >= 12) throw new Error("Use at most 12 project references and attachments per message.");
+    const projectReference = { path, directory: typeof payload === "string" && payload.startsWith("Project folder: "), startLine: start, endLine: end };
+    const name = projectPathName(path);
+    const fallback = (reason: string): AgentPromptAttachment => ({
+      type: "text", name, projectReference,
+      content: textBudget > 1024 ? `Project file: ${path}\n${reason} File contents were not included.` : "",
+    });
+    let attachment: AgentPromptAttachment;
+    if (typeof payload === "string") {
+      attachment = encoder.encode(payload).byteLength <= textBudget
+        ? { type: "text", name, content: payload, projectReference }
+        : fallback("The inline text budget was reached.");
+    } else if (payload.mimeType === "application/pdf") {
+      const size = dataBytes(payload.data);
+      if (size > pdfBudget) {
+        attachment = fallback("The inline PDF budget was reached.");
+      } else {
+        try {
+          const bytes = Uint8Array.from(atob(payload.data), (character) => character.charCodeAt(0));
+          const prepared = await preparePdf(new File([bytes], name, { type: payload.mimeType }), textBudget, imageBudget);
+          attachment = { ...prepared, type: "pdf", name, projectReference };
+          pdfBudget -= size;
+          imageBudget -= prepared.pageImages.reduce((sum, page) => sum + dataBytes(page.data), 0);
+        } catch {
+          signal?.throwIfAborted();
+          attachment = fallback("The PDF could not be decoded or exceeds the preview limits.");
+        }
+      }
+    } else if (dataBytes(payload.data) <= imageBudget) {
+      imageBudget -= dataBytes(payload.data);
+      attachment = { type: "image", name, ...payload, projectReference };
+    } else {
+      attachment = fallback("The inline image budget was reached.");
+    }
+    if (attachment.type !== "image") textBudget -= encoder.encode(attachment.content).byteLength;
     attachments.push(attachment);
   }
   return attachments;

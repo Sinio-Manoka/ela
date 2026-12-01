@@ -114,6 +114,8 @@ pub(super) enum FileAttachment {
     },
     Pdf {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_reference: Option<ProjectReference>,
         data: String,
         content: String,
         page_images: Vec<PdfPageImage>,
@@ -121,6 +123,12 @@ pub(super) enum FileAttachment {
         page_count: usize,
         text_truncated: bool,
         image_pages_truncated: bool,
+    },
+    Image {
+        name: String,
+        mime_type: String,
+        data: String,
+        project_reference: ProjectReference,
     },
 }
 
@@ -329,7 +337,13 @@ impl Agents {
             with_context(store, session.workspace_id, &prompt)?,
             &prior_history,
         )?;
-        let system_prompt = agent_system_prompt(session.workspace_id, &prompt);
+        let mut system_prompt = agent_system_prompt(session.workspace_id, &prompt);
+        if !session.title_manually_set && !prompt.read_only_workspace {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(include_str!("../../../../prompts/chat-title.md").trim());
+            system_prompt.push_str("\nCurrent title (data): ");
+            system_prompt.push_str(&serde_json::to_string(&session.title)?);
+        }
         let read_only_workspace = prompt.read_only_workspace;
         let turn_id = Uuid::new_v4();
         if session.workspace_id.is_some() {
@@ -338,7 +352,10 @@ impl Agents {
         if !emit(AgentEvent::Started { turn_id }) {
             return Ok(TurnStatus::Cancelled);
         }
-        if let Ok(Some(new_title)) = sessions::auto_rename_if_default(store, id, &prompt.text) {
+        if !session.title_manually_set
+            && sessions::is_default_title(&session.title)
+            && let Ok(Some(new_title)) = sessions::auto_rename_if_default(store, id, &prompt.text)
+        {
             let _ = emit(AgentEvent::TitleUpdated {
                 turn_id,
                 title: new_title,
@@ -362,7 +379,7 @@ impl Agents {
                         source_path: None,
                         project_reference: project_reference.clone(),
                     },
-                    FileAttachment::Pdf { name, data, .. } => MessageAttachment {
+                    FileAttachment::Pdf { name, data, project_reference, .. } => MessageAttachment {
                         name: name.clone(),
                         mime_type: "application/pdf".into(),
                         size: data.len() / 4 * 3
@@ -374,7 +391,14 @@ impl Agents {
                                 0
                             },
                         source_path: prompt.resolved_sources.get(index).cloned().flatten(),
-                        project_reference: None,
+                        project_reference: project_reference.clone(),
+                    },
+                    FileAttachment::Image { name, data, mime_type, project_reference } => MessageAttachment {
+                        name: name.clone(),
+                        mime_type: mime_type.clone(),
+                        size: (data.len() / 4 * 3).saturating_sub(data.bytes().rev().take_while(|byte| *byte == b'=').count()),
+                        source_path: None,
+                        project_reference: Some(project_reference.clone()),
                     },
                 })
                 .collect(),
@@ -385,6 +409,7 @@ impl Agents {
             turn_id,
             context_model: (session.runtime, session.model_id.clone(), session.provider_id),
             text: String::new(),
+            suggested_title: None,
             trace: Vec::new(),
             needs_separator: false,
             journal: &journal,
@@ -466,6 +491,15 @@ impl Agents {
         })?;
         if let Err(error) = journal.clear_progress() {
             tracing::warn!(?error, "Could not clear saved turn progress");
+        }
+        if status == TurnStatus::Completed
+            && let Some(title) = output.suggested_title
+        {
+            match sessions::apply_suggested_title(store, id, &title, false) {
+                Ok(Some(title)) => { emit(AgentEvent::TitleUpdated { turn_id, title }); }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(?error, "Could not save suggested chat title"),
+            }
         }
         emit(AgentEvent::Finished { turn_id, status });
         if status == TurnStatus::Cancelled {
@@ -680,8 +714,9 @@ fn with_context(store: &Store, workspace_id: Option<Uuid>, prompt: &Prompt) -> R
     let mut pdf_bytes = 0usize;
     let mut image_bytes = 0usize;
     for attachment in &prompt.attachments {
-        let name = match attachment {
-            FileAttachment::Text { name, .. } | FileAttachment::Pdf { name, .. } => name,
+        let (name, project_reference) = match attachment {
+            FileAttachment::Text { name, project_reference, .. } | FileAttachment::Pdf { name, project_reference, .. } => (name, project_reference.as_ref()),
+            FileAttachment::Image { name, project_reference, .. } => (name, Some(project_reference)),
         };
         if name.trim().is_empty() || name.len() > 255 || name.contains('/') || name.contains('\\') {
             return Err(Error::InvalidInput("An attached file has an invalid name."));
@@ -691,9 +726,14 @@ fn with_context(store: &Store, workspace_id: Option<Uuid>, prompt: &Prompt) -> R
                 "Files that may contain credentials cannot be attached.",
             ));
         }
+        if let Some(reference) = project_reference
+            && !super::files::safe_reference(super::files::relative(&reference.path)?)
+        {
+            return Err(Error::InvalidInput("Files that may contain credentials cannot be referenced."));
+        }
         match attachment {
             FileAttachment::Text { content, .. } => {
-                if !is_supported_text_attachment_name(name) {
+                if project_reference.is_none() && !is_supported_text_attachment_name(name) {
                     return Err(Error::InvalidInput(
                         "Only supported text files can be attached.",
                     ));
@@ -707,6 +747,12 @@ fn with_context(store: &Store, workspace_id: Option<Uuid>, prompt: &Prompt) -> R
                     .checked_add(content.len())
                     .ok_or(Error::InvalidInput("The attached files are too large."))?;
             }
+            FileAttachment::Image { mime_type, data, .. } => {
+                if !matches!(mime_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+                    return Err(Error::InvalidInput("Unsupported image format."));
+                }
+                image_bytes += validate_base64(data, 2 * 1024 * 1024)?;
+            }
             FileAttachment::Pdf {
                 data,
                 content,
@@ -715,7 +761,7 @@ fn with_context(store: &Store, workspace_id: Option<Uuid>, prompt: &Prompt) -> R
                 page_count,
                 ..
             } => {
-                if !name.to_ascii_lowercase().ends_with(".pdf") {
+                if project_reference.is_none() && !name.to_ascii_lowercase().ends_with(".pdf") {
                     return Err(Error::InvalidInput(
                         "PDF attachments must use the .pdf file extension.",
                     ));
@@ -759,7 +805,7 @@ fn with_context(store: &Store, workspace_id: Option<Uuid>, prompt: &Prompt) -> R
     }
     if image_bytes > MAX_PDF_IMAGE_BYTES {
         return Err(Error::InvalidInput(
-            "Rendered PDF pages must total no more than 8 MiB.",
+            "Images and rendered PDF pages must total no more than 8 MiB.",
         ));
     }
 
@@ -869,6 +915,7 @@ struct TurnOutput<'a> {
     turn_id: Uuid,
     context_model: (RuntimeKind, Option<String>, Option<Uuid>),
     text: String,
+    suggested_title: Option<String>,
     trace: Vec<TraceEntry>,
     needs_separator: bool,
     journal: &'a Journal,
@@ -1328,6 +1375,13 @@ fn drive(
                             data: serde_json::Value::Null,
                         });
                     }
+                    ToolEvent::ChatTitleSuggested { title, accepted } => {
+                        let allowed = !read_only_workspace && !control.cancelled.load(Ordering::Relaxed);
+                        if allowed {
+                            output.suggested_title = Some(title);
+                        }
+                        let _ = accepted.send(allowed);
+                    }
                     ToolEvent::Started { id, title, detail } => {
                         output.mark_tool_boundary();
                         let params = serde_json::json!({"update":{"sessionUpdate":"tool_call",
@@ -1609,16 +1663,14 @@ fn handle_approval(
             && !approval.is_knowledge_bridge()
     {
         Verdict::Deny
+    } else if approval.is_bridge_permission() && request.targets == ["mcp:ela:suggest_chat_title"] {
+        Verdict::Allow
     } else {
         let verdict = permissions::evaluate(store, workspace_id, session_id, request)?;
-        if approval.is_knowledge_edit() && verdict != Verdict::Deny {
+        if approval.is_knowledge_edit() && approval.is_bridge_permission() && verdict != Verdict::Deny {
             // The gateway shows the exact mutation for approval. The runtime
             // permission only lets the request reach that gateway.
-            if approval.is_bridge_permission() {
-                Verdict::Allow
-            } else {
-                Verdict::Ask
-            }
+            Verdict::Allow
         } else if approval.is_bridge_permission() && verdict == Verdict::Allow {
             Verdict::Ask
         } else {

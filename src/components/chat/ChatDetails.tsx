@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   ChevronRight,
+  Database,
   GitBranch,
   ShieldCheck,
   SquareTerminal,
@@ -25,6 +26,7 @@ import {
   type GitSummary,
 } from "@/lib/backend/git";
 import type { Workspace } from "@/lib/backend/workspaces";
+import { findProjectPaths, type ProjectPathResults } from "@/lib/project-references";
 
 interface ChatDetailsProps {
   workspace: Workspace;
@@ -38,6 +40,7 @@ const rowClass =
   "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring";
 
 function permissionLabel({ title, target }: ApprovalRecord) {
+  if (target.startsWith("mcp:ela:")) return title.replace(/^Ela \/ /, "Workspace tools / ");
   const firstLine = target.split(/\r?\n/, 1)[0]?.trim();
   if (!firstLine) return title;
   if (title === "Edit files" || title === "Read files") {
@@ -196,6 +199,21 @@ export function ChatDetails({
   const [changes, setChanges] = useState<GitSummary | null>(null);
   const [gitError, setGitError] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [indexState, setIndexState] = useState<{ workspaceId: string; result: ProjectPathResults | null }>();
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const result = await findProjectPaths(workspace.id, "", 0).catch(() => null);
+      if (!active) return;
+      setIndexState({ workspaceId: workspace.id, result });
+      timer = setTimeout(refresh, result?.indexing ? 200 : 800);
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [workspace.id]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -244,6 +262,10 @@ export function ChatDetails({
   }, [workspace.id]);
 
   const allowedCount = approvals.filter((approval) => approval.allowed).length;
+  const index = indexState?.workspaceId === workspace.id ? indexState.result : undefined;
+  const indexSubtitle = index === null ? "Unavailable"
+    : !index || index.indexing ? index?.progress == null ? "Discovering files" : "Updating paths"
+      : index.partial ? "Some paths unavailable" : index.watching ? "Watching for changes" : "Watch unavailable";
   const selectedChange = changes?.changes.find(
     (change) => change.path === selectedPath,
   );
@@ -343,6 +365,19 @@ export function ChatDetails({
         </div>
       </details>
 
+      <div className="mt-1.5 min-w-0 border-t border-border/70 pt-1.5" aria-label="Workspace indexing">
+        <span className="block px-1.5 pb-1 text-[11px] leading-3 text-muted-foreground">Indexing</span>
+        <div className="flex h-6 items-center gap-1.5 px-1.5">
+          <Database aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{indexSubtitle}</span>
+          <span className="shrink-0 tabular-nums text-muted-foreground" role="progressbar"
+            aria-label="Workspace indexing progress" aria-valuenow={index?.progress ?? undefined}
+            title={index ? `${index.indexedCount.toLocaleString()} indexed paths` : undefined}>
+            {index?.progress == null ? "—" : `${index.progress}%`}
+          </span>
+        </div>
+      </div>
+
       <details className="group mt-1.5 min-w-0 border-t border-border/70 pt-1.5">
         <CardSummary
           icon={ShieldCheck}
@@ -400,7 +435,9 @@ export function ChatDetails({
                 >
                   <div className="min-w-0">
                     <pre className="whitespace-pre-wrap break-all font-mono">
-                      {approval.target || approval.title}
+                      {approval.target.startsWith("mcp:ela:")
+                        ? `Workspace tools / ${approval.target.slice("mcp:ela:".length)}`
+                        : approval.target || approval.title}
                     </pre>
                     <p className="mt-1 opacity-75">
                       {approval.automatic

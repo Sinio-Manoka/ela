@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, sync::OnceLock};
 
 use tauri::{AppHandle, Runtime, State, ipc::Invoke};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 use super::{
@@ -25,6 +26,7 @@ pub(crate) fn invoke_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool + Send 
     tauri::generate_handler![
         list_workspaces,
         open_workspace,
+        open_workspace_folder,
         select_workspace,
         rename_workspace,
         archive_workspace,
@@ -171,6 +173,18 @@ async fn open_workspace(backend: State<'_, Backend>, path: String) -> Result<Wor
         workspaces::open(&backend.store, &path)
     })
     .await
+}
+
+#[tauri::command]
+async fn open_workspace_folder<R: Runtime>(
+    app: AppHandle<R>,
+    backend: State<'_, Backend>,
+    id: Uuid,
+) -> Result<()> {
+    let path = run(backend, move |backend| workspaces::root(&backend.store, id)).await?;
+    app.opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<String>)
+        .map_err(|error| Error::Runtime(error.to_string()))
 }
 
 #[tauri::command]

@@ -25,6 +25,7 @@ import {
   Languages,
   Lightbulb,
   ListPlus,
+  Paperclip,
   Plus,
   Slash,
   X,
@@ -73,6 +74,8 @@ export interface PromptCommand {
   allowEmptySubmit?: boolean;
   /** Optional inline drill-down options (e.g. /permissions modes). */
   subOptions?: PromptSubOption[];
+  onSelect?: () => void;
+  panel?: ReactNode;
 }
 
 function findPromptItem(
@@ -166,6 +169,7 @@ interface AIPromptProps {
   className?: string;
   footerTools?: ReactNode;
   onQueue?: (text: string, effort: string | null) => boolean;
+  queuePanel?: ReactNode;
 }
 
 const DEFAULT_COMMANDS: PromptCommand[] = [
@@ -329,7 +333,7 @@ function AttachmentChip({
   return (
     <motion.li
       animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-      className="flex h-10 max-w-52 items-center gap-2 rounded-md border border-border bg-background/60 py-1 pr-1.5 pl-1"
+      className="flex h-8 min-w-0 items-center gap-2 rounded-md px-2 hover:bg-accent/60"
       exit={{
         opacity: 0,
         filter: "blur(2px)",
@@ -339,7 +343,7 @@ function AttachmentChip({
       layout="position"
       transition={{ duration: 0.2, ease: EASE_OUT }}
     >
-      <span className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded bg-accent/60 text-muted-foreground">
+      <span className="flex size-5 shrink-0 items-center justify-center overflow-hidden rounded text-muted-foreground">
         {previewUrl ? (
           // biome-ignore lint/performance/noImgElement: object URL preview, nothing to optimise
           <img
@@ -353,14 +357,8 @@ function AttachmentChip({
           <FileText aria-hidden="true" className="size-4" />
         )}
       </span>
-      <span className="min-w-0 flex-1 leading-tight">
-        <span className="block truncate text-xs text-foreground">
-          {file.name}
-        </span>
-        <span className="block text-[10px] text-muted-foreground tabular-nums">
-          {formatSize(file.size)}
-        </span>
-      </span>
+      <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={file.name}>{file.name}</span>
+      <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{formatSize(file.size)}</span>
       <button
         aria-label={`Remove ${file.name}`}
         className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
@@ -395,10 +393,12 @@ function CommandMenuHeader({
   activeSubCommand,
   title,
   onBack,
+  panel,
 }: {
   activeSubCommand: PromptCommand | PromptSubOption | null;
   title: string;
   onBack: () => void;
+  panel: boolean;
 }) {
   return (
     <div className="ml-auto flex min-w-0 items-center gap-3 text-[10px] text-muted-foreground/75">
@@ -419,20 +419,20 @@ function CommandMenuHeader({
           </span>
         )}
       </span>
-      <span className="inline-flex items-center gap-1">
+      {!panel && <span className="inline-flex items-center gap-1">
         <span className="inline-flex items-center gap-0.5 text-muted-foreground">
           <ArrowUp aria-hidden="true" className="size-3" />
           <ArrowDown aria-hidden="true" className="size-3" />
         </span>
         move
-      </span>
-      <span className="inline-flex items-center gap-1">
+      </span>}
+      {!panel && <span className="inline-flex items-center gap-1">
         <CornerDownLeft
           aria-hidden="true"
           className="size-3 text-muted-foreground"
         />
         pick
-      </span>
+      </span>}
       <span className="inline-flex items-center gap-1">
         <X aria-hidden="true" className="size-3 text-muted-foreground" />
         close
@@ -449,6 +449,7 @@ function CommandMenu({
   activeIndex,
   label,
   status,
+  panel,
   shouldReduceMotion,
   onHover,
   onSelect,
@@ -461,6 +462,7 @@ function CommandMenu({
   activeIndex: number;
   label: string;
   status?: string;
+  panel?: ReactNode;
   shouldReduceMotion: boolean | null;
   onHover: (index: number) => void;
   onSelect: (command: PromptCommand) => void;
@@ -470,6 +472,12 @@ function CommandMenu({
   const optionRowClass =
     "box-border flex h-7 min-h-7 max-h-7 shrink-0 cursor-pointer items-center gap-2 rounded-md px-2";
   const listRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const panelId = panel ? activeSubCommand?.id : undefined;
+
+  useEffect(() => {
+    if (panelId) panelRef.current?.focus();
+  }, [panelId]);
 
   useEffect(() => {
     listRef.current
@@ -497,7 +505,8 @@ function CommandMenu({
     >
       <div className="px-1 pb-1.5">
         {/* The highlight follows the keyboard instantly, without a transition. */}
-        <div
+        {panel ? <div id={id} role="group" aria-label={activeSubCommand?.label ?? label}
+          className="max-h-[202px] overflow-y-auto overscroll-contain outline-none" ref={panelRef} tabIndex={-1}>{panel}</div> : <div
           aria-label={activeSubCommand?.label ?? label}
           className="max-h-[202px] flex flex-col gap-0.5 overflow-y-auto overscroll-contain"
           id={id}
@@ -576,7 +585,7 @@ function CommandMenu({
                       {command.description}
                     </span>
                   )}
-                  {command.subOptions?.length ? (
+                  {command.subOptions?.length || command.panel ? (
                     <ChevronRight
                       aria-hidden="true"
                       className="ml-auto size-3.5 shrink-0 text-muted-foreground/70"
@@ -584,7 +593,7 @@ function CommandMenu({
                   ) : null}
                 </div>
               ))}
-        </div>
+        </div>}
         {status && <p role="status" className="px-2 py-1 text-xs text-muted-foreground">{status}</p>}
       </div>
     </motion.div>
@@ -922,6 +931,7 @@ export default function AI_Prompt({
   className,
   footerTools,
   onQueue,
+  queuePanel,
 }: AIPromptProps) {
   const { pack } = useIconPack();
   const FolderIcon = pack.icons.folder;
@@ -934,6 +944,7 @@ export default function AI_Prompt({
   const [activeMenuPath, setActiveMenuPath] = useState<string[]>([]);
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
+  const [manualMenuOpen, setManualMenuOpen] = useState(false);
   const menuId = useId();
   const [caret, setCaret] = useState(initialText.length);
   const [referenceDismissed, setReferenceDismissed] = useState(true);
@@ -1025,9 +1036,6 @@ export default function AI_Prompt({
         })),
       }
     : null;
-  const availableCommands = effortCommand
-    ? [...commands.filter((item) => item.id !== "effort"), effortCommand]
-    : commands;
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -1043,6 +1051,7 @@ export default function AI_Prompt({
     }
     lastDraftKeyRef.current = draft.key;
     updateText(draft.text);
+    setManualMenuOpen(false);
     setCommand(null);
     setActiveMenuPath([]);
     setMenuDismissed(true);
@@ -1144,6 +1153,28 @@ export default function AI_Prompt({
     slashMenu && !command && value.startsWith("/") && !WHITESPACE.test(value)
       ? value.slice(1).toLowerCase()
       : null;
+  const canQueue = Boolean(onQueue && responding && value.trim() && slashQuery === null && !attachments.length && !command && !addingAttachments);
+  const chooseFiles = () => {
+    if (!isTauri()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    void pickChatAttachments().then(addNativeFiles).catch((error: unknown) => onAttachmentError?.(error));
+  };
+  const availableCommands: PromptCommand[] = [
+    { id: "@attach", label: "Attach files", icon: <Paperclip />, onSelect: chooseFiles },
+    ...(attachments.length || addingAttachments ? [{
+      id: "@attachments", label: "Attachments", icon: <FileText />,
+      description: addingAttachments ? "Adding files…" : `${attachments.length} attached`,
+      panel: <ul className="space-y-0.5">
+        {attachments.map((attachment) => <AttachmentChip attachment={attachment} key={attachment.id}
+          onRemove={() => removeAttachment(attachment.id)} />)}
+        {addingAttachments && <li role="status" className="px-2 py-1 text-xs text-muted-foreground">Adding files…</li>}
+      </ul>,
+    }] : []),
+    ...commands.filter((item) => !effortCommand || item.id !== "effort"),
+    ...(effortCommand ? [effortCommand] : []),
+  ];
   const activeSubCommand = !reference && activeMenuPath.length
     ? findPromptItem(availableCommands, activeMenuPath[activeMenuPath.length - 1]!)
     : null;
@@ -1154,13 +1185,15 @@ export default function AI_Prompt({
         description: item.path.includes("/") ? item.path.split("/").slice(0, -1).join(" › ") : undefined,
         icon: item.directory ? <FolderIcon /> : <FileText />,
       })), ...(currentReferences?.result?.hasMore ? [{ id: "@more-project-files", label: "Show more results", icon: <Plus /> }] : [])]
-    : slashQuery === null
+    : manualMenuOpen ? availableCommands
+      : slashQuery === null
       ? []
     : availableCommands.filter((c) => c.label.toLowerCase().includes(slashQuery));
   const subOptions = activeSubCommand?.subOptions ?? [];
+  const activePanel = activeSubCommand && "panel" in activeSubCommand ? activeSubCommand.panel : undefined;
   const menuItemCount = activeSubCommand ? subOptions.length : matches.length;
   const menuOpen = Boolean(reference) ||
-    (!menuDismissed && (activeSubCommand ? subOptions.length > 0 : matches.length > 0));
+    (!menuDismissed && (activeSubCommand ? Boolean(activePanel) || subOptions.length > 0 : matches.length > 0));
   const activeIndex = Math.max(0, Math.min(menuIndex, menuItemCount - 1));
 
   const pickCommand = (picked: PromptCommand) => {
@@ -1176,21 +1209,33 @@ export default function AI_Prompt({
       }
       return;
     }
-    if (picked.subOptions?.length) {
+    if (picked.subOptions?.length || picked.panel) {
+      if (picked.panel && slashQuery !== null) {
+        updateText("");
+        setManualMenuOpen(true);
+      }
       setActiveMenuPath([picked.id]);
       setMenuDismissed(false);
       setMenuIndex(
         Math.max(
           0,
-          picked.subOptions.findIndex((o) => o.active)
+          picked.subOptions?.findIndex((o) => o.active) ?? 0
         )
       );
       editorRef.current?.focus();
       return;
     }
+    if (picked.onSelect) {
+      setManualMenuOpen(false);
+      setMenuDismissed(true);
+      if (slashQuery !== null) updateText("");
+      picked.onSelect();
+      return;
+    }
     setCommand(picked);
+    setManualMenuOpen(false);
     setActiveMenuPath([]);
-    updateText("");
+    if (slashQuery !== null) updateText("");
     setMenuIndex(0);
     editorRef.current?.focus();
   };
@@ -1211,9 +1256,10 @@ export default function AI_Prompt({
       return;
     }
     setActiveMenuPath([]);
-    updateText("");
+    setManualMenuOpen(false);
+    if (slashQuery !== null) updateText("");
     setMenuIndex(0);
-    setMenuDismissed(false);
+    setMenuDismissed(true);
     editorRef.current?.focus();
   };
 
@@ -1224,11 +1270,12 @@ export default function AI_Prompt({
       command?.allowEmptySubmit === true) &&
     !responding &&
     !addingAttachments;
-  const canQueue = Boolean(onQueue && responding && value.trim() && !attachments.length && !command && !addingAttachments);
 
   const submit = async () => {
     if (canQueue && onQueue?.(value.trim(), effort ?? null)) {
       updateText("");
+      setManualMenuOpen(false);
+      setActiveMenuPath([]);
       return;
     }
     if (!canSend) {
@@ -1308,8 +1355,10 @@ export default function AI_Prompt({
       } else if (activeSubCommand) {
         setActiveMenuPath((path) => path.slice(0, -1));
         setMenuIndex(0);
+        editorRef.current?.focus();
       } else {
         setMenuDismissed(true);
+        setManualMenuOpen(false);
       }
       return true;
     }
@@ -1361,11 +1410,19 @@ export default function AI_Prompt({
     Array.from(e.dataTransfer.types).includes("Files");
 
   const efforts = availableEfforts;
-  const hasTray = attachments.length > 0 || command !== null || addingAttachments;
-
   return (
     <div
       ref={dropTargetRef}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget)) return;
+        setMenuDismissed(true);
+        setManualMenuOpen(false);
+        setActiveMenuPath([]);
+        setReferenceDismissed(true);
+      }}
+      onKeyDown={(event) => {
+        if (menuOpen && event.key === "Escape" && !event.defaultPrevented) handleMenuKey(event.nativeEvent);
+      }}
       className={cn("relative w-full max-w-lg py-4", className)}
       onDragEnter={(e) => {
         if (hasFiles(e)) setIsDragging(true);
@@ -1391,6 +1448,11 @@ export default function AI_Prompt({
       }}
     >
       <div className="rounded-[14px] border border-border/80 bg-sidebar p-1">
+        {queuePanel && (
+          <section aria-label="Queued messages" className="px-1">
+            {queuePanel}
+          </section>
+        )}
         {(contextPicker || menuOpen) && (
           <div className="relative flex min-w-0 items-center gap-2 px-3 pt-1.5 pb-1">
             {contextPicker}
@@ -1398,6 +1460,7 @@ export default function AI_Prompt({
               <CommandMenuHeader
                 activeSubCommand={activeSubCommand}
                 title={reference ? "Project files" : "Commands"}
+                panel={Boolean(activePanel)}
                 onBack={() => {
                   setActiveMenuPath((path) => path.slice(0, -1));
                   setMenuIndex(0);
@@ -1431,16 +1494,17 @@ export default function AI_Prompt({
               commands={matches}
               id={menuId}
               label={reference ? "Project references" : "Commands"}
+              panel={activePanel}
               status={reference
                 ? !currentReferences ? "Finding project files…" : currentReferences.error
-                  ? "Could not load project files." : currentReferences.result?.indexing ? "Indexing workspace…"
+                  ? "Could not load project files." : currentReferences.result?.indexing ? undefined
                     : currentReferences.result?.partial ? "Some workspace paths could not be read."
                       : !matches.length ? "No matching paths." : undefined
                 : undefined}
               onHover={setMenuIndex}
               onSelect={pickCommand}
               onSelectSubOption={pickSubOption}
-              query={referenceQuery ?? slashQuery}
+              query={referenceQuery ?? (manualMenuOpen ? null : slashQuery)}
               shouldReduceMotion={shouldReduceMotion}
             />
           )}
@@ -1454,7 +1518,7 @@ export default function AI_Prompt({
           )}
         >
           <AnimatePresence initial={false}>
-            {hasTray && (
+            {command && (
               <motion.div
                 animate={{ height: "auto", opacity: 1 }}
                 className="overflow-hidden"
@@ -1466,7 +1530,7 @@ export default function AI_Prompt({
                 }}
               >
                 <ul
-                  aria-label="Attachments"
+                  aria-label="Selected command"
                   className="flex flex-wrap gap-2 px-3 pt-3"
                 >
                   <AnimatePresence initial={false} mode="popLayout">
@@ -1480,19 +1544,7 @@ export default function AI_Prompt({
                         }}
                       />
                     )}
-                    {attachments.map((attachment) => (
-                      <AttachmentChip
-                        attachment={attachment}
-                        key={attachment.id}
-                        onRemove={() => removeAttachment(attachment.id)}
-                      />
-                    ))}
                   </AnimatePresence>
-                  {addingAttachments && (
-                    <li role="status" className="self-center text-xs text-muted-foreground">
-                      Adding attachments…
-                    </li>
-                  )}
                 </ul>
               </motion.div>
             )}
@@ -1504,13 +1556,9 @@ export default function AI_Prompt({
                 : undefined
             }
             controls={menuOpen ? menuId : undefined}
-            onBlur={() => {
-              setMenuDismissed(true);
-              setActiveMenuPath([]);
-              setReferenceDismissed(true);
-            }}
             onChange={(text, nextCaret) => {
               updateText(text);
+              setManualMenuOpen(false);
               setActiveMenuPath([]);
               setMenuDismissed(false);
               setMenuIndex(0);
@@ -1539,8 +1587,9 @@ export default function AI_Prompt({
           <div className="flex items-center gap-1 px-2.5 pt-1 pb-2.5">
             <input
               ref={fileInputRef}
-              aria-label="Attach files"
+              aria-label="Choose attachment files"
               className="sr-only"
+              tabIndex={-1}
               multiple
               onChange={(e) => {
                 if (e.target.files?.length) {
@@ -1553,26 +1602,32 @@ export default function AI_Prompt({
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
-                  aria-label="Attach files"
+                  aria-label={attachments.length ? `Composer actions, ${attachments.length} attached` : "Composer actions"}
+                  aria-expanded={menuOpen}
                   className={cn(
-                    "mr-2 flex size-8 shrink-0 items-center justify-center rounded-md border border-border",
+                    "relative mr-2 flex size-8 shrink-0 items-center justify-center rounded-md border border-border",
                     "text-foreground/75 hover:bg-accent/60 hover:text-foreground",
                     "focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring",
                     "transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)]",
                   )}
                   onClick={() => {
-                    if (!isTauri()) {
-                      fileInputRef.current?.click();
-                      return;
-                    }
-                    void pickChatAttachments().then(addNativeFiles).catch((error: unknown) => onAttachmentError?.(error));
+                    const open = !menuOpen;
+                    setManualMenuOpen(open);
+                    setMenuDismissed(!open);
+                    setActiveMenuPath([]);
+                    setMenuIndex(0);
+                    setReferenceDismissed(true);
+                    if (open) editorRef.current?.focus();
                   }}
                   type="button"
                 >
                   <Plus aria-hidden="true" className="size-4" />
+                  {(attachments.length > 0 || addingAttachments) && <span
+                    className="absolute -top-1 -right-1 min-w-3.5 rounded-full bg-primary px-0.5 text-center text-[9px] leading-3.5 text-primary-foreground tabular-nums"
+                    aria-hidden="true">{attachments.length || "…"}</span>}
                 </button>
               </TooltipTrigger>
-              <TooltipContent side="top">Attach files</TooltipContent>
+              <TooltipContent side="top">Composer actions</TooltipContent>
             </Tooltip>
             {modelPicker ?? (
               <>
@@ -1593,11 +1648,21 @@ export default function AI_Prompt({
             )}
             <div className="flex-1" />
             {footerTools}
-            {canQueue && <button type="button" aria-label="Queue message" title="Queue message"
-              onClick={() => void submit()}
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground">
-              <ListPlus className="size-4" />
-            </button>}
+            {canQueue && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    aria-label="Queue message"
+                    className="grid size-8 shrink-0 place-items-center rounded-md border border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+                    onClick={() => void submit()}
+                    type="button"
+                  >
+                    <ListPlus aria-hidden="true" className="size-4" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">Queue message</TooltipContent>
+              </Tooltip>
+            )}
             <SendButton
               canSend={canSend}
               onSend={submit}

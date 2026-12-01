@@ -901,12 +901,13 @@ export function ChatView({
   type FollowUp = QueuedMessage & { effort: string | null; includeGlobalMemory: boolean; includeWorkspaceMemory: boolean };
   type Queue = { items: FollowUp[]; paused: boolean };
   const queueRef = useRef<Record<string, Queue>>({});
+  const startingQueuedSessions = useRef(new Set<string>());
   const queueSequence = useRef(0);
   const [queues, setQueues] = useState(queueRef.current);
   const changeQueue = useCallback((id: string, update: (queue: Queue) => Queue) => {
     const next = update(queueRef.current[id] ?? { items: [], paused: false });
     const all = { ...queueRef.current, [id]: next };
-    if (!next.items.length && !next.paused) delete all[id];
+    if (!next.items.length) delete all[id];
     queueRef.current = all;
     setQueues(all);
   }, []);
@@ -1489,7 +1490,9 @@ export function ChatView({
       let references: AgentPromptAttachment[] = [];
       try {
         if (workspace && trimmed.includes("#")) {
-          references = await resolveProjectReferences(workspace.id, trimmed, MAX_ATTACHMENT_COUNT - supplied.length);
+          const signal = memoryOptions?.signal ?? new AbortController().signal;
+          references = await resolveProjectReferences(workspace.id, trimmed, supplied,
+            (file, maxText, maxImages) => extractPdfAttachment(file, maxText, maxImages, signal), signal);
         }
       } catch (cause) {
         if (!memoryOptions?.signal?.aborted && (!queuedSession || activeSessionRef.current === queuedSession.id)) {
@@ -1573,9 +1576,9 @@ export function ChatView({
             status: null,
             attachments: attachments.map((attachment) => ({
               name: attachment.name,
-              mimeType: attachment.type === "pdf" ? "application/pdf" : "text/plain",
-              projectReference: attachment.type === "text" ? attachment.projectReference : undefined,
-              size: attachment.type === "pdf"
+              mimeType: attachment.type === "image" ? attachment.mimeType : attachment.type === "pdf" ? "application/pdf" : "text/plain",
+              projectReference: attachment.projectReference,
+              size: attachment.type !== "text"
                 ? base64ByteLength(attachment.data)
                 : new TextEncoder().encode(attachment.content).byteLength,
             })),
@@ -1708,10 +1711,7 @@ export function ChatView({
   const referenceWorkspaceId = workspace?.id;
   const searchProjectReferences = useCallback((query: string, limit?: number) =>
     referenceWorkspaceId ? findProjectPaths(referenceWorkspaceId, query, limit)
-      : Promise.resolve({ items: [], hasMore: false, indexing: false, partial: false }), [referenceWorkspaceId]);
-  useEffect(() => {
-    if (referenceWorkspaceId && isTauri()) void findProjectPaths(referenceWorkspaceId, "", 0).catch(() => undefined);
-  }, [referenceWorkspaceId]);
+      : Promise.resolve({ items: [], hasMore: false, indexing: false, partial: false, progress: null, watching: false, indexedCount: 0 }), [referenceWorkspaceId]);
 
   const startProjectInitialization = useCallback(
     async (
@@ -1911,17 +1911,28 @@ export function ChatView({
 
   const queue = sessionId ? queues[sessionId] : undefined;
   const displayedQueue = queue?.items.length ? queue : undefined;
-  function resumeQueue() {
+  async function handleQueuedMessageAction(messageId: string) {
     if (!session || compacting) return;
-    const current = queueRef.current[session.id];
-    if (!current?.items.length) return;
-    changeQueue(session.id, (value) => ({ ...value, paused: false }));
-    if (isResponding || runningSessions.current.has(session.id)) return;
-    const [next] = current.items;
-    changeQueue(session.id, (value) => ({ ...value, items: value.items.slice(1) }));
-    void sendPromptText(next.text, undefined, { ...next, queuedSession: session }).then((accepted) => {
-      if (!accepted) changeQueue(session.id, (value) => ({ items: [next, ...value.items], paused: true }));
-    });
+    const id = session.id;
+    const next = queueRef.current[id]?.items.find((item) => item.id === messageId);
+    if (!next) return;
+    if (isResponding || runningSessions.current.has(id)) {
+      changeQueue(id, (value) => ({
+        ...value, items: [next, ...value.items.filter((item) => item.id !== messageId)],
+      }));
+      return;
+    }
+    if (startingQueuedSessions.current.has(id)) return;
+    startingQueuedSessions.current.add(id);
+    changeQueue(id, (value) => ({
+      items: value.items.filter((item) => item.id !== messageId), paused: false,
+    }));
+    try {
+      const accepted = await sendPromptText(next.text, undefined, { ...next, queuedSession: session });
+      if (!accepted) changeQueue(id, (value) => ({ items: [next, ...value.items], paused: true }));
+    } finally {
+      startingQueuedSessions.current.delete(id);
+    }
   }
 
   const handleApprovalRespond = useCallback(
@@ -2684,8 +2695,13 @@ export function ChatView({
 
       {/* Kokonut UI AI Prompt composer */}
       <div className="row-start-4 mx-auto w-full max-w-4xl px-8 pb-3 @min-[880px]:col-start-1 @min-[880px]:row-start-3">
-        {sessionId && displayedQueue && <div className="max-h-40 overflow-y-auto rounded-lg border border-border bg-card">
-          <AIQueuedMessages queue={displayedQueue.items} paused={displayedQueue.paused}
+        <AI_Prompt
+          key={sessionId ?? "draft"}
+          className="max-w-none py-2"
+          commands={composerCommands}
+          queuePanel={sessionId && displayedQueue ? <AIQueuedMessages queue={displayedQueue.items} paused={displayedQueue.paused}
+            priorityLabel={isResponding ? "Move to front" : "Send now"}
+            priorityDisabled={compacting}
             onReorder={(order) => changeQueue(sessionId, (value) => ({
               ...value, items: order.flatMap(({ id }) => value.items.filter((item) => item.id === id)),
             }))}
@@ -2693,17 +2709,8 @@ export function ChatView({
               ...value, items: value.items.map((item) => item.id === id ? { ...item, text } : item),
             }))}
             onRemove={(id) => changeQueue(sessionId, (value) => ({ ...value, items: value.items.filter((item) => item.id !== id) }))}
-            onSendNow={({ id }) => changeQueue(sessionId, (value) => ({
-              ...value, items: [...value.items.filter((item) => item.id === id), ...value.items.filter((item) => item.id !== id)],
-            }))}
-            onClear={() => changeQueue(sessionId, () => ({ items: [], paused: false }))}
-            onPause={() => changeQueue(sessionId, (value) => ({ ...value, paused: true }))}
-            onResume={resumeQueue} />
-        </div>}
-        <AI_Prompt
-          key={sessionId ?? "draft"}
-          className="max-w-none py-2"
-          commands={composerCommands}
+            onSendNow={({ id }) => void handleQueuedMessageAction(id)}
+            onClear={() => changeQueue(sessionId, () => ({ items: [], paused: false }))} /> : undefined}
           findProjectReferences={workspace ? searchProjectReferences : undefined}
           footerTools={<ChatContextMeter usage={liveTurn?.contextUsage ?? persistedUsage}
             runtime={contextRuntime} model={contextModel} provider={contextProvider}
@@ -2726,15 +2733,14 @@ export function ChatView({
               [effortKey]: effort,
             }));
           }}
-          contextPicker={
+          contextPicker={!hasConversation && (!sessionId || history?.sessionId === sessionId) ? (
             <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
               <span>Chat in</span>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    disabled={isResponding}
-                    className="inline-flex max-w-[220px] items-center gap-1 rounded px-1 py-0.5 text-foreground/90 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+                    className="inline-flex max-w-[220px] items-center gap-1 rounded px-1 py-0.5 text-foreground/90 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <AnimatePresence mode="wait" initial={false}>
                       <motion.span
@@ -2787,7 +2793,7 @@ export function ChatView({
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-          }
+          ) : undefined}
           draft={draft}
           initialText={initialDraft}
           headerText=""

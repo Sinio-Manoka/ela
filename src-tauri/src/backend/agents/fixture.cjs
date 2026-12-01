@@ -18,7 +18,7 @@ const approvalPolicy = scenario === "file-auto" ? "on-request" : "untrusted";
 function checkMcp(params) {
   if (!scenario.startsWith("mcp-")) return;
   if (codex) {
-    const config = params.config.mcp_servers.ela;
+    const config = params.config.mcp_servers.workspace_tools;
     assert.ok(config.command.endsWith(".exe") || config.command.startsWith("/"));
     assert.deepEqual(config.args, ["--ela-mcp-stdio"]);
     assert.equal(config.required, true);
@@ -27,7 +27,7 @@ function checkMcp(params) {
   } else {
     assert.equal(params.mcpServers.length, 1);
     const config = params.mcpServers[0];
-    assert.equal(config.name, "ela");
+    assert.equal(config.name, "workspace_tools");
     assert.deepEqual(config.args, ["--ela-mcp-stdio"]);
     assert.ok(/^\d+$/.test(config.env.find((value) => value.name === "ELA_MCP_PORT").value));
     assert.ok(/^[0-9a-f]{64}$/.test(config.env.find((value) => value.name === "ELA_MCP_TOKEN").value));
@@ -54,6 +54,17 @@ function finish(cancelled) {
 function prompt(message) {
   const entries = codex ? message.params.input : message.params.prompt;
   assert.equal(entries[0].type, "text");
+  if (scenario.startsWith("reference-image")) {
+    assert.match(entries[1].text, /assets\/32x32\.png/);
+    if (scenario === "reference-image-fallback") {
+      assert.match(entries[1].text, /pixels were not included/);
+      assert.equal(entries.length, 2);
+    } else if (codex) {
+      assert.equal(entries[2].url, "data:image/png;base64,AAAA");
+    } else {
+      assert.deepEqual(entries[2], {type:"image",mimeType:"image/png",data:"AAAA"});
+    }
+  }
   if (scenario === "memory-no-system") {
     assert.equal(systemInstructions, undefined);
     assert.match(entries[0].text, /Ela instructions/);
@@ -208,7 +219,7 @@ io.on("line", (line) => {
           loadSession: true,
           promptCapabilities: scenario === "pdf-resource" || scenario === "pdf-multiple" || scenario === "pdf-multiple-images"
             ? { embeddedContext: true, image: true }
-            : scenario === "pdf-image"
+            : scenario === "pdf-image" || scenario === "reference-image"
               ? { image: true }
               : {},
           sessionCapabilities: scenario === "memory-no-system" ? {} :

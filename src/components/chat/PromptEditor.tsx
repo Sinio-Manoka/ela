@@ -100,7 +100,6 @@ interface PromptEditorProps {
   onCaret: (caret: number) => void;
   onKeyDown: (event: KeyboardEvent) => void;
   onFocus: () => void;
-  onBlur: () => void;
   onPasteFiles: (files: FileList) => void;
 }
 
@@ -190,7 +189,6 @@ export function PromptEditor(props: PromptEditorProps) {
       },
       handleDOMEvents: {
         focus: () => { latest.current.onFocus(); return false; },
-        blur: () => { latest.current.onBlur(); return false; },
       },
       handlePaste(view, event) {
         const clipboard = event.clipboardData;

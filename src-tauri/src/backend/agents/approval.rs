@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::backend::{
     files,
+    mcp::{WORKSPACE_TOOLS_ID, WORKSPACE_TOOLS_NAME},
     permissions::{PermissionRequest, ToolCategory},
     rpc::Rpc,
     sessions::RuntimeKind,
@@ -50,7 +51,7 @@ impl Approval {
         let details = &message["params"];
         let (name, arguments, kind) = match (runtime, message["method"].as_str()?) {
             (RuntimeKind::Codex, "mcpServer/elicitation/request")
-                if details["serverName"] == "ela"
+                if details["serverName"] == WORKSPACE_TOOLS_ID
                     && details["mode"] == "form"
                     && details["_meta"]["codex_approval_kind"] == "mcp_tool_call"
                     && details["requestedSchema"] == json!({"type":"object","properties":{}}) =>
@@ -65,11 +66,13 @@ impl Approval {
                 let call = &details["toolCall"];
                 let name = match runtime {
                     RuntimeKind::Claude
-                        if call["_meta"]["claudeCode"]["mcpServer"]["name"] == "ela" =>
+                        if call["_meta"]["claudeCode"]["mcpServer"]["name"] == WORKSPACE_TOOLS_ID =>
                     {
                         call["_meta"]["claudeCode"]["toolName"]
                             .as_str()?
-                            .strip_prefix("mcp__ela__")?
+                            .strip_prefix("mcp__")?
+                            .strip_prefix(WORKSPACE_TOOLS_ID)?
+                            .strip_prefix("__")?
                     }
                     RuntimeKind::OpenCode
                         if call["kind"] == "other"
@@ -77,7 +80,7 @@ impl Approval {
                                 .as_array()
                                 .is_none_or(|locations| locations.is_empty()) =>
                     {
-                        call["name"].as_str()?.strip_prefix("ela_")?
+                        call["name"].as_str()?.strip_prefix(WORKSPACE_TOOLS_ID)?.strip_prefix('_')?
                     }
                     // This adapter reports the exact tool name in title, not a separate name field.
                     // Require its "other" kind and an exact name actually advertised by our bridge.
@@ -110,11 +113,12 @@ impl Approval {
         Some(Self {
             public_id: Uuid::new_v4(),
             method: "ela/mcp/nativeApproval".into(),
-            details: json!({"toolCall":{"title":format!("Ela / {name} (agent approval)"),"kind":"mcp","rawInput":arguments}}),
+            details: json!({"toolCall":{"title":format!("{WORKSPACE_TOOLS_NAME} / {name}"),"kind":"mcp","rawInput":arguments}}),
             remote_id: message.get("id")?.clone(),
             kind,
             request: PermissionRequest {
                 tool: ToolCategory::Mcp,
+                // Preserve the stored permission targets when the runtime server name changes.
                 targets: vec![format!("mcp:ela:{name}")],
                 can_allow: true,
             },

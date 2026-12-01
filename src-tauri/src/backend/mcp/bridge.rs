@@ -123,9 +123,9 @@ impl Hub {
                                 let _ = service.waiting().await;
                             }
                             Err(_) => {
-                                tracing::warn!("An agent did not complete the Ela MCP handshake");
+                                tracing::warn!("An agent did not complete the workspace tools handshake");
                                 let _ = failures.send(ToolEvent::SetupFailed {
-                                    message: "The agent could not negotiate Ela's MCP tools. Check the runtime version and start a new turn.".into(),
+                                    message: "The agent could not connect to Workspace tools. Check the runtime version and start a new turn.".into(),
                                 });
                             }
                         }
@@ -178,7 +178,7 @@ impl Bridge {
         #[cfg(test)]
         let command = self.executable.as_ref().unwrap_or(&command);
         Ok(json!({
-            "name": "ela",
+            "name": super::WORKSPACE_TOOLS_ID,
             "command": command,
             "args": ["--ela-mcp-stdio"],
             "env": [
@@ -192,7 +192,7 @@ impl Bridge {
         let descriptor = self.descriptor()?;
         Ok(json!({
             "mcp_servers": {
-                "ela": {
+                (super::WORKSPACE_TOOLS_ID): {
                     "command": descriptor["command"],
                     "args": descriptor["args"],
                     "env": {"ELA_MCP_PORT":self.port.to_string(), "ELA_MCP_TOKEN":self.token},

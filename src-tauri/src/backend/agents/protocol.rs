@@ -549,8 +549,26 @@ impl Driver {
     ) -> Result<Vec<Value>> {
         let mut content = vec![json!({"type":"text","text":text})];
         for (index, attachment) in attachments.iter().enumerate() {
+            if let FileAttachment::Image { mime_type, data, project_reference, .. } = attachment {
+                let image = if self.kind == RuntimeKind::Codex {
+                    Some(json!({"type":"image","url":format!("data:{mime_type};base64,{data}")}))
+                } else if self.prompt_capabilities["image"] == true {
+                    Some(json!({"type":"image","mimeType":mime_type,"data":data}))
+                } else {
+                    None
+                };
+                let description = if image.is_some() {
+                    format!("Image from project file: {}", project_reference.path)
+                } else {
+                    format!("Project file: {}. This agent did not advertise image support, so image pixels were not included.", project_reference.path)
+                };
+                content.push(json!({"type":"text","text":description}));
+                content.extend(image);
+                continue;
+            }
             let FileAttachment::Pdf {
                 name,
+                project_reference,
                 data,
                 content: extracted_text,
                 page_images,
@@ -586,6 +604,10 @@ impl Driver {
                         .enumerate()
                         .any(|(index, page)| page.page_number != index + 1)
                 {
+                    if let Some(reference) = project_reference {
+                        append_reference_pdf_fallback(&mut content, &reference.path, extracted_text);
+                        continue;
+                    }
                     return Err(Error::Unavailable(format!(
                         "The selected agent cannot receive every page of \"{name}\" as an image. Attach a smaller PDF or choose another agent."
                     )));
@@ -600,11 +622,19 @@ impl Driver {
             }
 
             if self.kind == RuntimeKind::Antigravity {
+                if let Some(reference) = project_reference {
+                    append_reference_pdf_fallback(&mut content, &reference.path, extracted_text);
+                    continue;
+                }
                 return Err(Error::Unavailable(format!(
                     "Antigravity does not advertise image support, so it cannot receive \"{name}\"."
                 )));
             }
             if extracted_text.trim().is_empty() || *text_truncated || !scanned_pages.is_empty() {
+                if let Some(reference) = project_reference {
+                    append_reference_pdf_fallback(&mut content, &reference.path, extracted_text);
+                    continue;
+                }
                 return Err(Error::Unavailable(format!(
                     "The selected agent cannot receive the complete PDF \"{name}\". Choose an ACP agent that advertises embedded PDF or image support."
                 )));
@@ -623,7 +653,7 @@ impl Driver {
         }
         if serde_json::to_vec(&content)?.len() > 16 * 1024 * 1024 {
             return Err(Error::InvalidInput(
-                "The PDF attachments exceed the 16 MiB agent prompt limit.",
+                "The attachments exceed the 16 MiB agent prompt limit.",
             ));
         }
         Ok(content)
@@ -650,6 +680,14 @@ fn compact_advertisement(event: &Value, session: &str) -> Option<bool> {
         && update["sessionUpdate"] == "available_commands_update")
         .then(|| update["availableCommands"].as_array().is_some_and(|commands|
             commands.iter().any(|command| command["name"] == "compact")))
+}
+
+fn append_reference_pdf_fallback(content: &mut Vec<Value>, path: &str, extracted_text: &str) {
+    content.push(json!({
+        "type":"text",
+        "text":format!("Project PDF: {path}. The complete pages were not included. Any available extracted text follows.")
+    }));
+    append_pdf_text(content, path, extracted_text);
 }
 
 fn append_pdf_text(content: &mut Vec<Value>, name: &str, extracted_text: &str) {

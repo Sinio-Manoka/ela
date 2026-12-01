@@ -241,7 +241,7 @@ pub(super) async fn project_reference_context(
     path: String,
     start_line: Option<usize>,
     end_line: Option<usize>,
-) -> Result<Option<String>> {
+) -> Result<Option<files::ReferencePayload>> {
     run(backend, move |backend| {
         files::reference_context(
             &workspaces::root(&backend.store, workspace_id)?,
@@ -292,18 +292,10 @@ pub(super) async fn start_workspace_watch(
     events: Channel<WatchEvent>,
 ) -> Result<Uuid> {
     run(backend, move |backend| {
-        let root = workspaces::root(&backend.store, workspace_id)?;
-        let indexed_root = root.clone();
-        let references = backend.references.clone();
         backend.watches.start(
-            root,
+            workspaces::root(&backend.store, workspace_id)?,
             workspace_id,
-            move |event| {
-                if matches!(event, WatchEvent::Changed { .. }) {
-                    references.invalidate(&indexed_root);
-                }
-                events.send(event).is_ok()
-            },
+            move |event| events.send(event).is_ok(),
         )
     })
     .await

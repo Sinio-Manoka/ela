@@ -135,9 +135,11 @@ export interface AgentPrompt {
 
 export type AgentPromptAttachment =
   | { type: "text"; name: string; content: string; projectReference?: ProjectReference }
+  | { type: "image"; name: string; mimeType: string; data: string; projectReference: ProjectReference }
   | {
       type: "pdf";
       name: string;
+      projectReference?: ProjectReference;
       data: string;
       content: string;
       pageImages: { pageNumber: number; data: string }[];

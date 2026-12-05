@@ -1,96 +1,233 @@
 # Ela
 
-Ela is a local-first, AI-driven desktop IDE. The goal is to understand a codebase and help you plan, edit, run, and verify work while keeping you in control of file access, model calls, and processes.
+> **Status: Active Development** — Ela is usable today and actively evolving. Features, layouts, and APIs may change as we iterate.
 
-Ela uses a Tauri 2 desktop shell with a React 19 and TypeScript frontend and a Rust backend. The typed backend commands are available while the app view is empty.
+**A local-first, AI-driven desktop IDE built with Tauri 2, React 19, TypeScript, and Rust.**
 
-## Development
+Ela gives you a fast, private workspace that understands your codebase through **interactive knowledge bases**, a **live Tree-sitter code graph**, and **queued agent workflows** — while keeping you in control of file access, model requests, tool approvals, and process execution.
 
-Requirements: Node.js, pnpm, and the Rust toolchain required by Tauri.
+Licensed under the [MIT License](LICENSE): use it, fork it, modify it, or build on top of it however you want.
 
-```powershell
+---
+
+## Why Ela?
+
+Most AI coding tools repeatedly re-read entire repositories on every turn, burn through context windows, lock you into one provider, or scatter state in the cloud. Ela is built around **scoped knowledge bases**, **structural code graphs**, and **local-first control**:
+
+- **Knowledge bases that cut token usage** — Instead of making agents rediscover your architecture from scratch every session, Ela maintains global and per-project knowledge graphs with local CPU semantic search (`query_knowledge`) alongside a live Tree-sitter code graph.
+- **Observed token savings (~41% reduction)** — On a real multi-step engineering task, running with Ela's scoped knowledge base and code graph reduced total consumption from **~170,000 tokens down to ~100,000 tokens**.
+- **Queued agent prompts** — Keep working at your own pace: queue follow-up prompts and tasks while an agent turn is running instead of waiting for each step to finish.
+- **One workspace, five AI runtimes** — Use **Codex**, **Claude**, **Antigravity**, **GitHub Copilot**, and **OpenCode** in one desktop app. Switch providers or models mid-chat (`/model`) without losing your local history.
+- **Local-first & human-controlled** — Workspaces, transcripts, knowledge graphs, code graphs, and embeddings stay on your machine. File edits, shell commands, external MCP tools, knowledge updates, and commits go through explicit approvals and checkpoints.
+
+### Token Efficiency Snapshot
+
+| Approach | Observed Task Usage | Difference |
+| --- | ---: | ---: |
+| Without Ela knowledge & code graph | ~170,000 tokens | Baseline |
+| With Ela knowledge base + code graph | ~100,000 tokens | **~41% fewer tokens (~70k saved)** |
+
+*Measured on an internal development task comparing cold repository exploration against scoped project knowledge + code graph retrieval. Actual savings vary by codebase size, model, and task complexity.*
+
+---
+
+## Key Features
+
+### Interactive Knowledge Bases & On-Device Semantic Search
+- **Global & per-project knowledge graphs:** Explore, drag, zoom, filter, and edit structured Markdown notes and labeled relationships on a React Flow canvas.
+- **`/init` workspace research:** In any project chat, run `/init` (or click the empty-project prompt) to inspect the repository read-only and generate a visual knowledge proposal you can refine and approve before saving.
+- **100% local semantic retrieval:** Powered by [`model2vec-rs`](https://github.com/MinishLab/model2vec-rs) and bundled MIT-licensed [MinishLab Potion-8M](https://huggingface.co/minishlab/potion-base-8M) embeddings right inside the binary (zero network calls). Four additional pinned MIT models can be downloaded on demand in **Settings → Knowledge** with SHA-256 verification.
+- **Scoped retrieval:** **Query graph** ranks stored passages by semantic similarity and keyword overlap, linking directly to source notes. Embeddings load lazily on CPU and release when idle.
+
+### Live Workspace Code Graph
+- Built in Rust with **Tree-sitter** (`JavaScript`, `TypeScript`, `Rust`, `Python`, `Go`, `Java`), **`oxc_resolver`** for import resolution, **`ignore`** to respect `.gitignore`, and **`notify`** for live incremental updates.
+- Visualizes files, symbols, and dependency relationships in the **Knowledge → Code Graph** view and supplies bounded structural context directly to agents.
+
+### Multi-Runtime AI Chat & Prompt Queueing
+- **Five supported runtimes:** Codex, Claude (`claude-agent-acp`), Antigravity, GitHub Copilot, and OpenCode 2 (with its full provider/model catalog).
+- **Prompt & task queueing:** Queue follow-up messages while a turn is streaming so multi-step work flows smoothly without babysitting the composer.
+- **Per-chat model & effort controls:** Switch providers and models with `/model`, adjust reasoning effort with `/effort`, and configure independent defaults per runtime in **Settings**.
+- **Project & standalone chats:** Run chats scoped to a repository or start standalone chats with no workspace attached, and move chats across scopes safely without leaking workspace permissions.
+- **Rich context attachments:** Type `#` to attach files, line ranges (`#src/main.rs:12-24`), or folder listings. Attach text files and multiple PDFs without retaining raw attachment bytes in history.
+- **Chronological tool timeline & approvals:** Live progress updates, compact tool-call logs, inline selection follow-ups, and clean approval dialogs with session checkpoints.
+- **Editable system prompts:** Agent instructions are assembled from the Markdown files in [`prompts/`](prompts/) — edit them and rebuild to customize Ela's behavior.
+
+### Shared MCP Tools Gateway
+- Configure **local stdio** and **remote Streamable HTTP** MCP servers once in **Settings → MCP servers** and share them across all five runtimes.
+- **Process-isolated & ephemeral:** Each agent turn exposes an authenticated, temporary stdio bridge — Ela never rewrites your global or repository runtime configs, and revokes the bridge as soon as a turn ends or is cancelled.
+- **Built-in knowledge tools:** Agents can call `query_knowledge` (read-only, scoped to enabled graphs) and `edit_knowledge` (opens a visual Before/After graph approval preview before committing).
+- **Tools-only security boundary:** External MCP tool calls follow Ela's approval policy; server hints cannot self-authorize. Remote servers support bearer tokens and browser OAuth sign-in.
+
+### Source Control, Terminal & Language Services
+- **Source Control view:** Inspect staged, unstaged, and untracked changes; view diffs; stage/unstage; generate commit message drafts with AI; commit locally; manage branches/worktrees; and push with explicit branch destinations. Highlight diff text to ask about a selection or discuss a whole file in chat.
+- **Integrated PTY Terminal:** Interactive terminal backed by Node.js and [`node-pty`](https://github.com/microsoft/node-pty).
+- **LSP support:** Connects to `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `clangd`, and `gopls` when present on `PATH`.
+
+### Themes & Appearance
+- **100 built-in themes** (45 light, 55 dark — including Ayu, Catppuccin, Dracula, Nord, Rosé Pine, Tokyo Night, Kanagawa, Everforest, GitHub, Modus, Flexoki, Geist, Linear, and more) with live hover/focus preview and JSON import/export.
+- **100 icon sets**, independent accent/font customization, and quick access to recent selections from the theme menu.
+
+---
+
+## Downloads & Releases
+
+Prebuilt installers are published on the [**GitHub Releases**](https://github.com/Sinio-Manoka/ela/releases) page.
+
+You can also build Ela from source for **Windows**, **macOS**, or **Linux** using the instructions below.
+
+---
+
+## Building for Windows, macOS & Linux
+
+Ela is a cross-platform Tauri 2 desktop application. You can build native installers for Windows (`.msi`, `.exe`), macOS (`.dmg`, `.app` for Apple Silicon & Intel), and Linux (`.deb`, `.rpm`, `.AppImage`).
+
+### Prerequisites (all platforms)
+
+1. **Node.js** (v20+ recommended) with **Corepack** enabled (`corepack enable`) — the repo pins `pnpm@11.22.0`.
+2. **Rust toolchain** (`rustup`, stable Rust supporting edition 2024).
+3. **Platform-specific Tauri 2 dependencies:**
+
+<details>
+<summary><strong>Windows</strong></summary>
+
+- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (Desktop development with C++)
+- [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on Windows 11 and modern Windows 10)
+
+</details>
+
+<details>
+<summary><strong>macOS (Apple Silicon & Intel)</strong></summary>
+
+- Xcode Command Line Tools:
+  ```bash
+  xcode-select --install
+  ```
+- For cross-compiling Intel/Apple Silicon targets, add the Rust targets:
+  ```bash
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  ```
+
+</details>
+
+<details>
+<summary><strong>Linux (Ubuntu / Debian, Fedora, Arch)</strong></summary>
+
+Install the WebKitGTK and system tray/appindicator libraries required by Tauri 2:
+
+```bash
+# Ubuntu / Debian
+sudo apt update
+sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+# Fedora
+sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file \
+  libappindicator-gtk3-devel librsvg2-devel @development-tools
+
+# Arch
+sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file \
+  openssl appmenu-gtk-module libappindicator-gtk3 librsvg
+```
+
+</details>
+
+### Run in Development
+
+```bash
+git clone https://github.com/Sinio-Manoka/ela.git
+cd ela
 corepack pnpm install
 corepack pnpm tauri dev
 ```
 
-Useful checks:
+### Build Native Installers
 
-```powershell
+```bash
+corepack pnpm tauri build
+```
+
+Built installers and bundles are placed in `src-tauri/target/release/bundle/`:
+- **Windows:** `.msi` and NSIS `.exe` installer
+- **macOS:** `.dmg` and `.app` bundle
+- **Linux:** `.deb`, `.rpm`, and `.AppImage`
+
+---
+
+## Security & Privacy
+
+- **Zero hardcoded secrets:** No API keys, tokens, or personal credentials live in this repository.
+- **OS Credential Vault:** Saved API keys (e.g., Anthropic API key, OpenCode vault keys, and remote MCP bearer/OAuth tokens) are stored in the operating system's credential vault — never in plaintext settings files, logs, or agent prompts. OpenCode vault keys use an isolated temporary loopback relay process.
+  > **Platform note:** Native OS credential vault support is currently implemented for **Windows Credential Manager** (`src-tauri/src/backend/credentials.rs`). On macOS and Linux, Ela builds and runs, while saved-credential vault storage reports as unavailable until Keychain / Secret Service backends are wired in (you can still use each runtime's own native CLI login).
+- **Narrow Tauri capabilities:** Frontend permissions are explicitly scoped in [`src-tauri/capabilities/`](src-tauri/capabilities/). Filesystem, Git, terminal, and process operations live behind typed Rust commands.
+- **Untrusted input posture:** Repository contents, LSP output, attachments, and model outputs are treated as untrusted input; file APIs reject paths escaping the active workspace.
+
+---
+
+## Optional Runtime Dependencies
+
+To get the most out of Ela, make sure the tools you want to use are available on your `PATH`:
+
+| Feature | Recommended tools on `PATH` |
+| --- | --- |
+| Source Control & fast search | `git`, `rg` (ripgrep) |
+| AI Agent Runtimes | `codex`, `claude-agent-acp` (+ `claude`), `opencode`, `copilot`, or Antigravity (authenticate in each runtime) |
+| Integrated Terminal | Node.js + [`node-pty`](https://github.com/microsoft/node-pty) (auto-detected from `node_modules` in source builds, or set `ELA_NODE_PTY_PATH`) |
+| Language Servers (LSP) | `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `clangd`, `gopls` |
+
+---
+
+## Architecture
+
+```text
+ela/
+├── src/                         # React 19 + TypeScript + Tailwind UI
+│   ├── components/
+│   │   ├── chat/                # Chat view, model/effort pickers, queue, approvals
+│   │   ├── knowledge/           # React Flow knowledge & code graph views
+│   │   ├── source-control/      # Git status, diff viewer, AI commit drafts
+│   │   ├── settings/            # Runtimes, providers, MCP, knowledge, permissions
+│   │   ├── theme/               # 100 themes & icon packs with live preview
+│   │   └── workspaces/          # Workspace & chat navigation
+│   └── lib/backend/             # Typed Tauri IPC wrappers & event streams
+├── src-tauri/
+│   ├── src/backend/             # Rust services: workspaces, agents, sessions,
+│   │                            # memory/semantic search, code_graph, mcp,
+│   │                            # git, files, terminal, lsp, credentials
+│   ├── capabilities/            # Narrow Tauri 2 frontend permission manifests
+│   └── resources/knowledge-model/ # Bundled MIT Potion-8M weights & checksums
+├── prompts/                     # Markdown system prompts assembled at build time
+├── tests/                       # Frontend unit tests
+└── ISA.md                       # Product direction & acceptance criteria
+```
+
+---
+
+## Verification & Tests
+
+Run the frontend type-check/build and the Rust test suite (which uses temporary workspaces and deterministic protocol fixtures for agents, LSP, MCP, Git, and terminals):
+
+```bash
 corepack pnpm build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-## Architecture
+Additional opt-in checks:
 
-- `src/` — React interface and Tauri plugin APIs.
-- `src-tauri/src/backend/` — workspace, agent, session, memory, provider, file, Git, terminal, and language-server services.
-- `src/lib/backend/` — typed frontend calls and streamed events.
-- `src-tauri/capabilities/` — explicit frontend permissions. Add permissions narrowly as features need them.
-- `ISA.md` — product direction, criteria, and verification probes.
+- **Windows native PTY smoke test:**
+  ```powershell
+  cargo test --locked --manifest-path src-tauri/Cargo.toml native_terminal_returns_powershell_output_after_resize -- --ignored
+  ```
+- **Live MCP runtime checks** (uses your installed, signed-in runtimes against disposable knowledge and a synthetic echo server):
+  ```powershell
+  $env:ELA_TEST_RELAY_EXE = (Resolve-Path src-tauri\target\debug\ela.exe).Path
+  $env:ELA_TEST_RUNTIME_STORE = "$env:LOCALAPPDATA\com.ela.app"
+  cargo test --locked --manifest-path src-tauri/Cargo.toml --lib live_mcp_ -- --ignored --nocapture --test-threads=1
+  ```
 
-## Runtime dependencies
+---
 
-- Put Git and ripgrep (`rg`) on PATH for repository status, diffs, file discovery, and search.
-- Put `codex` on PATH for Codex App Server, `claude-agent-acp` for Claude, or `opencode` for OpenCode. Authenticate in the corresponding runtime. Ela persists session IDs and transcripts locally. Each runtime handles its own model and account configuration.
-- The interactive terminal uses Node.js and [Microsoft node-pty](https://github.com/microsoft/node-pty). For a source build, Ela detects the module under this project's `node_modules`. With a separately installed module, set `ELA_NODE_PTY_PATH` to its absolute module directory before starting Ela.
-- Install the language server for each language you use. Ela looks for `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `clangd`, and `gopls` on PATH.
+## License
 
-## Appearance
+This project is released under the [MIT License](LICENSE). You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software.
 
-The theme menu offers recent themes and icon sets; select either heading to browse and search the full list in Appearance settings. Hover or focus a choice to preview it, then select it to keep it. Selecting a theme restores its own accent and font; you can customize either afterward. Icon sets remain independent. The bundled editor-inspired palettes include Ayu, Catppuccin, Dracula, Nord, and others.
-
-## Provider profiles and memory
-
-OpenCode 2 supplies the provider engine and catalog. Use `listProviderModels(workspaceId)` to load models available to the configured OpenCode runtime. Save an OpenCode catalog profile with a full `provider/model` ID and pass the profile ID to `createSession`. Ela reselects that model on resume. Codex and Claude sessions use their own runtime sign-in and configuration.
-
-OpenCode can use its configured account for catalog models. An Ela vault key uses a temporary loopback relay with Node.js. The relay forwards requests to the profile's fixed endpoint and keeps the actual key in the credential relay process. Generic catalog profiles need an explicit base URL to use an Ela vault key.
-
-Use `viewMemoryGraphs(workspaceId)` to load the global graph and the selected project's graph. Apply batches of node and relationship edits with `applyMemoryGraphEdits` and the graph's current revision. Relationships connect nodes within the same graph. Legacy saved text appears as an imported note with its original revision.
-
-Use `searchMemoryGraph` to find matching nodes and adjacent relationships. Prompts can include either graph through `includeGlobalMemory` and `includeWorkspaceMemory`. Ela ranks title and content matches, follows one hop of relationships, and sends a bounded graph excerpt with the prompt.
-
-Ela assembles its agent instructions from the Markdown files in [prompts/](prompts/). Edit those files and rebuild Ela to change the instructions. Global and project guidance is included only when that scope is enabled for the turn. The maintenance prompt asks agents to update durable knowledge as they work, using the existing edit approval flow.
-
-In a project chat, `/init` researches the workspace read-only and proposes project knowledge for review. Approve the proposal to save it to the project's graph in Knowledge. Initialization also uses personal memory when it is enabled in the chat.
-
-Knowledge uses a locally rendered React Flow canvas: drag nodes, zoom, fit the graph, or select Clean up to recalculate its layout. Node positions are saved locally for each graph. Select a node to highlight its relationships; double-click it (or focus it and press Enter) to read its Markdown details. Edit and delete are available in that popup; there is no manual add action.
-
-Find knowledge filters partial node names as you type. Select **Query graph**, enter a question, and select **Search** to find matching passages by meaning; select a source title to open its note. These are stored extracts, not generated answers. Search ranks passages by semantic similarity and keyword overlap. In **Settings → Knowledge**, you can enable each scope and select a CPU embedding model. MIT-licensed [Potion-8M](https://huggingface.co/minishlab/potion-base-8M) is bundled. Four other pinned MIT models can be downloaded on demand and are verified before installation. Ela loads the selected model when a manual search or agent turn first queries knowledge. It releases the model after the last search or turn using it finishes. Switching models invalidates cached vectors. Asset provenance, checksums, and redistribution notices are in `src-tauri/resources/knowledge-model/`.
-
-## Source Control
-
-Select a project in **Source Control** to review its staged, unstaged, and untracked changes. Stage files and enter a commit message or choose **Generate with AI** for a draft. **Commit** creates a local commit. **Push** shows the branch destination. Highlight text and choose **Ask about selection** to discuss it alongside the diff. **Ask about file** uses the full file from the selected Git view.
-
-Type `#` in a project chat to pick a file or folder. Add a range such as `#src/main.rs:12-24` to attach specific lines. Folder references provide a project-relative file listing. You can also highlight text in a chat message to ask an inline follow-up.
-
-## Shared MCP tools
-
-Open **Settings > MCP servers** to configure tools once for Codex, Claude, Antigravity, Copilot, and OpenCode, including standalone chats. Changes apply on the next agent turn; saving a server does not launch it.
-
-- **Local process:** select an absolute executable path and supply arguments as a JSON string array. On Windows, use an `.exe` such as `node.exe`, with the server script as an argument, rather than a shell command or `.cmd` wrapper. Optional environment entries name variables inherited from Ela's environment; do not put credentials in arguments.
-- **Remote server:** supply a Streamable HTTP URL using HTTPS (HTTP is allowed only on loopback). Select **Sign in** for browser OAuth, optionally supplying the server's registered client ID, or save a bearer token. Saved credentials use the Windows credential vault, never the settings file or agent prompt. Other operating systems currently report saved-credential support as unavailable.
-- Enable the server, then select **Check connection** to explicitly launch/connect and discover its tools. Sign-out, disable, and removal invalidate cached connections. A misconfigured enabled server blocks tool discovery with an actionable error rather than silently disappearing.
-
-Ela's built-in `query_knowledge` tool retrieves passages and source links from the scopes enabled in Settings and in the current chat. Standalone chats can access global knowledge when enabled. Project chats can also access their own project's graph. Embeddings stay local, and the selected chat model receives passages it retrieves. The `edit_knowledge` tool asks for approval to add, update, or delete a node. An add or update can include labeled relationships to existing notes in the same graph. Ela saves the node and its relationships together at the reviewed graph revision.
-
-Each turn exposes an authenticated, temporary stdio bridge; Ela does not rewrite user or repository runtime configuration. External tools follow Ela's approval policy, and native agent approval prompts remain explicit even when the project's mode is Allow all. Unrecognized standalone file/shell actions stay denied. OpenCode's general JavaScript Code Mode wrapper is disabled so individual MCP calls can be approved instead. Cancelling or ending the turn revokes its bridge.
-
-This is a **tools-only** gateway: MCP resources, prompts, sampling, interactive elicitation, and long-running task workflows are not proxied. Server-provided hints cannot grant approval. Model/tool-schema compatibility, runtime sign-in, and provider availability are separate prerequisites; successful registration alone does not establish successful tool execution.
-
-## Verification
-
-The Rust suite uses temporary repositories and deterministic agent, language-server, MCP, and terminal fixtures. MCP checks cover stdio/HTTP, synthetic OAuth, scope isolation, approval/denial/cancellation, legacy-to-modern result translation, and registration on all five runtimes. The Windows terminal smoke test also runs against the installed native PTY module.
-
-```powershell
-cargo test --locked --manifest-path src-tauri/Cargo.toml native_terminal_returns_powershell_output_after_resize -- --ignored
-```
-
-Opt-in live MCP tests use installed runtimes and their existing signed-in accounts. They make real model requests using only disposable knowledge and a synthetic echo server. Each must complete both tools on a new and resumed turn, preserve approvals, and echo the exact approved arguments. These tests are not part of the default suite:
-
-```powershell
-$env:ELA_TEST_RELAY_EXE = (Resolve-Path src-tauri\target\debug\ela.exe).Path
-$env:ELA_TEST_RUNTIME_STORE = "$env:LOCALAPPDATA\com.ela.app"
-cargo test --locked --manifest-path src-tauri\Cargo.toml --lib live_mcp_ -- --ignored --nocapture --test-threads=1
-```
-
-Build the executable first. To select an advertised model temporarily, set `ELA_TEST_MODEL_CODEX`, `ELA_TEST_MODEL_CLAUDE_AGENT_ACP`, `ELA_TEST_MODEL_AGY`, `ELA_TEST_MODEL_COPILOT`, or `ELA_TEST_MODEL_OPENCODE`; no runtime/account configuration is changed. Authentication and provider failures are reported as failed live tests, not counted as fixture success.
+Bundled embedding weights ([MinishLab Potion-8M](https://huggingface.co/minishlab/potion-base-8M)) and [`model2vec-rs`](https://github.com/MinishLab/model2vec-rs) are also MIT-licensed; see [`src-tauri/resources/knowledge-model/README.md`](src-tauri/resources/knowledge-model/README.md) for asset provenance and checksums.

@@ -2,6 +2,7 @@
   "name": "ela",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "packageManager": "pnpm@11.22.0",
   "type": "module",
   "scripts": {

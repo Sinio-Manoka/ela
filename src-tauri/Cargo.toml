@@ -2,7 +2,9 @@
 name = "ela"
 version = "0.1.0"
 description = "A local-first AI-driven desktop IDE"
-authors = ["you"]
+authors = ["Sinio-Manoka"]
+license = "MIT"
+repository = "https://github.com/Sinio-Manoka/ela"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

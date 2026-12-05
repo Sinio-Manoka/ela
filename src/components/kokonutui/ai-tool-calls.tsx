@@ -23,6 +23,7 @@ import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import AICodeRun from "@/components/kokonutui/ai-code-run";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 
 /**
  * The states an AI SDK tool part goes through, so `part.state` can be passed
@@ -78,7 +79,7 @@ export interface AIToolCallsProps {
   trace?: ToolTraceItem[];
   /** Keep completed calls expanded while the surrounding assistant turn is still active. */
   keepOpen?: boolean;
-  turnHistory?: { durationMs: number | null };
+  turnHistory?: { durationMs: number | null; preference?: string };
   /** The reply under the calls, shown once every call has ended. */
   answer?: ReactNode;
   className?: string;
@@ -336,7 +337,9 @@ export default function AIToolCalls({
   const calls = useCalls(callsProp ?? DEMO_CALLS);
   const { elapsed } = useTimings(calls);
   const { finished, summary, total, active } = summarize(calls, elapsed);
-  const { doneAtMount, open, setOpen, answered } = useFold(finished, keepOpen);
+  const { doneAtMount, open: defaultOpen, setOpen, answered } = useFold(finished, keepOpen);
+  const [savedOpen, saveOpen] = useLayoutPreference(turnHistory?.preference ?? null);
+  const open = finished && !keepOpen && savedOpen !== null ? savedOpen === "true" : defaultOpen;
   // The demo brings its own question and answer; a real reply only shows
   // what it's given, since the app draws the conversation around it.
   const shownPrompt = withDemo(prompt, isDemo, DEMO_PROMPT);
@@ -360,7 +363,10 @@ export default function AIToolCalls({
             aria-expanded={open}
             className="group flex h-7 items-center gap-2 rounded-md text-[13px] outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
             disabled={!finished || keepOpen || (Boolean(turnHistory) && calls.length === 0)}
-            onClick={() => setOpen((o) => !o)}
+            onClick={() => {
+              if (turnHistory?.preference) saveOpen(String(!open));
+              else setOpen(!open);
+            }}
             type="button"
           >
             <AnimatePresence initial={false} mode="popLayout">

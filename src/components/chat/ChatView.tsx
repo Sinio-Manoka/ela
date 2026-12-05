@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { PersistentDetails } from "@/components/ui/persistent-details";
+import { saveLayoutPreference, useLayoutPreference } from "@/hooks/use-layout-preference";
 import { toast } from "sonner";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
@@ -24,7 +26,8 @@ import {
 
 import { ChatDetails } from "@/components/chat/ChatDetails";
 import { ChatContextMeter } from "@/components/chat/ChatContextMeter";
-import { AIQueuedMessages, type QueuedMessage } from "@/components/kokonutui/ai-message-queue";
+import { AIQueuedMessages } from "@/components/kokonutui/ai-message-queue";
+import { chatQueueKey, decodeChatQueue, loadChatQueue, saveChatQueue, type ChatQueue } from "@/lib/chat-queue";
 import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
 import { MessageSelectionReview } from "@/components/chat/MessageSelectionReview";
 import { ProjectReferenceText } from "@/components/chat/ProjectReferenceBadge";
@@ -889,7 +892,6 @@ export function ChatView({
     sessionId: string;
     messages: Message[];
   } | null>(null);
-  const [effortOverrides, setEffortOverrides] = useState<Record<string, string>>({});
   const [projectKnowledge, setProjectKnowledge] = useState<{
     workspaceId: string;
     status: "loading" | "empty" | "populated" | "error";
@@ -897,22 +899,18 @@ export function ChatView({
   } | null>(null);
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveChatTurn>>({});
   const runningSessions = useRef(new Set<string>());
-  const [compactingSessions, setCompactingSessions] = useState<ReadonlySet<string>>(() => new Set());
-  type FollowUp = QueuedMessage & { effort: string | null; includeGlobalMemory: boolean; includeWorkspaceMemory: boolean };
-  type Queue = { items: FollowUp[]; paused: boolean };
-  const queueRef = useRef<Record<string, Queue>>({});
+  const [compactingSessions, setCompactingSessions] = useState<Record<string, number>>({});
+  const queueRef = useRef<Record<string, ChatQueue>>({});
   const startingQueuedSessions = useRef(new Set<string>());
-  const queueSequence = useRef(0);
   const [queues, setQueues] = useState(queueRef.current);
-  const changeQueue = useCallback((id: string, update: (queue: Queue) => Queue) => {
-    const next = update(queueRef.current[id] ?? { items: [], paused: false });
+  const changeQueue = useCallback((id: string, update: (queue: ChatQueue) => ChatQueue) => {
+    const next = update(queueRef.current[id] ?? loadChatQueue(id));
     const all = { ...queueRef.current, [id]: next };
     if (!next.items.length) delete all[id];
     queueRef.current = all;
     setQueues(all);
+    saveChatQueue(id, next);
   }, []);
-  const [includeGlobalMemory, setIncludeGlobalMemory] = useState(true);
-  const [includeWorkspaceMemory, setIncludeWorkspaceMemory] = useState(true);
   const canUseProjectKnowledge = projectKnowledgeEnabled && workspace !== null;
   const [draft, setDraft] = useState<{ text: string; key: number } | null>(
     null,
@@ -921,12 +919,6 @@ export function ChatView({
     useState<PermissionMode>("ask");
   const permissionSaveRef = useRef<Promise<boolean> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [draftSelection, setDraftSelection] = useState<{
-    workspaceId: string | null;
-    version: number;
-    sourceKey: string;
-    modelId: string | null;
-  } | null>(null);
   const modelSaveRef = useRef<Promise<boolean> | null>(null);
   const activeSessionRef = useRef<string | null>(session?.id ?? null);
   const selectionRef = useRef({
@@ -940,14 +932,31 @@ export function ChatView({
   const preApprovalFocusRef = useRef<HTMLElement | null>(null);
 
   const sessionId = session?.id ?? null;
+  const [storedQueue] = useLayoutPreference(sessionId ? chatQueueKey(sessionId) : null);
+  const chatScope = sessionId ? `chat.${sessionId}` : `draft.${workspace?.id ?? "standalone"}`;
+  const [savedGlobalMemory, setGlobalMemory] = useLayoutPreference(`${chatScope}.global-knowledge`);
+  const [savedWorkspaceMemory, setWorkspaceMemory] = useLayoutPreference(`${chatScope}.project-knowledge`);
+  const includeGlobalMemory = savedGlobalMemory !== "false";
+  const includeWorkspaceMemory = savedWorkspaceMemory !== "false";
   const { defaultSource, defaultModelId, loadModels, runtimeModels, sources } = agentCatalog;
-  const draftChoice =
-    !session && draftSelection?.workspaceId === (workspace?.id ?? null) &&
-    draftSelection.version === draftVersion ? draftSelection : null;
+  const [savedDraftSelection, setDraftSelection] = useLayoutPreference(session ? null : `${chatScope}.model-selection`);
+  const [savedDraftProvider, savedDraftModel] = useMemo((): [string | null, string | null] => {
+    try {
+      const value: unknown = JSON.parse(savedDraftSelection ?? "null");
+      if (Array.isArray(value) && typeof value[0] === "string" &&
+          (value[1] === null || typeof value[1] === "string")) {
+        return [value[0], value[1]];
+      }
+    } catch {
+      // Use the configured defaults if the saved draft choice is damaged.
+    }
+    return [null, null];
+  }, [savedDraftSelection]);
+  const draftSource = sources.find((candidate) => candidate.available && candidate.key === savedDraftProvider);
   const source = session
     ? sources.find((candidate) => candidate.key === (session.providerId ?? session.runtime)) ??
       { key: session.providerId ?? session.runtime, runtime: session.runtime, name: agentRuntimeLabels[session.runtime], available: true }
-    : draftChoice ? sources.find((candidate) => candidate.key === draftChoice.sourceKey) : defaultSource;
+    : draftSource ?? defaultSource;
   const modelRuntime = source?.available && !source.profile ? source.runtime : null;
   const catalog = modelRuntime ? runtimeModels[modelRuntime] : undefined;
   const profileModel = source?.profile?.model;
@@ -962,19 +971,15 @@ export function ChatView({
     : defaultProfile?.model;
   const modelId = (session
     ? session.modelId
-    : draftChoice && draftChoice.sourceKey === source?.key
-      ? draftChoice.modelId
+    : draftSource
+      ? savedDraftModel
       : defaultModelId ?? defaultProfileModel) ?? profileModel;
-  const effortScope = session?.id ?? `draft:${workspace?.id ?? "global"}:${draftVersion}`;
-  const effortKey = source ? `${effortScope}:${defaultEffortKey(source)}` : null;
   const sourceEffortKey = source ? defaultEffortKey(source) : null;
-  const effortValue = effortKey
-    ? effortOverrides[effortKey] ??
-      (sourceEffortKey
-        ? agentCatalog.defaultEfforts[sourceEffortKey]
-        : undefined) ??
-      "High"
-    : "High";
+  const [savedEffort, setEffort] = useLayoutPreference(
+    sourceEffortKey ? `${chatScope}.effort.${sourceEffortKey}` : null,
+  );
+  const effortValue = savedEffort ??
+    (sourceEffortKey ? agentCatalog.defaultEfforts[sourceEffortKey] : undefined) ?? "High";
 
   const checkProjectKnowledge = useCallback(async (workspaceId: string) => {
     setProjectKnowledge({ workspaceId, status: "loading" });
@@ -1008,16 +1013,6 @@ export function ChatView({
     window.addEventListener("ela:memory-graph-changed", sync);
     return () => window.removeEventListener("ela:memory-graph-changed", sync);
   }, [workspace?.id, canUseProjectKnowledge, checkProjectKnowledge]);
-
-  useEffect(() => {
-    if (sessionId || agentCatalog.loading || draftChoice || !defaultSourceKey) return;
-    setDraftSelection({
-      workspaceId: workspace?.id ?? null,
-      version: draftVersion,
-      sourceKey: defaultSourceKey,
-      modelId: defaultModelId ?? defaultProfileModel ?? null,
-    });
-  }, [sessionId, agentCatalog.loading, draftChoice, defaultSourceKey, defaultModelId, defaultProfileModel, workspace?.id, draftVersion]);
 
   useEffect(() => {
     if (modelRuntime) void loadModels(modelRuntime);
@@ -1072,14 +1067,18 @@ export function ChatView({
   const contextRuntime = session?.runtime ?? source?.runtime;
   const contextModel = session?.modelId ?? null;
   const contextProvider = session?.providerId ?? null;
-  const persistedUsage = useMemo(() => {
+  const persistedContext = useMemo(() => {
     for (let index = storedMessages.length - 1; index >= 0; index--) {
       const usage = storedMessages[index].trace?.find((entry): entry is ContextUsage =>
         entry.type === "contextUsage" && entry.runtime === contextRuntime &&
         entry.model === contextModel && entry.provider === contextProvider);
-      if (usage) return usage;
+      if (usage) return { usage, pending: usage.used === null };
+      if (storedMessages[index].trace?.some((entry) => entry.type === "contextCompaction") &&
+        !storedMessages[index].trace?.some((entry) => entry.type === "contextUsage")) {
+        return { usage: undefined, pending: true };
+      }
     }
-    return undefined;
+    return { usage: undefined, pending: false };
   }, [storedMessages, contextRuntime, contextModel, contextProvider]);
   const messages =
     liveTurn &&
@@ -1089,7 +1088,8 @@ export function ChatView({
       ? [...storedMessages, liveTurn.prompt]
       : storedMessages;
   const isResponding = Boolean(liveTurn) || isSessionGenerating;
-  const compacting = sessionId !== null && compactingSessions.has(sessionId);
+  const compactingSince = sessionId ? compactingSessions[sessionId] : undefined;
+  const compacting = compactingSince !== undefined;
   const canCompact = Boolean(session && !session.archived && !session.providerHandoffPending &&
     storedMessages.some((message) => message.role === "assistant" && message.status === "completed" &&
       !message.trace?.some((entry) => entry.type === "contextCompaction")));
@@ -1178,7 +1178,6 @@ export function ChatView({
   useEffect(() => {
     setError(null);
     setDraft(null);
-    if (sessionId) setDraftSelection(null);
     if (!sessionId) setHistory(null);
     if (!sessionId || !isTauri()) return;
     let active = true;
@@ -1548,13 +1547,13 @@ export function ChatView({
         selectionRef.current.workspaceId !== targetSession.workspaceId ||
         (selected !== null && selected !== targetSession.id)
       )) return false;
-      const submittedEffort = memoryOptions?.effort;
-      if (!session && source && submittedEffort) {
-        const key = `${targetSession.id}:${defaultEffortKey(source)}`;
-        setEffortOverrides((previous) => ({
-          ...previous,
-          [key]: submittedEffort,
-        }));
+      if (!queuedSession && !session) {
+        const key = `chat.${targetSession.id}`;
+        saveLayoutPreference(`${key}.global-knowledge`, savedGlobalMemory);
+        saveLayoutPreference(`${key}.project-knowledge`, savedWorkspaceMemory);
+        if (sourceEffortKey && memoryOptions?.effort) {
+          saveLayoutPreference(`${key}.effort.${sourceEffortKey}`, memoryOptions.effort);
+        }
       }
       if (!queuedSession || selected === targetSession.id) activeSessionRef.current = targetSession.id;
       const id = targetSession.id;
@@ -1673,7 +1672,7 @@ export function ChatView({
           return next;
         });
       }
-      const queue = queueRef.current[id];
+      const queue = queueRef.current[id] ?? loadChatQueue(id);
       if (queue?.items.length) {
         if (!completed) changeQueue(id, (value) => ({ ...value, paused: true }));
         else if (!queue.paused) {
@@ -1692,6 +1691,9 @@ export function ChatView({
       handleUpdateEvent,
       includeGlobalMemory,
       includeWorkspaceMemory,
+      savedGlobalMemory,
+      savedWorkspaceMemory,
+      sourceEffortKey,
       globalKnowledgeEnabled,
       canUseProjectKnowledge,
       onEnsureSession,
@@ -1874,26 +1876,29 @@ export function ChatView({
 
   const handleStop = useCallback(() => {
     const id = activeSessionRef.current;
-    if (!id || !isTauri()) return;
+    if (!id || compactingSessions[id] !== undefined || !isTauri()) return;
     if (queueRef.current[id]?.items.length) changeQueue(id, (queue) => ({ ...queue, paused: true }));
     void cancelAgentTurn(id).catch(() => {});
-  }, [changeQueue]);
+  }, [changeQueue, compactingSessions]);
 
   async function handleCompact() {
     if (!sessionId || !canCompact || isResponding || modelSaveRef.current || !isTauri() ||
       runningSessions.current.has(sessionId)) return;
     const id = sessionId;
     runningSessions.current.add(id);
-    setCompactingSessions((previous) => new Set(previous).add(id));
+    const startedAt = Date.now();
+    setCompactingSessions((previous) => ({ ...previous, [id]: startedAt }));
     onSessionActivityChange(id, true);
     try {
-      if (await compactAgentContext(id) !== "completed") return;
+      const marker = await compactAgentContext(id);
+      if (!marker) return;
       if (activeSessionRef.current === id) {
-        const request = ++historyRequestRef.current;
-        const updated = await getSessionHistory(id).catch(() => null);
-        if (updated && activeSessionRef.current === id && request === historyRequestRef.current) {
-          setHistory({ sessionId: id, messages: updated });
-        }
+        ++historyRequestRef.current;
+        setHistory((previous) => {
+          const current = previous?.sessionId === id ? previous.messages : storedMessages;
+          if (current.some((message) => message.turnId === marker.turnId)) return previous;
+          return { sessionId: id, messages: [...current, marker] };
+        });
       }
       toast.success("Context compacted");
     } catch (cause) {
@@ -1901,20 +1906,20 @@ export function ChatView({
     } finally {
       runningSessions.current.delete(id);
       setCompactingSessions((previous) => {
-        const next = new Set(previous);
-        next.delete(id);
+        const next = { ...previous };
+        delete next[id];
         return next;
       });
       onSessionActivityChange(id, false);
     }
   }
 
-  const queue = sessionId ? queues[sessionId] : undefined;
+  const queue = sessionId ? queues[sessionId] ?? decodeChatQueue(storedQueue) : undefined;
   const displayedQueue = queue?.items.length ? queue : undefined;
   async function handleQueuedMessageAction(messageId: string) {
     if (!session || compacting) return;
     const id = session.id;
-    const next = queueRef.current[id]?.items.find((item) => item.id === messageId);
+    const next = (queueRef.current[id] ?? loadChatQueue(id)).items.find((item) => item.id === messageId);
     if (!next) return;
     if (isResponding || runningSessions.current.has(id)) {
       changeQueue(id, (value) => ({
@@ -2006,7 +2011,7 @@ export function ChatView({
     const profile = source.profile;
     if (!session) {
       if (profile && selectedModel) saveChatProviderModel(profile.id, profile.model, selectedModel);
-      setDraftSelection({ workspaceId: workspace?.id ?? null, version: draftVersion, sourceKey: source.key, modelId: selectedModel });
+      setDraftSelection(JSON.stringify([source.key, selectedModel]));
       return;
     }
 
@@ -2034,12 +2039,7 @@ export function ChatView({
       ? loadChatProviderModel(next.profile.id, next.profile.model)
       : next.profile?.model ?? (next.key === defaultSourceKey ? defaultModelId : null);
     if (!session) {
-      setDraftSelection({
-        workspaceId: workspace?.id ?? null,
-        version: draftVersion,
-        sourceKey: next.key,
-        modelId: nextModelId,
-      });
+      setDraftSelection(JSON.stringify([next.key, nextModelId]));
       return true;
     }
 
@@ -2124,7 +2124,7 @@ export function ChatView({
             active: includeGlobalMemory,
             toggle: true,
             onSelect: () =>
-              setIncludeGlobalMemory((enabled) => !enabled),
+              setGlobalMemory(String(!includeGlobalMemory)),
           }] : []),
           ...(canUseProjectKnowledge
             ? [{
@@ -2134,7 +2134,7 @@ export function ChatView({
                 active: includeWorkspaceMemory,
                 toggle: true,
                 onSelect: () =>
-                  setIncludeWorkspaceMemory((enabled) => !enabled),
+                  setWorkspaceMemory(String(!includeWorkspaceMemory)),
               }]
             : []),
         ],
@@ -2175,6 +2175,8 @@ export function ChatView({
       canUseProjectKnowledge,
       includeGlobalMemory,
       includeWorkspaceMemory,
+      setGlobalMemory,
+      setWorkspaceMemory,
       modelId,
       modelOptions,
       modelSources,
@@ -2274,6 +2276,7 @@ export function ChatView({
               >
                 <ChatDetails
                   workspace={workspace}
+                  sessionId={sessionId}
                   codeGraphEnabled={projectKnowledgeEnabled}
                   pendingCount={approvalCalls.length}
                   approvals={approvalHistory}
@@ -2490,6 +2493,7 @@ export function ChatView({
                 const expired = msg.trace?.filter((entry) => entry.type === "pendingApproval") ?? [];
                 const submitted = messages.find((candidate) => candidate.turnId === msg.turnId && candidate.role === "user");
                 const elapsedMs = submitted && msg.at >= submitted.at ? msg.at - submitted.at : null;
+                const turnLayoutKey = `chat-turn.${sessionId}.${msg.turnId}`;
                 return (
                   <div
                     key={`${msg.turnId}-assistant-${idx}`}
@@ -2503,7 +2507,7 @@ export function ChatView({
                       </p>
                     )}
                     {plan && plan.steps.length > 0 && (
-                      <details className="text-xs text-muted-foreground">
+                      <PersistentDetails preference={`${turnLayoutKey}.plan`} className="text-xs text-muted-foreground">
                         <summary className="cursor-pointer">Plan</summary>
                         <ul className="mt-1 space-y-1 pl-4">
                           {plan.steps.map((step, index) => (
@@ -2512,10 +2516,10 @@ export function ChatView({
                             </li>
                           ))}
                         </ul>
-                      </details>
+                      </PersistentDetails>
                     )}
                     {expired.length > 0 && (
-                      <details className="text-xs text-muted-foreground">
+                      <PersistentDetails preference={`${turnLayoutKey}.expired-approvals`} className="text-xs text-muted-foreground">
                         <summary className="cursor-pointer">Expired permission requests</summary>
                         <ul className="mt-1 space-y-1 pl-4">
                           {expired.map((request) => (
@@ -2524,14 +2528,14 @@ export function ChatView({
                             </li>
                           ))}
                         </ul>
-                      </details>
+                      </PersistentDetails>
                     )}
                     {(allCalls.length > 0 || msg.status === "completed") && (
                       <AIToolCalls
                         calls={allCalls}
                         className="max-w-none py-0"
                         trace={trace}
-                        turnHistory={{ durationMs: elapsedMs }}
+                        turnHistory={{ durationMs: elapsedMs, preference: `${turnLayoutKey}.history` }}
                       />
                     )}
                     {parsedMemoryProposal.content.trim() && (
@@ -2696,6 +2700,13 @@ export function ChatView({
 
       {/* Kokonut UI AI Prompt composer */}
       <div className="row-start-4 mx-auto w-full max-w-4xl px-8 pb-3 @min-[880px]:col-start-1 @min-[880px]:row-start-3">
+        {compacting && <AITextLoading
+          className="justify-start px-2 text-sm font-medium text-muted-foreground"
+          label="Compacting context"
+          texts={["Compacting context…"]}
+          showElapsed
+          startedAt={compactingSince}
+        />}
         <AI_Prompt
           key={sessionId ?? "draft"}
           className="max-w-none py-2"
@@ -2713,7 +2724,8 @@ export function ChatView({
             onSendNow={({ id }) => void handleQueuedMessageAction(id)}
             onClear={() => changeQueue(sessionId, () => ({ items: [], paused: false }))} /> : undefined}
           findProjectReferences={workspace ? searchProjectReferences : undefined}
-          footerTools={<ChatContextMeter usage={liveTurn?.contextUsage ?? persistedUsage}
+          footerTools={<ChatContextMeter usage={liveTurn?.contextUsage ?? persistedContext.usage}
+            usagePending={!liveTurn?.contextUsage && persistedContext.pending}
             runtime={contextRuntime} model={contextModel} provider={contextProvider}
             catalogModel={contextCatalogModel} onCompact={() => void handleCompact()}
             compactDisabled={!canCompact || isResponding} compacting={compacting} />}
@@ -2721,19 +2733,13 @@ export function ChatView({
             if (!runningSessions.current.has(sessionId)) return false;
             changeQueue(sessionId, (value) => ({
               ...value, items: [...value.items, {
-                id: String(++queueSequence.current), text, effort, includeGlobalMemory, includeWorkspaceMemory,
+                id: crypto.randomUUID(), text, effort, includeGlobalMemory, includeWorkspaceMemory,
               }],
             }));
             return true;
           } : undefined}
           effortValue={effortValue}
-          onEffortChange={(effort) => {
-            if (!effortKey || !effort) return;
-            setEffortOverrides((previous) => ({
-              ...previous,
-              [effortKey]: effort,
-            }));
-          }}
+          onEffortChange={setEffort}
           contextPicker={!hasConversation && (!sessionId || history?.sessionId === sessionId) ? (
             <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
               <span>Chat in</span>
@@ -2824,7 +2830,8 @@ export function ChatView({
               ? `Ask anything about ${workspace.name}. Type / for commands`
               : "Start a chat without a project. Type / for commands"
           }
-          responding={isResponding}
+          responding={isResponding && !compacting}
+          submissionBlocked={compacting}
           slashMenu
         />
       </div>

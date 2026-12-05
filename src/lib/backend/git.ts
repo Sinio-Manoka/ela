@@ -72,11 +72,24 @@ export function commitGitChanges(workspaceId: string, message: string) {
   return invoke<{ id: string }>("git_commit", { workspaceId, message });
 }
 
+export function stageAllGitChanges(workspaceId: string) {
+  return invoke<void>("git_stage_all", { workspaceId });
+}
+
+export function gitCommitContext(workspaceId: string) {
+  return invoke<{ scope: "staged" | "working tree"; files: [string, string][]; diff: string; truncated: boolean }>(
+    "git_commit_context", { workspaceId },
+  );
+}
+
 export interface GitPushTarget {
   branch: string;
   remote: string;
   remoteBranch: string;
   hasUpstream: boolean;
+  hasCommits?: boolean;
+  ahead?: number;
+  behind?: number;
 }
 
 export function gitPushTarget(workspaceId: string) {

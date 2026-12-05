@@ -46,6 +46,7 @@ import { searchStandaloneSessions } from "@/lib/backend/agents";
 import { openWorkspaceFolder, type Workspace } from "@/lib/backend/workspaces";
 import { useIconPack } from "@/lib/icon-packs";
 import { cn } from "@/lib/utils";
+import { useLayoutPreference, useProjectExpansion } from "@/hooks/use-layout-preference";
 
 interface WorkspacesPanelProps {
   workspaces: Workspace[];
@@ -138,14 +139,15 @@ export function WorkspacesPanel({
   const PencilIcon = pack.icons.pencil;
   const ArchiveIcon = pack.icons.archive;
 
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const { isExpanded, setExpanded } = useProjectExpansion("workspaces");
   const [renameTarget, setRenameTarget] = useState<RenameTarget | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [isSavingRename, setIsSavingRename] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [chatQuery, setChatQuery] = useState("");
+  const [savedChatQuery, setChatQuery] = useLayoutPreference("workspaces.chat-search");
+  const chatQuery = savedChatQuery ?? "";
   const [searchResultIds, setSearchResultIds] = useState<string[] | null>(null);
   const [searchError, setSearchError] = useState<string | null>(null);
 
@@ -185,15 +187,6 @@ export function WorkspacesPanel({
       : searchResultIds
           .map((id) => standaloneSessions.find((session) => session.id === id))
           .filter((session): session is Session => session !== undefined);
-
-  function isExpanded(id: string): boolean {
-    if (id in expanded) return expanded[id];
-    return id === activeWorkspaceId;
-  }
-
-  function toggleExpanded(id: string, open: boolean) {
-    setExpanded((prev) => ({ ...prev, [id]: open }));
-  }
 
   function openRename(target: RenameTarget) {
     setRenameTarget(target);
@@ -426,7 +419,7 @@ export function WorkspacesPanel({
         ) : (
           <div className="flex flex-col gap-0.5">
             {workspaces.map((ws) => {
-              const open = isExpanded(ws.id);
+              const open = isExpanded(ws.id, ws.id === activeWorkspaceId);
               const isActiveWs =
                 ws.id === activeWorkspaceId && activeSessionId === null;
               const sessions = sessionsByWorkspace[ws.id] ?? [];
@@ -435,7 +428,7 @@ export function WorkspacesPanel({
                 <Collapsible
                   key={ws.id}
                   open={open}
-                  onOpenChange={(next) => toggleExpanded(ws.id, next)}
+                  onOpenChange={(next) => setExpanded(ws.id, next)}
                 >
                   <ContextMenu>
                     <ContextMenuTrigger asChild>
@@ -468,7 +461,7 @@ export function WorkspacesPanel({
                           type="button"
                           onClick={() => {
                             onSelectWorkspace(ws.id);
-                            if (!open) toggleExpanded(ws.id, true);
+                            if (!open) setExpanded(ws.id, true);
                           }}
                           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                         >
@@ -484,7 +477,7 @@ export function WorkspacesPanel({
                               type="button"
                               onClick={(event) => {
                                 event.stopPropagation();
-                                toggleExpanded(ws.id, true);
+                                setExpanded(ws.id, true);
                                 void onCreateChat(ws.id);
                               }}
                               aria-label={`New chat in ${ws.name}`}
@@ -501,7 +494,7 @@ export function WorkspacesPanel({
                     <ContextMenuContent className="w-44">
                       <ContextMenuItem
                         onSelect={() => {
-                          toggleExpanded(ws.id, true);
+                          setExpanded(ws.id, true);
                           void onCreateChat(ws.id);
                         }}
                         className="gap-2 text-xs"

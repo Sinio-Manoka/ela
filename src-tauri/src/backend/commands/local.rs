@@ -167,6 +167,11 @@ pub(super) async fn git_set_staged(
 }
 
 #[tauri::command]
+pub(super) async fn git_stage_all(backend: State<'_, Backend>, workspace_id: Uuid) -> Result<()> {
+    run(backend, move |backend| git::stage_all(&workspaces::root(&backend.store, workspace_id)?)).await
+}
+
+#[tauri::command]
 pub(super) async fn git_commit(
     backend: State<'_, Backend>,
     workspace_id: Uuid,
@@ -176,6 +181,16 @@ pub(super) async fn git_commit(
         git::commit(&workspaces::root(&backend.store, workspace_id)?, &message)
     })
     .await
+}
+
+#[tauri::command]
+pub(super) async fn git_commit_context(
+    backend: State<'_, Backend>,
+    workspace_id: Uuid,
+) -> Result<git::CommitContext> {
+    run(backend, move |backend| {
+        git::commit_context(&workspaces::root(&backend.store, workspace_id)?)
+    }).await
 }
 
 #[tauri::command]

@@ -1231,6 +1231,10 @@ fn compact_resumes_the_same_chat_and_preserves_its_transcript() {
         (RuntimeKind::Codex, "compact"),
         (RuntimeKind::Claude, "compact"),
         (RuntimeKind::OpenCode, "compact"),
+        (RuntimeKind::OpenCode, "compact-no-usage"),
+        (RuntimeKind::Antigravity, "compact-usage-only"),
+        (RuntimeKind::Antigravity, "compact-unconfirmed"),
+        (RuntimeKind::Claude, "compact-usage-only"),
         (RuntimeKind::Claude, "compact-unsupported"),
         (RuntimeKind::Claude, "compact-unconfirmed"),
     ] {
@@ -1248,19 +1252,23 @@ fn compact_resumes_the_same_chat_and_preserves_its_transcript() {
         let history = sessions::history(&temp.store(), session.id).unwrap();
         assert_eq!(history[0].text, "hello");
         assert_eq!(history[1].text, "first reply");
-        if scenario != "compact" {
+        if !matches!(
+            (kind, scenario),
+            (_, "compact" | "compact-no-usage") | (RuntimeKind::Antigravity, "compact-usage-only")
+        ) {
             assert!(status.is_err(), "{scenario}");
             assert_eq!(history.len(), 2);
             continue;
         }
-        assert_eq!(status.unwrap(), TurnStatus::Completed);
         assert_eq!(history.len(), 3);
+        assert_eq!(status.unwrap().unwrap().turn_id, history[2].turn_id);
         assert!(sessions::get(&store, session.id).unwrap().notes_pending);
         assert!(history[2].text.is_empty());
+        let expected = if scenario == "compact-no-usage" { (None, None) } else { (Some(700), Some(128000)) };
         assert!(matches!(history[2].trace.as_slice(), [
             TraceEntry::ContextCompaction,
-            TraceEntry::ContextUsage { used: Some(700), limit: Some(128000), .. },
-        ]));
+            TraceEntry::ContextUsage { used, limit, .. },
+        ] if (*used, *limit) == expected));
         assert_eq!(sessions::get(&store, session.id).unwrap().runtime_session_id.as_deref(), Some("fixture-session"));
     }
 }

@@ -4,7 +4,8 @@ import { Copy, Minus, Square, X } from "lucide-react";
 
 import { ChatView } from "@/components/chat/ChatView";
 import { ResizeGrip, resizeGripPosition } from "@/components/layout/ResizeGrip";
-import type { SettingsTabId } from "@/components/settings/SettingsNav";
+import { SETTINGS_TABS, type SettingsTabId } from "@/components/settings/SettingsNav";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { ThemeMenu } from "@/components/theme/ThemeMenu";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,7 @@ import {
 import { WorkspacesPanel } from "@/components/workspaces/WorkspacesPanel";
 import { KnowledgePanel, type ProjectKnowledgeView } from "@/components/knowledge/KnowledgePanel";
 import { SourceControlProjects, SourceControlView } from "@/components/source-control/SourceControlView";
+import type { GitSummary } from "@/lib/backend/git";
 import {
   createStandaloneSession,
   createSession,
@@ -49,6 +51,7 @@ import {
 } from "@/lib/desktop";
 import { useIconPack } from "@/lib/icon-packs";
 import { saveComposerDraft } from "@/lib/chat-drafts";
+import { saveChatQueue } from "@/lib/chat-queue";
 import { chatTitleFromPrompt } from "@/lib/chat-title";
 import { useAgentCatalog } from "@/lib/agent-catalog";
 import { cn } from "@/lib/utils";
@@ -181,15 +184,24 @@ export function AppLayout() {
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadSidebarWidth);
   const [isDragging, setIsDragging] = useState(false);
   const [seamHoverY, setSeamHoverY] = useState<number | null>(null);
-  const [activeSection, setActiveSection] = useState<RailSection>("workspaces");
-  const [gitWorkspaceId, setGitWorkspaceId] = useState<string | null>(null);
-  const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const [savedSection, setActiveSection] = useLayoutPreference("section");
+  const activeSection: RailSection =
+    savedSection === "knowledge" || savedSection === "git" || savedSection === "settings"
+      ? savedSection
+      : "workspaces";
+  const [gitWorkspaceId, setGitWorkspaceId] = useLayoutPreference("git.workspace");
+  const [gitTotals, setGitTotals] = useState<Record<string, Pick<GitSummary, "added" | "removed" | "partial">>>({});
+  const rememberGitTotals = useCallback((id: string, totals: Pick<GitSummary, "added" | "removed" | "partial">) => {
+    setGitTotals((previous) => ({ ...previous, [id]: totals }));
+  }, []);
+  const [savedSettingsTab, setSettingsTab] = useLayoutPreference("settings.tab");
+  const settingsTab: SettingsTabId | null =
+    SETTINGS_TABS.find((tab) => tab.id === savedSettingsTab)?.id ?? null;
   const [appearanceTarget, setAppearanceTarget] = useState<"themes" | "icons" | null>(null);
   const [chatDraftVersion, setChatDraftVersion] = useState(0);
-  const [knowledgeScope, setKnowledgeScope] = useState<MemoryScope>({
-    type: "global",
-  });
-  const [projectKnowledgeView, setProjectKnowledgeView] = useState<ProjectKnowledgeView>("notes");
+  const [knowledgeWorkspaceId, setKnowledgeWorkspaceId] = useLayoutPreference("knowledge.workspace");
+  const [savedKnowledgeView, setProjectKnowledgeView] = useLayoutPreference("knowledge.view");
+  const projectKnowledgeView: ProjectKnowledgeView = savedKnowledgeView === "code" ? "code" : "notes";
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0);
   const [knowledgeSettings, setKnowledgeSettings] = useState<KnowledgeSettingsView | null>(null);
   const globalKnowledge = Boolean(knowledgeSettings?.settings.enabled && knowledgeSettings.settings.global);
@@ -204,13 +216,13 @@ export function AppLayout() {
 
   // Workspaces & chat sessions state
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  useEffect(() => {
-    if (knowledgeScope.type === "global" && !globalKnowledge && projectKnowledge && workspaces[0]) {
-      setKnowledgeScope({ type: "workspace", workspaceId: workspaces[0].id });
-    } else if (knowledgeScope.type === "workspace" && !projectKnowledge && globalKnowledge) {
-      setKnowledgeScope({ type: "global" });
-    }
-  }, [knowledgeScope.type, globalKnowledge, projectKnowledge, workspaces]);
+  const knowledgeWorkspace = projectKnowledge
+    ? workspaces.find((workspace) => workspace.id === knowledgeWorkspaceId) ??
+      (globalKnowledge ? undefined : workspaces[0])
+    : undefined;
+  const knowledgeScope: MemoryScope = knowledgeWorkspace
+    ? { type: "workspace", workspaceId: knowledgeWorkspace.id }
+    : { type: "global" };
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
     null,
   );
@@ -534,6 +546,7 @@ export function AppLayout() {
       if (!isTauri()) return;
       await deleteSession(sessionId);
       saveComposerDraft(sessionId, "");
+      saveChatQueue(sessionId, { items: [], paused: false });
       markChatRead(sessionId);
       if (activeSessionId === sessionId) {
         setActiveSessionId(null);
@@ -1005,14 +1018,15 @@ export function AppLayout() {
                   activeScope={knowledgeScope}
                   projectView={projectKnowledgeView}
                   onSelectScope={(scope, view = "notes") => {
-                    setKnowledgeScope(scope);
+                    setKnowledgeWorkspaceId(scope.type === "workspace" ? scope.workspaceId : null);
                     setProjectKnowledgeView(view);
                   }}
                   onClearProject={handleClearProjectKnowledge}
                 />
               )}
               {activeSection === "git" && (
-                <SourceControlProjects workspaces={workspaces} selected={gitWorkspace?.id ?? null} onSelect={setGitWorkspaceId} />
+                <SourceControlProjects workspaces={workspaces} selected={gitWorkspace?.id ?? null}
+                  activeTotals={gitWorkspace ? gitTotals[gitWorkspace.id] : undefined} onSelect={setGitWorkspaceId} />
               )}
 
               {activeSection === "settings" && (
@@ -1140,7 +1154,7 @@ export function AppLayout() {
 
               {activeSection === "git" && (gitWorkspace ? (
                 <SourceControlView key={gitWorkspace.id} workspace={gitWorkspace} catalog={agentCatalog}
-                  onSessionsChanged={refreshSessionsFor} />
+                  onSummary={rememberGitTotals} onSessionsChanged={refreshSessionsFor} />
               ) : (
                 <div className="m-auto space-y-3 text-center">
                   <p className="text-sm text-muted-foreground">Import a Git project to review its changes.</p>

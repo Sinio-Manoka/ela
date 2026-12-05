@@ -3,8 +3,9 @@ import AIContextMeter from "@/components/kokonutui/ai-context-meter";
 import type { AgentRuntime, ContextUsage } from "@/lib/backend/agents";
 import { loadProviderCatalog } from "@/lib/provider-catalog";
 
-export function ChatContextMeter({ usage, runtime, model, provider, catalogModel, onCompact, compactDisabled, compacting }: {
+export function ChatContextMeter({ usage, usagePending, runtime, model, provider, catalogModel, onCompact, compactDisabled, compacting }: {
   usage?: ContextUsage;
+  usagePending: boolean;
   runtime?: AgentRuntime;
   model?: string | null;
   provider?: string | null;
@@ -25,7 +26,7 @@ export function ChatContextMeter({ usage, runtime, model, provider, catalogModel
   }, [catalogModel, measured?.limit]);
 
   const limit = measured?.limit ?? (catalog?.model === catalogModel ? catalog?.limit : undefined);
-  return <AIContextMeter compact showCompaction={false} limit={limit ?? null}
+  return <AIContextMeter compact showCompaction={false} limit={limit ?? null} usagePending={usagePending}
     onCompact={onCompact} compactDisabled={compactDisabled} compacting={compacting}
     segments={[{ id: "agent", label: "Used context", tokens: measured?.used ?? 0, color: "bg-primary" }]} />;
 }

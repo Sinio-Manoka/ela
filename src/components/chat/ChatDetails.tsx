@@ -27,10 +27,13 @@ import {
   type GitSummary,
 } from "@/lib/backend/git";
 import type { Workspace } from "@/lib/backend/workspaces";
+import { PersistentDetails } from "@/components/ui/persistent-details";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 import { findProjectPaths, type ProjectPathResults } from "@/lib/project-references";
 
 interface ChatDetailsProps {
   workspace: Workspace;
+  sessionId: string | null;
   codeGraphEnabled: boolean;
   pendingCount: number;
   approvals: ApprovalRecord[];
@@ -195,13 +198,15 @@ function ChangeDiff({
 
 export function ChatDetails({
   workspace,
+  sessionId,
   codeGraphEnabled,
   pendingCount,
   approvals,
 }: ChatDetailsProps) {
   const [changes, setChanges] = useState<GitSummary | null>(null);
   const [gitError, setGitError] = useState("");
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const layoutKey = `chat-details.${workspace.id}.${sessionId ?? "draft"}`;
+  const [selectedPath, setSelectedPath] = useLayoutPreference(`${layoutKey}.diff`);
   const [indexState, setIndexState] = useState<{ workspaceId: string; result: ProjectPathResults | null }>();
   const [codeState, setCodeState] = useState<{ workspaceId: string; status: CodeGraphStatus }>();
   const code = codeState?.workspaceId === workspace.id ? codeState.status : undefined;
@@ -294,7 +299,7 @@ export function ChatDetails({
       aria-label="Chat details"
       className="w-full min-w-0 overflow-hidden rounded-2xl border border-border/70 bg-card p-2 text-xs text-card-foreground"
     >
-      <details className="group min-w-0">
+      <PersistentDetails preference={`${layoutKey}.changes`} className="group min-w-0">
         <CardSummary
           icon={GitBranch}
           title="Changes"
@@ -382,7 +387,7 @@ export function ChatDetails({
             </p>
           )}
         </div>
-      </details>
+      </PersistentDetails>
 
       <div className="mt-1.5 min-w-0 border-t border-border/70 pt-1.5" aria-label="Workspace indexing">
         <span className="block px-1.5 pb-1 text-[11px] leading-3 text-muted-foreground">Indexing</span>
@@ -410,7 +415,7 @@ export function ChatDetails({
           </div>
         </div>
       )}
-      <details className="group mt-1.5 min-w-0 border-t border-border/70 pt-1.5">
+      <PersistentDetails preference={`${layoutKey}.permissions`} className="group mt-1.5 min-w-0 border-t border-border/70 pt-1.5">
         <CardSummary
           icon={ShieldCheck}
           title="Permissions"
@@ -482,7 +487,7 @@ export function ChatDetails({
             );
           })}
         </div>
-      </details>
+      </PersistentDetails>
     </section>
   );
 }

@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -7,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Change, DiffKind, MAX_OUTPUT, git, status};
+use super::{Change, DiffKind, MAX_OUTPUT, diff, git, status};
 use crate::backend::{
     error::{Error, Result},
     files, process,
@@ -17,6 +18,64 @@ use crate::backend::{
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Commit {
     pub id: String,
+}
+
+#[derive(PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::backend) struct CommitContext {
+    scope: &'static str,
+    files: Vec<(String, char)>,
+    diff: String,
+    truncated: bool,
+}
+
+pub(in crate::backend) fn commit_context(root: &Path) -> Result<CommitContext> {
+    const FILE_LIMIT: usize = 200;
+    const PATCH_LIMIT: usize = 24_000;
+    let changes = status(root)?;
+    let staged = changes.iter().any(|change| !matches!(change.index, ' ' | '?'));
+    let mut context = CommitContext {
+        scope: if staged { "staged" } else { "working tree" },
+        files: Vec::new(),
+        diff: String::new(),
+        truncated: false,
+    };
+    for change in changes {
+        let code = if staged { change.index } else { change.worktree };
+        if code == ' ' || (staged && code == '?') {
+            continue;
+        }
+        let relative = files::relative(&change.path)?;
+        let original_safe = change.original_path.as_deref()
+            .map(files::relative).transpose()?.is_none_or(files::safe_reference);
+        if !files::safe_reference(relative) || !original_safe {
+            context.truncated = true;
+            continue;
+        }
+        if context.files.len() >= FILE_LIMIT {
+            context.truncated = true;
+            break;
+        }
+        let kind = if staged { DiffKind::Staged } else if code == '?' { DiffKind::Untracked } else { DiffKind::Worktree };
+        if context.diff.len() < PATCH_LIMIT {
+            match diff(root, kind, Some(&change.path), change.original_path.as_deref()) {
+                Ok(patch) => {
+                    let remaining = PATCH_LIMIT - context.diff.len();
+                    let end = patch.text.floor_char_boundary(remaining.min(patch.text.len()));
+                    context.diff.push_str(&patch.text[..end]);
+                    context.truncated |= patch.truncated || end < patch.text.len();
+                }
+                Err(_) => context.truncated = true,
+            }
+        } else {
+            context.truncated = true;
+        }
+        context.files.push((change.path, code));
+    }
+    if context.files.is_empty() {
+        return Err(Error::Conflict("No changes are available to generate a commit message."));
+    }
+    Ok(context)
 }
 
 pub(in crate::backend) fn file_context(
@@ -81,6 +140,12 @@ pub(in crate::backend) struct PushTarget {
     remote: String,
     remote_branch: String,
     has_upstream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ahead: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    behind: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_commits: Option<bool>,
 }
 
 pub(in crate::backend) fn push_target(root: &Path) -> Result<Option<PushTarget>> {
@@ -120,11 +185,32 @@ pub(in crate::backend) fn push_target(root: &Path) -> Result<Option<PushTarget>>
         return Ok(None);
     }
     validate_branch(root, &remote_branch)?;
+    let has_commits = process::output(
+        git(root)?.args(["rev-parse", "--verify", "HEAD"]), "Git", 4096,
+    )?.code == Some(0);
+    let (ahead, behind) = if has_upstream && has_commits {
+        let output = process::output(
+            git(root)?.args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]),
+            "Git", 4096,
+        )?;
+        if output.code == Some(0) && !output.truncated {
+            let counts = String::from_utf8_lossy(&output.bytes);
+            let mut fields = counts.split_whitespace();
+            (fields.next().and_then(|count| count.parse().ok()), fields.next().and_then(|count| count.parse().ok()))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     Ok(Some(PushTarget {
         branch: branch.into(),
         remote,
         remote_branch,
         has_upstream,
+        ahead,
+        behind,
+        has_commits: (!has_commits).then_some(false),
     }))
 }
 
@@ -142,14 +228,22 @@ fn push_config(root: &Path, key: &str) -> Result<Option<String>> {
 }
 
 pub(in crate::backend) fn push(root: &Path, expected: &PushTarget) -> Result<()> {
-    if push_target(root)?.as_ref() != Some(expected) {
+    let current = push_target(root)?;
+    if !current.as_ref().is_some_and(|target| {
+        target.branch == expected.branch && target.remote == expected.remote
+            && target.remote_branch == expected.remote_branch && target.has_upstream == expected.has_upstream
+    }) {
         return Err(Error::Conflict(
             "The push destination changed. Review it before pushing.",
         ));
     }
+    if current.is_some_and(|target| target.has_commits == Some(false)) {
+        return Err(Error::Conflict("Create a commit before pushing this branch."));
+    }
     let mut command = git(root)?;
     command
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .arg("-c")
         .arg(format!("remote.{}.mirror=false", expected.remote))
         .args(["push", "--no-follow-tags", "--recurse-submodules=no"]);
@@ -167,19 +261,29 @@ pub(in crate::backend) fn push(root: &Path, expected: &PushTarget) -> Result<()>
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = process::spawn(&mut command, "Git push")?;
+    let mut pipe = child.stderr.take().expect("Git push stderr is piped");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut chunk = [0; 4096];
+        while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+            tail.extend_from_slice(&chunk[..count]);
+            if tail.len() > 8192 {
+                tail.drain(..tail.len() - 8192);
+            }
+        }
+        let _ = send.send(tail);
+    });
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(Error::Runtime(
-                    "Git could not push the branch. Check credentials and the remote branch."
-                        .into(),
-                ))
-            };
+            if status.success() {
+                return Ok(());
+            }
+            let details = receive.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+            return Err(Error::Runtime(push_error(&String::from_utf8_lossy(&details)).into()));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -189,6 +293,27 @@ pub(in crate::backend) fn push(root: &Path, expected: &PushTarget) -> Result<()>
             ));
         }
         std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn push_error(details: &str) -> &'static str {
+    let details = details.to_ascii_lowercase();
+    if ["non-fast-forward", "fetch first", "tip of your current branch is behind", "contains work that you do not have"]
+        .iter().any(|message| details.contains(message))
+    {
+        "The remote branch has commits you need to integrate before pushing."
+    } else if ["authentication failed", "terminal prompts disabled", "permission denied", "could not read username"]
+        .iter().any(|message| details.contains(message))
+    {
+        "Git could not authenticate. Sign in with your Git credential helper or check your SSH key."
+    } else if details.contains("repository not found") || details.contains("does not appear to be a git repository") {
+        "Git could not find the remote repository. Check the remote URL and your access."
+    } else if details.contains("could not resolve host") || details.contains("failed to connect") {
+        "Git could not reach the remote. Check your network connection."
+    } else if ["protected branch", "hook declined", "repository rule violations"].iter().any(|message| details.contains(message)) {
+        "A repository rule or Git hook rejected the push. Check the branch rules or run Git push in a terminal for details."
+    } else {
+        "Git could not push the branch. Run Git push in a terminal for details."
     }
 }
 
@@ -247,6 +372,11 @@ pub(in crate::backend) fn set_staged(
         },
     )?;
     status(root)
+}
+
+pub(in crate::backend) fn stage_all(root: &Path) -> Result<()> {
+    run(git(root)?.args(["add", "--all", "--", "."]), "stage all changes")?;
+    Ok(())
 }
 
 pub(in crate::backend) fn commit(root: &Path, message: &str) -> Result<Commit> {

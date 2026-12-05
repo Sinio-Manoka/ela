@@ -158,6 +158,7 @@ interface AIPromptProps {
   onAttachmentError?: (error: unknown) => void;
   /** External responding flag (e.g. when Retry starts a turn outside the composer). */
   responding?: boolean;
+  submissionBlocked?: boolean;
   initialText?: string;
   onTextChange?: (text: string) => void;
   findProjectReferences?: (query: string, limit: number) => Promise<ProjectPathResults>;
@@ -922,6 +923,7 @@ export default function AI_Prompt({
   commands = DEFAULT_COMMANDS,
   slashMenu = false,
   responding: respondingProp,
+  submissionBlocked = false,
   initialText = "",
   onTextChange,
   findProjectReferences,
@@ -1269,6 +1271,7 @@ export default function AI_Prompt({
       attachments.length > 0 ||
       command?.allowEmptySubmit === true) &&
     !responding &&
+    !submissionBlocked &&
     !addingAttachments;
 
   const submit = async () => {

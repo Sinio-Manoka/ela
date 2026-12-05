@@ -259,7 +259,7 @@ export function cancelAgentTurn(id: string) {
 }
 
 export function compactAgentContext(id: string) {
-  return invoke<TurnStatus>("compact_agent_context", { id });
+  return invoke<Message | null>("compact_agent_context", { id });
 }
 
 export interface RevertResult {

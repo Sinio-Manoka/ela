@@ -340,8 +340,10 @@ io.on("line", (line) => {
       if (!codex && scenario.startsWith("compact")) {
         assert.notEqual(scenario, "compact-unsupported");
         assert.deepEqual(message.params.prompt, [{ type: "text", text: "/compact" }]);
-        if (scenario === "compact") {
+        if (scenario === "compact" || scenario === "compact-no-usage") {
           emit("session/update", { update: { sessionUpdate: "compaction_update", compactionId: "compact", status: "completed" } });
+        }
+        if (scenario === "compact" || scenario === "compact-usage-only") {
           emit("session/update", { update: { sessionUpdate: "usage_update", used: 700, size: 128000 } });
         }
         reply(message.id, { stopReason: "end_turn" });

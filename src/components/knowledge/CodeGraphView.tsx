@@ -4,11 +4,14 @@ import {
   type Edge, type Node, type NodeProps,
 } from "@xyflow/react";
 import { ChevronLeft, ChevronRight, FileCode2 } from "lucide-react";
+import { useDefaultLayout } from "react-resizable-panels";
 import { Button } from "@/components/ui/button";
 import { ResizeGrip, resizeGripPosition } from "@/components/layout/ResizeGrip";
 import { Input } from "@/components/ui/input";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useLayoutNumber, useLayoutPreference } from "@/hooks/use-layout-preference";
+import { useGraphViewport } from "./use-graph-viewport";
 import { backendMessage } from "@/lib/agent-catalog";
 import {
   codeGraphOverview, codeGraphStatus, queryCodeGraph,
@@ -117,12 +120,16 @@ function PageControls({ offset, shown, total, next, pageSize, onOffset, label }:
 }
 
 export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
-  const [query, setQuery] = useState("");
-  const [offset, setOffset] = useState(0);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [relationshipOffset, setRelationshipOffset] = useState(0);
-  const [detailTab, setDetailTab] = useState<"symbols" | "imports">("symbols");
-  const [visibleSymbols, setVisibleSymbols] = useState(SYMBOL_PAGE_SIZE);
+  const key = `code-graph.${workspaceId}`;
+  const [savedQuery, setQuery] = useLayoutPreference(`${key}.query`);
+  const query = savedQuery ?? "";
+  const [offset, setOffset] = useLayoutNumber(`${key}.offset`, 0);
+  const [selected, setSelected] = useLayoutPreference(`${key}.file`);
+  const fileKey = selected ? `${key}.file.${selected}` : null;
+  const [relationshipOffset, setRelationshipOffset] = useLayoutNumber(fileKey && `${fileKey}.relationships`, 0);
+  const [detailTab, setDetailTab] = useLayoutPreference(`${key}.detail-tab`);
+  const [visibleSymbols, setVisibleSymbols] = useLayoutNumber(fileKey && `${fileKey}.symbols`, SYMBOL_PAGE_SIZE);
+  const { viewport, saveViewport } = useGraphViewport(fileKey && `${fileKey}.viewport`);
   const [overview, setOverview] = useState<{ key: string; graph: CodeGraphOverview } | null>(null);
   const [details, setDetails] = useState<{ key: string; graph: CodeGraphResult } | null>(null);
   const [status, setStatus] = useState<CodeGraphStatus | null>(null);
@@ -130,6 +137,15 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
   const [detailError, setDetailError] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
+  const fileListLayout = useDefaultLayout({
+    id: "ela-code-graph-file-list",
+    onlySaveAfterUserInteractions: true,
+  });
+  const detailsLayoutId = wide ? "ela-code-graph-details-wide" : "ela-code-graph-details-stacked";
+  const detailsLayout = useDefaultLayout({
+    id: detailsLayoutId,
+    onlySaveAfterUserInteractions: true,
+  });
   const pageKey = JSON.stringify([query, offset]);
   const detailKey = JSON.stringify([selected, relationshipOffset]);
 
@@ -171,7 +187,7 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
     }
     timer = setTimeout(refresh, 160);
     return () => { active = false; clearTimeout(timer); };
-  }, [workspaceId, query, offset, pageKey]);
+  }, [workspaceId, query, offset, pageKey, setOffset]);
 
   useEffect(() => {
     if (!selected) return;
@@ -188,7 +204,7 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
       if (active) setDetailError(backendMessage(cause, "Could not load file details."));
     });
     return () => { active = false; };
-  }, [workspaceId, selected, relationshipOffset, detailKey, status?.revision]);
+  }, [workspaceId, selected, relationshipOffset, detailKey, status?.revision, setRelationshipOffset]);
 
   const page = overview?.key === pageKey ? overview.graph : null;
   const detail = details?.key === detailKey ? details.graph : null;
@@ -202,13 +218,12 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
 
   function selectFile(path: string) {
     setSelected(path);
-    setRelationshipOffset(0);
-    setVisibleSymbols(SYMBOL_PAGE_SIZE);
   }
 
   return (
     <section ref={sectionRef} aria-label="Code graph" className="flex h-full min-h-0 flex-1">
-      <ResizablePanelGroup orientation="horizontal" className="min-h-0">
+      <ResizablePanelGroup orientation="horizontal" className="min-h-0"
+        defaultLayout={fileListLayout.defaultLayout} onLayoutChanged={fileListLayout.onLayoutChanged}>
         <ResizablePanel id="code-graph-files" defaultSize="25%" minSize={136} maxSize="48%" groupResizeBehavior="preserve-pixel-size">
           <aside aria-label="Files" className="flex h-full min-h-0 flex-col">
             <div className="space-y-1.5 border-b border-border/70 p-2">
@@ -247,13 +262,15 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
         </ResizablePanel>
         <CodeGraphResizeHandle label="Resize file list" />
         <ResizablePanel id="code-graph-content">
-          {selected ? <ResizablePanelGroup key={wide ? "side-by-side" : "stacked"} orientation={wide ? "horizontal" : "vertical"}>
+          {selected ? <ResizablePanelGroup key={detailsLayoutId} orientation={wide ? "horizontal" : "vertical"}
+            defaultLayout={detailsLayout.defaultLayout} onLayoutChanged={detailsLayout.onLayoutChanged}>
             <ResizablePanel id="code-graph-canvas" defaultSize={wide ? "58%" : "40%"} minSize="28%">
               <div className="relative h-full min-h-0 min-w-0" aria-label="Related files">
                 {neighborhood && <ReactFlow<FileNode, Edge>
                   key={detailKey} nodes={neighborhood.nodes} edges={neighborhood.edges}
                   nodeTypes={nodeTypes} nodesConnectable={false} nodesDraggable={false} edgesFocusable={false}
-                  deleteKeyCode={null} fitView fitViewOptions={{ padding: 0.18, maxZoom: 1.15 }}
+                  deleteKeyCode={null} defaultViewport={viewport} fitView={!viewport} fitViewOptions={{ padding: 0.18, maxZoom: 1.15 }}
+                  onMoveEnd={(event, next) => { if (event) saveViewport(next); }}
                   onNodeClick={(_, node) => selectFile(node.id)} proOptions={{ hideAttribution: true }}>
                   <Background />
                 </ReactFlow>}
@@ -303,7 +320,7 @@ export function CodeGraphView({ workspaceId }: { workspaceId: string }) {
                       </li>)}
                     </ul>
                     {file.symbols.length > visibleSymbols && <Button type="button" size="xs" variant="ghost"
-                      className="mt-2" onClick={() => setVisibleSymbols((count) => count + SYMBOL_PAGE_SIZE)}>
+                      className="mt-2" onClick={() => setVisibleSymbols(visibleSymbols + SYMBOL_PAGE_SIZE)}>
                       Show more symbols
                     </Button>}
                   </section>}

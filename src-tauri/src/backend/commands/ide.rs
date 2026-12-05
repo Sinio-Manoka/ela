@@ -170,7 +170,7 @@ pub(super) async fn send_agent_prompt(
 }
 
 #[tauri::command]
-pub(super) async fn compact_agent_context(backend: State<'_, Backend>, id: Uuid) -> Result<TurnStatus> {
+pub(super) async fn compact_agent_context(backend: State<'_, Backend>, id: Uuid) -> Result<Option<Message>> {
     run(backend, move |backend| backend.agents.compact(&backend.store, &backend.providers, id)).await
 }
 

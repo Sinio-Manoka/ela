@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Square, X } from "lucide-react";
 
 import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
-import AIInlineEdit from "@/components/kokonutui/ai-inline-edit";
+import AIInlineEdit, { AIInlinePrompt } from "@/components/kokonutui/ai-inline-edit";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
+import { PersistentTextarea } from "@/components/ui/persistent-textarea";
 import { backendMessage, type AgentCatalog } from "@/lib/agent-catalog";
 import {
   answerAgentApproval, cancelAgentTurn, createSession, createStandaloneSession, getSessionHistory, sendAgentPrompt,
@@ -12,8 +12,13 @@ import {
 } from "@/lib/backend/agents";
 
 type Exchange = { question: string; reply: string };
+type CommentThread = {
+  items: { id: string; text: string }[];
+  openByDefault: boolean;
+  onPost: (text: string) => void;
+};
 
-export function InlineQuestion({ label, workspaceId, catalog, getContext, editableText, onClose, onSessionsChanged }: {
+export function InlineQuestion({ label, workspaceId, catalog, getContext, editableText, onClose, onSessionsChanged, floating = false, commentThread }: {
   label: string;
   workspaceId?: string;
   catalog: AgentCatalog;
@@ -21,6 +26,8 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
   editableText?: string;
   onClose: () => void;
   onSessionsChanged?: (workspaceId?: string) => Promise<void>;
+  floating?: boolean;
+  commentThread?: CommentThread;
 }) {
   const [question, setQuestion] = useState("");
   const [exchanges, setExchanges] = useState<Exchange[]>([]);
@@ -28,9 +35,13 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
   const [error, setError] = useState("");
   const [rewriting, setRewriting] = useState(false);
   const [acceptedText, setAcceptedText] = useState("");
+  const [commentMode, setCommentMode] = useState(commentThread?.openByDefault ?? false);
+  const [comment, setComment] = useState("");
   const sessionId = useRef<string | null>(null);
   const pending = useRef<AbortController | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const popupInput = useRef<HTMLInputElement>(null);
+  const commentInput = useRef<HTMLTextAreaElement>(null);
   const end = useRef<HTMLDivElement>(null);
 
   function stop() {
@@ -39,12 +50,15 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
   }
 
   useEffect(() => {
-    input.current?.focus();
     return () => {
       pending.current?.abort();
       if (pending.current && sessionId.current) void cancelAgentTurn(sessionId.current).catch(() => undefined);
     };
   }, []);
+
+  useEffect(() => {
+    if (!rewriting) (commentMode ? commentInput : floating ? popupInput : input).current?.focus();
+  }, [commentMode, floating, rewriting]);
 
   useEffect(() => {
     const list = end.current?.parentElement;
@@ -131,14 +145,38 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
   }
 
   return (
-    <section aria-label="Inline AI review" className="shrink-0 space-y-2 border-y border-border bg-muted/25 px-3 py-2.5">
+    <section aria-label="Inline AI review" className={floating ? "space-y-1 px-2 py-1.5" : "shrink-0 space-y-2 border-y border-border bg-muted/25 px-3 py-2.5"}>
       <header className="flex items-center justify-between gap-2">
         <h3 title={label} className="min-w-0 truncate text-xs font-medium">{label}</h3>
-        {editableText && catalog.defaultSource && <Button type="button" size="xs" variant="ghost" className="ml-auto"
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+        {commentThread && <Button type="button" size="xs" variant={commentMode ? "secondary" : "ghost"}
+          aria-pressed={commentMode} disabled={busy || rewriting} onClick={() => setCommentMode((value) => !value)}>
+          {commentMode ? "Ask AI" : "Comment"}
+        </Button>}
+        {!commentMode && editableText && catalog.defaultSource && <Button type="button" size="xs" variant="ghost"
           disabled={busy} onClick={() => setRewriting((value) => !value)}>{rewriting ? "Ask" : "Rewrite"}</Button>}
         <Button type="button" size="icon-xs" variant="ghost" aria-label="Close inline review" onClick={onClose}><X /></Button>
+        </div>
       </header>
-      {rewriting && editableText ? (
+      {commentMode && commentThread ? (
+        <div className="space-y-2 px-1 pb-1">
+          {commentThread.items.length > 0 && <ul aria-label="Posted comments" className="max-h-44 divide-y divide-border overflow-auto rounded-md border border-border">
+            {commentThread.items.map((item) => <li key={item.id} className="px-2 py-1.5 text-xs whitespace-pre-wrap wrap-anywhere">{item.text}</li>)}
+          </ul>}
+          <form className="space-y-1.5" onSubmit={(event) => {
+            event.preventDefault();
+            if (!comment.trim()) return;
+            commentThread.onPost(comment.trim());
+            setComment("");
+            commentInput.current?.focus();
+          }}>
+            <PersistentTextarea inputRef={commentInput} preference="git.comment-height"
+              aria-label="Inline comment" placeholder="Leave a comment…" maxLength={4000}
+              value={comment} onChange={(event) => setComment(event.target.value)} className="min-h-16 resize-y text-xs" />
+            <div className="flex justify-end"><Button type="submit" size="xs" disabled={!comment.trim()}>Post</Button></div>
+          </form>
+        </div>
+      ) : rewriting && editableText ? (
         <div className="max-h-[42vh] space-y-2 overflow-auto">
           <AIInlineEdit title="Rewrite selection" paragraphs={[acceptedText || editableText]} selectFirstParagraph
             rewrite={(text, instruction, attempt, signal) => runPrompt(
@@ -163,8 +201,13 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
         </div>
       )}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      <form className="flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
-        <Textarea ref={input} aria-label="Inline question" value={question} onChange={(event) => setQuestion(event.target.value)}
+      {floating ? (busy
+        ? <div className="flex justify-end"><Button type="button" size="icon-sm" aria-label="Stop inline reply" onClick={stop}><Square className="size-3" /></Button></div>
+        : <AIInlinePrompt label="Inline question" placeholder={catalog.defaultSource ? "Ask about these lines…" : "Set up an agent to ask a question"}
+            actionLabel="Send inline question" inputRef={popupInput} value={question} onChange={setQuestion}
+            onSubmit={() => void ask()} disabled={!catalog.defaultSource} />
+      ) : <form className="flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+        <PersistentTextarea inputRef={input} preference="inline-question.height" aria-label="Inline question" value={question} onChange={(event) => setQuestion(event.target.value)}
           placeholder={catalog.defaultSource ? "Ask a question…" : "Set up an agent to ask a question"}
           maxLength={2000} disabled={busy || !catalog.defaultSource} className="min-h-8 resize-y text-xs"
           onKeyDown={(event) => {
@@ -176,7 +219,7 @@ export function InlineQuestion({ label, workspaceId, catalog, getContext, editab
         {busy
           ? <Button type="button" size="icon-sm" aria-label="Stop inline reply" onClick={stop}><Square className="size-3" /></Button>
           : <Button type="submit" size="icon-sm" aria-label="Send inline question" disabled={!question.trim() || !catalog.defaultSource}><ArrowUp /></Button>}
-      </form>
+      </form>}
       </>}
     </section>
   );

@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_FILES_PER_QUERY: usize = 24;
+const AGENT_FILES_PER_QUERY: usize = 6;
+const MAX_EXCERPT_LINES: usize = 120;
+const MAX_EXCERPT_BYTES: usize = 12 * 1024;
 const FILE_PAGE_SIZE: usize = 40;
 const RELATIONSHIP_PAGE_SIZE: usize = 24;
 
@@ -74,6 +77,8 @@ struct Symbol {
     name: String,
     kind: String,
     line: usize,
+    #[serde(rename = "endLine", skip_serializing_if = "Option::is_none")]
+    end_line: Option<usize>,
     definition: bool,
 }
 
@@ -89,6 +94,47 @@ pub(super) struct Request {
     #[serde(default)]
     pub relationship_offset: usize,
     pub include_source: Option<bool>,
+    #[serde(default)]
+    pub include_relationships: bool,
+    pub relationship_kind: Option<RelationshipKind>,
+    pub relationship_symbol: Option<String>,
+    pub relationship_limit: Option<usize>,
+    pub symbol: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum RelationshipKind {
+    Imports,
+    Dependents,
+    References,
+}
+
+impl Request {
+    fn wants_source(&self) -> bool {
+        self.include_source.unwrap_or(
+            self.start_line.is_some() || self.end_line.is_some() || self.symbol.is_some(),
+        )
+    }
+
+    fn has_relationship_filters(&self) -> bool {
+        self.relationship_kind.is_some()
+            || self.relationship_symbol.is_some()
+            || self.relationship_limit.is_some()
+    }
+
+    fn wants_relationships(&self) -> bool {
+        self.include_relationships
+            || self.relationship_offset != 0
+            || self.has_relationship_filters()
+    }
+
+    fn selected_relationship_kind(&self) -> Option<RelationshipKind> {
+        self.relationship_kind.or(self
+            .relationship_symbol
+            .as_ref()
+            .map(|_| RelationshipKind::References))
+    }
 }
 
 #[derive(Serialize)]
@@ -139,6 +185,8 @@ struct Excerpt {
     path: String,
     start_line: usize,
     end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_start_line: Option<usize>,
     text: String,
 }
 
@@ -154,7 +202,7 @@ impl CodeGraphs {
     pub fn new(data_directory: &Path) -> Self {
         Self {
             slots: Arc::default(),
-            cache: data_directory.join("code-graphs-v2"),
+            cache: data_directory.join("code-graphs-v3"),
         }
     }
 
@@ -244,7 +292,7 @@ impl CodeGraphs {
         slot.graph.clone()
     }
 
-    pub fn search(&self, root: &Path, request: Request, include_source: bool) -> Result<Search> {
+    pub fn search(&self, root: &Path, request: Request, for_agent: bool) -> Result<Search> {
         let query = request
             .query
             .as_deref()
@@ -256,6 +304,30 @@ impl CodeGraphs {
             return Err(Error::InvalidInput("Search with at most 200 characters."));
         }
         let exact = request.path.as_deref().map(|path| path.replace('\\', "/"));
+        if exact.is_none()
+            && (request.has_relationship_filters() || request.relationship_offset != 0)
+        {
+            return Err(Error::InvalidInput(
+                "Specify a file path when filtering or paging relationships.",
+            ));
+        }
+        if request
+            .relationship_limit
+            .is_some_and(|limit| !(1..=RELATIONSHIP_PAGE_SIZE).contains(&limit))
+        {
+            return Err(Error::InvalidInput(
+                "Choose a relationship limit from 1 through 24.",
+            ));
+        }
+        if let Some(symbol) = request.relationship_symbol.as_deref()
+            && (symbol.trim().is_empty()
+                || symbol.chars().count() > 200
+                || request.selected_relationship_kind() != Some(RelationshipKind::References))
+        {
+            return Err(Error::InvalidInput(
+                "Use a symbol name of up to 200 characters to filter references.",
+            ));
+        }
         if let Some(path) = exact.as_deref()
             && !files::safe_reference(files::relative(path)?)
         {
@@ -264,15 +336,29 @@ impl CodeGraphs {
             ));
         }
         let graph = self.graph(root);
-        let mut result = graph.read().unwrap().search(
-            &query,
-            exact.as_deref(),
-            request.offset,
-            request.relationship_offset,
-            !include_source,
-        );
-        if include_source
-            && request.include_source.unwrap_or(true)
+        if request.symbol.is_some()
+            && (exact.is_none() || request.start_line.is_some() || request.end_line.is_some())
+        {
+            return Err(Error::InvalidInput(
+                "Use a path and symbol together, or a path and line range.",
+            ));
+        }
+        let mut result = {
+            let graph = graph.read().unwrap();
+            if !for_agent || exact.is_none() && request.include_relationships {
+                graph.search(
+                    &query,
+                    exact.as_deref(),
+                    request.offset,
+                    request.relationship_offset,
+                    !for_agent,
+                )
+            } else {
+                graph.compact_search(&query, exact.as_deref(), &request)
+            }
+        };
+        if for_agent
+            && request.wants_source()
             && let Some(path) = exact.as_deref()
         {
             if !result.files.iter().any(|entry| entry.path == path) {
@@ -285,18 +371,175 @@ impl CodeGraphs {
                     .into(),
                 ));
             }
-            result.excerpt = Some(read_excerpt(
-                root,
-                path,
-                request.start_line,
-                request.end_line,
-            )?);
+            let (start, end) = if let Some(name) = request.symbol.as_deref() {
+                let mut definitions = result.files[0]
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.definition && symbol.name == name);
+                let symbol = definitions.next().ok_or(Error::NotFound(
+                    "No matching symbol definition was indexed in this file.",
+                ))?;
+                if definitions.next().is_some() {
+                    return Err(Error::Conflict(
+                        "This file defines that name more than once. Use the line range from the outline.",
+                    ));
+                }
+                (
+                    Some(symbol.line),
+                    Some(symbol.end_line.unwrap_or(symbol.line)),
+                )
+            } else {
+                (request.start_line, request.end_line)
+            };
+            result.excerpt = Some(read_excerpt(root, path, start, end)?);
         }
         Ok(result)
     }
 }
 
 impl Graph {
+    fn relationships(
+        &self,
+        path: &str,
+        offset: usize,
+        limit: usize,
+        kind: Option<RelationshipKind>,
+        symbol: Option<&str>,
+    ) -> Relationships {
+        let mut total = 0;
+        let mut edges = Vec::new();
+        let mut add_edge = |source: &str, target: &str, symbol: &str, kind| {
+            if total >= offset && edges.len() < limit {
+                edges.push(Edge {
+                    source: source.into(),
+                    target: target.into(),
+                    symbol: symbol.into(),
+                    kind,
+                });
+            }
+            total += 1;
+        };
+        if kind == Some(RelationshipKind::References) {
+            let mut seen = HashSet::new();
+            if let Some(file) = self.files.get(path) {
+                for tag in &file.symbols {
+                    if symbol.is_some_and(|symbol| symbol != tag.name)
+                        || !seen.insert((tag.name.as_str(), tag.definition))
+                    {
+                        continue;
+                    }
+                    let Some(locations) = self.locations.get(&tag.name) else {
+                        continue;
+                    };
+                    let related = if tag.definition {
+                        &locations.references
+                    } else {
+                        &locations.definitions
+                    };
+                    for other in related
+                        .iter()
+                        .map(AsRef::<str>::as_ref)
+                        .filter(|other| *other != path)
+                    {
+                        let (source, target) = if tag.definition {
+                            (other, path)
+                        } else {
+                            (path, other)
+                        };
+                        add_edge(source, target, &tag.name, "reference");
+                    }
+                }
+            }
+        } else {
+            for edge in self.dependencies.iter().filter(|edge| match kind {
+                Some(RelationshipKind::Imports) => edge.source == path,
+                Some(RelationshipKind::Dependents) => edge.target == path,
+                _ => edge.source == path || edge.target == path,
+            }) {
+                add_edge(&edge.source, &edge.target, &edge.symbol, edge.kind);
+            }
+        }
+        Relationships {
+            edges,
+            total,
+            next_offset: next_offset(offset, limit, total),
+        }
+    }
+
+    fn compact_search(&self, query: &str, exact: Option<&str>, request: &Request) -> Search {
+        let terms: Vec<_> = query.split_whitespace().collect();
+        let ranked = if let Some(path) = exact {
+            self.files
+                .get_key_value(path)
+                .map(|(path, _)| (0, path.as_str()))
+                .into_iter()
+                .collect()
+        } else {
+            self.ranked_paths(query, &terms, false)
+        };
+        let matched_count = ranked.len();
+        let offset = if exact.is_some() { 0 } else { request.offset };
+        let files = ranked
+            .into_iter()
+            .skip(offset)
+            .take(AGENT_FILES_PER_QUERY)
+            .map(|(_, path)| {
+                let tags = &self.files[path].symbols;
+                let matches = |tag: &Symbol| {
+                    terms
+                        .iter()
+                        .any(|term| tag.name.to_lowercase().contains(term))
+                };
+                let symbols = if let Some(name) = request.symbol.as_deref() {
+                    tags.iter()
+                        .filter(|tag| tag.definition && tag.name == name)
+                        .take(2)
+                        .cloned()
+                        .collect()
+                } else if exact.is_some() && terms.is_empty() {
+                    if request.wants_source() || request.wants_relationships() {
+                        Vec::new()
+                    } else {
+                        tags.iter()
+                            .filter(|tag| tag.definition)
+                            .take(24)
+                            .cloned()
+                            .collect()
+                    }
+                } else {
+                    let limit = if exact.is_some() { 16 } else { 3 };
+                    tags.iter()
+                        .filter(|tag| tag.definition && matches(tag))
+                        .chain(tags.iter().filter(|tag| !tag.definition && matches(tag)))
+                        .take(limit)
+                        .cloned()
+                        .collect()
+                };
+                FileMatch {
+                    path: path.into(),
+                    symbols,
+                }
+            })
+            .collect();
+        let relationships = exact.filter(|_| request.wants_relationships()).map(|path| {
+            self.relationships(
+                path,
+                request.relationship_offset,
+                request.relationship_limit.unwrap_or(RELATIONSHIP_PAGE_SIZE),
+                request.selected_relationship_kind(),
+                request.relationship_symbol.as_deref().map(str::trim),
+            )
+        });
+        Search {
+            status: self.status.clone(),
+            files,
+            edges: Vec::new(),
+            excerpt: None,
+            matched_count,
+            next_offset: next_offset(offset, AGENT_FILES_PER_QUERY, matched_count),
+            relationships,
+        }
+    }
     fn ranked_paths<'a>(
         &'a self,
         query: &str,
@@ -377,23 +620,13 @@ impl Graph {
             .map(|(_, path)| (path, &self.files[path]))
             .collect();
         let relationships = exact.map(|path| {
-            let mut total = 0;
-            let mut edges = Vec::new();
-            for edge in self
-                .dependencies
-                .iter()
-                .filter(|edge| edge.source == path || edge.target == path)
-            {
-                if total >= relationship_offset && edges.len() < RELATIONSHIP_PAGE_SIZE {
-                    edges.push(edge.clone());
-                }
-                total += 1;
-            }
-            Relationships {
-                edges,
-                total,
-                next_offset: next_offset(relationship_offset, RELATIONSHIP_PAGE_SIZE, total),
-            }
+            self.relationships(
+                path,
+                relationship_offset,
+                RELATIONSHIP_PAGE_SIZE,
+                None,
+                None,
+            )
         });
         let mut selected: HashSet<_> = ranked.iter().map(|(path, _)| *path).collect();
         let mut edges = Vec::new();
@@ -533,10 +766,10 @@ fn read_excerpt(
     end: Option<usize>,
 ) -> Result<Excerpt> {
     let start = start.unwrap_or(1);
-    let end = end.unwrap_or(start.saturating_add(119));
-    if start == 0 || end < start || end - start >= 250 {
+    let end = end.unwrap_or(start.saturating_add(MAX_EXCERPT_LINES - 1));
+    if start == 0 || end < start {
         return Err(Error::InvalidInput(
-            "Select a range of up to 250 lines, starting at line 1 or later.",
+            "Select an increasing line range, starting at line 1 or later.",
         ));
     }
     let canonical = files::existing(root, path)?;
@@ -548,18 +781,16 @@ fn read_excerpt(
     ))?;
     let mut text = String::new();
     let mut last = start - 1;
-    for (index, line) in source
-        .lines()
-        .enumerate()
-        .skip(start - 1)
-        .take(end - start + 1)
-    {
-        if text.len() + line.len() + 1 > 32 * 1024 {
+    let mut lines = source.lines().skip(start - 1).peekable();
+    for _ in 0..(end - start + 1).min(MAX_EXCERPT_LINES) {
+        let Some(line) = lines.peek() else { break };
+        if text.len() + line.len() + 1 > MAX_EXCERPT_BYTES {
             break;
         }
         text.push_str(line);
         text.push('\n');
-        last = index + 1;
+        lines.next();
+        last += 1;
     }
     if last < start {
         return Err(Error::InvalidInput(
@@ -570,6 +801,7 @@ fn read_excerpt(
         path: path.into(),
         start_line: start,
         end_line: last,
+        next_start_line: (last < end && lines.peek().is_some()).then_some(last.saturating_add(1)),
         text,
     })
 }
@@ -652,6 +884,15 @@ fn analyze(
     let Ok((tags, _)) = context.generate_tags(config, source.as_bytes(), None) else {
         return (Vec::new(), Vec::new());
     };
+    let line_starts: Vec<_> = std::iter::once(0)
+        .chain(
+            source
+                .bytes()
+                .enumerate()
+                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
+        )
+        .collect();
+    let line_at = |offset| line_starts.partition_point(|start| *start <= offset);
     let symbols = tags
         .filter_map(|tag| {
             let tag = tag.ok()?;
@@ -659,7 +900,14 @@ fn analyze(
             (name.len() <= 200).then(|| Symbol {
                 name: name.into(),
                 kind: config.syntax_type_name(tag.syntax_type_id).into(),
-                line: tag.span.start.row + 1,
+                line: if tag.is_definition {
+                    line_at(tag.range.start)
+                } else {
+                    tag.span.start.row + 1
+                },
+                end_line: tag
+                    .is_definition
+                    .then(|| line_at(tag.range.end.saturating_sub(1))),
                 definition: tag.is_definition,
             })
         })
@@ -977,6 +1225,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_omits_unrelated_symbols_and_dependencies_from_tool_output() {
+        let mut graph = Graph::default();
+        for index in 0..30 {
+            let path = format!("src/queue-{index:02}.ts");
+            let symbols = (0..24)
+                .map(|id| Symbol {
+                    name: if id == 0 {
+                        "changeQueue".into()
+                    } else {
+                        format!("unrelatedFunction{id}")
+                    },
+                    kind: "function".into(),
+                    line: id + 1,
+                    end_line: Some(id + 1),
+                    definition: true,
+                })
+                .collect();
+            graph.files.insert(
+                path,
+                IndexedFile {
+                    stamp: None,
+                    imports: Vec::new(),
+                    symbols,
+                },
+            );
+        }
+        finish(Path::new("."), &mut graph, false);
+
+        let verbose = graph.search("queue", None, 0, 0, false);
+        let compact = graph.compact_search("queue", None, &Request::default());
+        assert_eq!(compact.matched_count, verbose.matched_count);
+        assert_eq!(compact.files[0].path, verbose.files[0].path);
+        assert_eq!(compact.next_offset, Some(6));
+        assert!(
+            compact
+                .files
+                .iter()
+                .all(|file| file.symbols.len() == 1 && file.symbols[0].name == "changeQueue")
+        );
+        assert!(compact.edges.is_empty() && compact.relationships.is_none());
+        let before = serde_json::to_vec(&verbose).unwrap().len();
+        let after = serde_json::to_vec(&compact).unwrap().len();
+        println!("Discovery response bytes on the same fixture: {before} verbose, {after} compact");
+        assert!(after * 4 < before);
+    }
+
+    #[test]
     fn queries_can_reach_late_files_and_imports_without_returning_the_whole_graph() {
         let mut graph = Graph::default();
         for index in 0..2050 {
@@ -1021,6 +1316,31 @@ mod tests {
             "src/file-0030.ts"
         );
         assert_eq!(remaining_imports.next_offset, None);
+
+        let filtered_request = Request {
+            relationship_kind: Some(RelationshipKind::Imports),
+            relationship_limit: Some(3),
+            ..Request::default()
+        };
+        let first = graph
+            .compact_search("", Some(source), &filtered_request)
+            .relationships
+            .unwrap();
+        assert_eq!(first.total, 30);
+        assert_eq!(first.next_offset, Some(3));
+        let second = graph
+            .compact_search(
+                "",
+                Some(source),
+                &Request {
+                    relationship_offset: first.next_offset.unwrap(),
+                    ..filtered_request
+                },
+            )
+            .relationships
+            .unwrap();
+        assert_eq!(second.edges[0].target, "src/file-0004.ts");
+        assert_eq!(second.next_offset, Some(6));
     }
 }
 mod imports;

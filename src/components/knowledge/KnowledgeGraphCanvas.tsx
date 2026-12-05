@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import type { MemoryGraph, MemoryNodeKind } from "@/lib/backend/memory";
 import { useTheme } from "@/lib/themes";
 import { layout, NODE_HEIGHT, NODE_WIDTH, shortLabel } from "./knowledge-layout";
+import { useGraphViewport } from "./use-graph-viewport";
 
 function loadPositions(key: string): Record<string, XYPosition> {
   try {
@@ -106,6 +107,8 @@ export function KnowledgeGraphCanvas({
   const flow = useRef<ReactFlowInstance | null>(null);
   const storageKey = `ela:knowledge-layout:v1:${layoutKey}`;
   const positions = useRef(loadPositions(storageKey));
+  const { viewport, saveViewport } = useGraphViewport(readOnly ? null : `notes.${layoutKey}.viewport`);
+  const hasSavedViewport = viewport !== undefined;
   const [nodes, setNodes] = useState<Node[]>([]);
   const colors = theme.colors;
   const palette: Record<MemoryNodeKind, string> = useMemo(() => ({
@@ -156,12 +159,15 @@ export function KnowledgeGraphCanvas({
 
   useEffect(() => {
     setNodes(makeNodes());
-    requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
-  }, [makeNodes]);
+    if (!hasSavedViewport) {
+      const frame = requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [makeNodes, hasSavedViewport]);
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!fitOnResize || !container) return;
+    if (!fitOnResize || hasSavedViewport || !container) return;
     let frame = 0;
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(frame);
@@ -172,7 +178,7 @@ export function KnowledgeGraphCanvas({
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [fitOnResize]);
+  }, [fitOnResize, hasSavedViewport]);
 
   const displayNodes = useMemo<Node[]>(
     () => nodes.map((node) => ({
@@ -219,7 +225,12 @@ export function KnowledgeGraphCanvas({
     for (const node of graph.nodes) delete positions.current[node.id];
     savePositions(storageKey, positions.current);
     setNodes(makeNodes(true));
-    requestAnimationFrame(() => void flow.current?.fitView({ padding: 0.2 }));
+    requestAnimationFrame(() => void moveViewport((instance) => instance.fitView({ padding: 0.2 })));
+  }
+
+  async function moveViewport(action: (instance: ReactFlowInstance) => Promise<boolean>) {
+    const instance = flow.current;
+    if (instance && await action(instance)) saveViewport(instance.getViewport());
   }
 
   return (
@@ -254,7 +265,9 @@ export function KnowledgeGraphCanvas({
         deleteKeyCode={null}
         nodeTypes={nodeTypes}
         proOptions={{ hideAttribution: true }}
-        fitView
+        defaultViewport={viewport}
+        fitView={!viewport}
+        onMoveEnd={(event, next) => { if (event) saveViewport(next); }}
         fitViewOptions={{ padding: 0.2 }}
         minZoom={0.1}
         maxZoom={2}
@@ -263,13 +276,13 @@ export function KnowledgeGraphCanvas({
         <GraphDots color={colors.mutedForeground} />
       </ReactFlow>}
       <div data-slot="knowledge-graph-toolbar" className="absolute top-3 left-3 flex items-center gap-1 rounded-lg border border-border/70 bg-card/95 p-1 shadow-sm">
-        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom in" title="Zoom in" onClick={() => void flow.current?.zoomIn()}>
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom in" title="Zoom in" onClick={() => void moveViewport((instance) => instance.zoomIn())}>
           <Plus className="size-3.5" />
         </Button>
-        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom out" title="Zoom out" onClick={() => void flow.current?.zoomOut()}>
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Zoom out" title="Zoom out" onClick={() => void moveViewport((instance) => instance.zoomOut())}>
           <Minus className="size-3.5" />
         </Button>
-        <Button type="button" variant="ghost" size="icon-xs" aria-label="Fit graph" title="Fit graph" onClick={() => void flow.current?.fitView({ padding: 0.2 })}>
+        <Button type="button" variant="ghost" size="icon-xs" aria-label="Fit graph" title="Fit graph" onClick={() => void moveViewport((instance) => instance.fitView({ padding: 0.2 }))}>
           <Maximize className="size-3.5" />
         </Button>
         {!readOnly && <>

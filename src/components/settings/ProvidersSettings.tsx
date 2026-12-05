@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 import { Check, LoaderCircle, Plus, Search } from "lucide-react";
 import { toast } from "sonner";
 import { AgentIcon } from "@/components/chat/AgentPicker";
@@ -40,7 +41,8 @@ export function ProvidersSettings({ catalog, onOpenRuntimes, initialProviderId }
   const [registry, setRegistry] = useState<CatalogProvider[] | null>(null);
   const [loadingRegistry, setLoadingRegistry] = useState(false);
   const [registryRequest, setRegistryRequest] = useState(0);
-  const [query, setQuery] = useState("");
+  const [savedQuery, setQuery] = useLayoutPreference("providers.search");
+  const query = savedQuery ?? "";
   const selectedProvider = editing?.settings.kind === "openCodeCatalog"
     ? registry?.find((provider) => provider.id === editing.catalogId)
     : undefined;

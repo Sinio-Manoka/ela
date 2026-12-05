@@ -43,6 +43,7 @@ interface AIContextMeterProps {
   onCompact?: () => void;
   compactDisabled?: boolean;
   compacting?: boolean;
+  usagePending?: boolean;
   /** Shown beside the meter, like the footer of a prompt box. */
   model?: string;
   defaultOpen?: boolean;
@@ -402,6 +403,7 @@ export default function AIContextMeter({
   onCompact,
   compactDisabled = false,
   compacting = false,
+  usagePending = false,
   model = "Claude Opus",
   defaultOpen = false,
   compact = false,
@@ -432,6 +434,7 @@ export default function AIContextMeter({
   const usageLabel = limit
     ? `${used.toLocaleString()} of ${limit.toLocaleString()} tokens`
     : `${used.toLocaleString()} tokens used`;
+  const pendingLabel = "Waiting for updated token usage";
   const shownShare = useTweened(share);
   const [open, setOpen] = useState(defaultOpen);
   const panelId = useId();
@@ -476,7 +479,7 @@ export default function AIContextMeter({
           <button
             aria-controls={panelId}
             aria-expanded={open}
-            aria-label={limit ? `Context ${Math.round(share * 100)}% full. Show breakdown` : `Context · ${usageLabel}`}
+            aria-label={usagePending ? `Context · ${pendingLabel}` : limit ? `Context ${Math.round(share * 100)}% full. Show breakdown` : `Context · ${usageLabel}`}
             className={cn(
               "flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs outline-hidden transition-colors duration-150 hover:bg-black/5 focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:hover:bg-white/10",
               open && "bg-black/5 dark:bg-white/10",
@@ -484,12 +487,12 @@ export default function AIContextMeter({
             )}
             onClick={() => setOpen((value) => !value)}
             ref={triggerRef}
-            title={`Context · ${usageLabel}`}
+            title={`Context · ${usagePending ? pendingLabel : usageLabel}`}
             type="button"
           >
             <Ring share={shownShare} />
             <span className="font-medium tabular-nums">
-              {limit || !used ? `${Math.round(shownShare * 100)}%` : `${formatTokens(used)} used`}
+              {usagePending ? "—" : limit || !used ? `${Math.round(shownShare * 100)}%` : `${formatTokens(used)} used`}
             </span>
           </button>
           {/* After the trigger in the DOM, so Tab moves from it into the
@@ -509,7 +512,7 @@ export default function AIContextMeter({
                 initial={{ opacity: 0, scale: 0.97, y: 4 }}
                 transition={{ duration: 0.16, ease: EASE_OUT }}
               >
-                {limit ? <Breakdown
+                {limit && !usagePending ? <Breakdown
                   colors={colors}
                   compactAt={compactAt}
                   limit={limit}
@@ -517,7 +520,7 @@ export default function AIContextMeter({
                   segments={segments}
                 /> : <div className="flex w-72 items-center justify-between px-3 py-2">
                   <span className="text-sm font-medium">Context</span>
-                  <span className="text-xs text-muted-foreground">{usageLabel}</span>
+                  <span className="text-xs text-muted-foreground">{usagePending ? pendingLabel : usageLabel}</span>
                 </div>}
                 {handleCompact && (
                   <div className="mx-3 flex items-center justify-between gap-2 border-t border-border pt-3 pb-3">

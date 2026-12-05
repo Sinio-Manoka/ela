@@ -208,7 +208,7 @@ impl Drop for Active<'_> {
 }
 
 impl Agents {
-    pub fn compact(&self, store: &Store, providers: &ProviderService, id: Uuid) -> Result<TurnStatus> {
+    pub fn compact(&self, store: &Store, providers: &ProviderService, id: Uuid) -> Result<Option<Message>> {
         self.compact_session(store, id, |runtime, root, provider_id, model_id| {
             let binding = provider_id.map(|id| providers.bind(id, runtime, model_id)).transpose()?;
             Driver::open(runtime, &mut runtimes::command(store, runtime, root)?, binding)
@@ -220,7 +220,7 @@ impl Agents {
         store: &Store,
         id: Uuid,
         spawn: impl FnOnce(RuntimeKind, &Path, Option<Uuid>, Option<&str>) -> Result<Driver>,
-    ) -> Result<TurnStatus> {
+    ) -> Result<Option<Message>> {
         let active = self.reserve(id)?;
         let journal = Journal::new(store, id);
         let _lock = journal.reserve_turn()?;
@@ -243,7 +243,7 @@ impl Agents {
             &root, Some(remote_id), PermissionMode::Ask, session.model_id.as_deref(), &instructions,
         )?;
         if active.control.cancelled.load(Ordering::Relaxed) {
-            return Ok(TurnStatus::Cancelled);
+            return Ok(None);
         }
         let mut used = None;
         let mut limit = None;
@@ -253,13 +253,13 @@ impl Agents {
         })?;
         if status == TurnStatus::Completed {
             sessions::set_notes_pending(store, id, true)?;
-            let mut trace = vec![TraceEntry::ContextCompaction];
-            if used.is_some() {
-                trace.push(TraceEntry::ContextUsage {
+            let trace = vec![
+                TraceEntry::ContextCompaction,
+                TraceEntry::ContextUsage {
                     used, limit, runtime: session.runtime, model: session.model_id, provider: session.provider_id,
-                });
-            }
-            journal.append(Message {
+                },
+            ];
+            let marker = Message {
                 turn_id: Uuid::new_v4(),
                 role: MessageRole::Assistant,
                 text: String::new(),
@@ -267,9 +267,11 @@ impl Agents {
                 status: Some(status),
                 attachments: Vec::new(),
                 trace,
-            })?;
+            };
+            journal.append(marker.clone())?;
+            return Ok(Some(marker));
         }
-        Ok(status)
+        Ok(None)
     }
 
     pub fn send(

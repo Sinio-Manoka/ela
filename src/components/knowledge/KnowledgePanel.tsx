@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Brain, ChevronRight, Folder, Network, NotebookText, Trash2 } from "lucide-react";
+import { Brain, ChevronRight, LibraryBig, Network, NotebookText, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import {
@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { useProjectExpansion } from "@/hooks/use-layout-preference";
 import type { MemoryScope } from "@/lib/backend/memory";
 import type { Workspace } from "@/lib/backend/workspaces";
 import { cn } from "@/lib/utils";
@@ -39,7 +40,7 @@ export function KnowledgePanel({
 }: KnowledgePanelProps) {
   const [deleteTarget, setDeleteTarget] = useState<Workspace | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [expansion, setExpansion] = useState<Record<string, boolean>>({});
+  const { isExpanded, setExpanded } = useProjectExpansion("knowledge");
 
   async function clearProjectKnowledge() {
     if (!deleteTarget || isDeleting) return;
@@ -101,19 +102,19 @@ export function KnowledgePanel({
                 const selected =
                   activeScope.type === "workspace" &&
                   activeScope.workspaceId === workspace.id;
-                const expanded = expansion[workspace.id] ?? selected;
+                const expanded = isExpanded(workspace.id, selected);
                 return (
                   <div key={workspace.id}>
                     <div className="group flex h-8 items-center gap-1 rounded-md pr-1 text-foreground/75 hover:bg-accent/45 hover:text-foreground">
                       <button
                         type="button"
                         aria-expanded={expanded}
-                        onClick={() => setExpansion((current) => ({ ...current, [workspace.id]: !expanded }))}
+                        onClick={() => setExpanded(workspace.id, !expanded)}
                         className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left"
                       >
                         <ChevronRight className={cn("size-3 shrink-0 transition-transform", expanded && "rotate-90")} aria-hidden />
-                        <Folder
-                          className="size-4 shrink-0 text-muted-foreground"
+                        <LibraryBig
+                          className="size-4 shrink-0 text-primary"
                           aria-hidden="true"
                         />
                         <span className="truncate text-xs font-medium">

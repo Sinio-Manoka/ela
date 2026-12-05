@@ -143,7 +143,8 @@ async fn code_graph_uses_only_the_current_enabled_project_and_revokes_access() {
     for index in 0..54 {
         std::fs::write(root.join(format!("nested/file-{index:02}.txt")), "indexed fixture").unwrap();
     }
-    std::fs::write(std::path::Path::new(&project.path).join("worker.ts"), "export function collectNodes() {}").unwrap();
+    std::fs::write(root.join("worker.ts"), "export function collectNodes() {\n  return [];\n}\n").unwrap();
+    std::fs::write(root.join("nested/file-00.txt"), "example\n".repeat(330)).unwrap();
     let caller = std::path::Path::new(&project.path).join("caller.tsx");
     std::fs::write(&caller, "import { collectNodes } from '@local/worker'; export function App() { collectNodes(); return <div/>; }").unwrap();
     std::fs::write(std::path::Path::new(&other.path).join("private.ts"), "export function collectNodes() {}").unwrap();
@@ -151,7 +152,7 @@ async fn code_graph_uses_only_the_current_enabled_project_and_revokes_access() {
     assert!(client.list_all_tools().await.unwrap().iter().any(|tool| tool.name == "search_code_graph"));
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let result = result_json(call(&client, "search_code_graph", json!({"query":"collectNodes"})).await);
+            let result = result_json(call(&client, "search_code_graph", json!({"query":"collectNodes","includeRelationships":true})).await);
             assert!(!result["files"].to_string().contains("private.ts"));
             if result["status"]["building"] == false {
                 assert_eq!(result["files"][0]["path"], "worker.ts");
@@ -177,16 +178,42 @@ async fn code_graph_uses_only_the_current_enabled_project_and_revokes_access() {
     let later = result_json(call(&client, "search_code_graph", json!({"query":"nested/file","offset":48})).await);
     assert_eq!(later["matchedCount"], 54);
     assert_eq!(later["files"][0]["path"], "nested/file-48.txt");
-    let rust_file = result_json(call(&client, "search_code_graph", json!({"path":"src/lib.rs","includeSource":false})).await);
+    let rust_file = result_json(call(&client, "search_code_graph", json!({"path":"src/lib.rs","includeRelationships":true})).await);
     assert!(rust_file["excerpt"].is_null());
     assert_eq!(rust_file["relationships"]["edges"][0]["target"], "src/utils.rs");
     let filtered = hub.code_graphs.overview(root, "caller.tsx", 0).unwrap();
     let filtered = serde_json::to_value(filtered).unwrap();
     assert_eq!(filtered["paths"], json!(["caller.tsx"]));
-    let related = result_json(call(&client, "search_code_graph", json!({"path":"caller.tsx","includeSource":false})).await);
+    let related = result_json(call(&client, "search_code_graph", json!({"path":"caller.tsx","includeRelationships":true})).await);
     assert_eq!(related["relationships"]["edges"][0]["target"], "worker.ts");
+    let imports = result_json(call(&client, "search_code_graph",
+        json!({"path":"caller.tsx","relationshipKind":"imports","relationshipLimit":1})).await);
+    assert_eq!(imports["relationships"]["edges"][0]["target"], "worker.ts");
+    assert!(imports["excerpt"].is_null());
+    assert_eq!(imports["files"][0]["symbols"], json!([]));
+    let dependents = result_json(call(&client, "search_code_graph",
+        json!({"path":"worker.ts","relationshipKind":"dependents"})).await);
+    assert_eq!(dependents["relationships"]["edges"][0]["source"], "caller.tsx");
+    let references = result_json(call(&client, "search_code_graph",
+        json!({"path":"worker.ts","relationshipSymbol":"collectNodes"})).await);
+    let references = references["relationships"]["edges"].as_array().unwrap();
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0]["kind"], "reference");
+    assert_eq!(references[0]["symbol"], "collectNodes");
+    assert_eq!(references[0]["source"], "caller.tsx");
+    assert_eq!(call(&client, "search_code_graph",
+        json!({"query":"collectNodes","relationshipKind":"references"})).await.is_error, Some(true));
     let result = result_json(call(&client, "search_code_graph", json!({"path":"worker.ts","startLine":1,"endLine":1})).await);
-    assert_eq!(result["excerpt"]["text"], "export function collectNodes() {}\n");
+    assert_eq!(result["excerpt"]["text"], "export function collectNodes() {\n");
+    assert_eq!(result["files"][0]["symbols"], json!([]));
+    let outline = result_json(call(&client, "search_code_graph", json!({"path":"worker.ts"})).await);
+    assert!(outline["excerpt"].is_null() && outline["relationships"].is_null());
+    assert_eq!(outline["files"][0]["symbols"][0]["endLine"], 3);
+    let by_symbol = result_json(call(&client, "search_code_graph", json!({"path":"worker.ts","symbol":"collectNodes"})).await);
+    assert_eq!(by_symbol["excerpt"]["text"], "export function collectNodes() {\n  return [];\n}\n");
+    let ranged = result_json(call(&client, "search_code_graph", json!({"path":"nested/file-00.txt","startLine":1,"endLine":330})).await);
+    assert_eq!(ranged["excerpt"]["endLine"], 120);
+    assert_eq!(ranged["excerpt"]["nextStartLine"], 121);
     assert_eq!(call(&client, "search_code_graph", json!({"path":"../private.ts"})).await.is_error, Some(true));
     assert_eq!(call(&client, "query_knowledge", json!({"query":"old path"})).await.is_error, Some(true));
     std::fs::write(&caller, "export function Changed() { return <div/>; }").unwrap();

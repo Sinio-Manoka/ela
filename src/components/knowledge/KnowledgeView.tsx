@@ -24,7 +24,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
+import { PersistentTextarea } from "@/components/ui/persistent-textarea";
 import {
   applyMemoryGraphEdits,
   getMemoryGraph,
@@ -35,6 +35,7 @@ import {
   type MemoryScope,
 } from "@/lib/backend/memory";
 import { KnowledgeGraphCanvas } from "./KnowledgeGraphCanvas";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 
 const NODE_KINDS: readonly MemoryNodeKind[] = [
   "fact", "decision", "preference", "convention", "note",
@@ -63,13 +64,14 @@ export function KnowledgeView({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState("");
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const scopeKey = scope.type === "global" ? "global" : scope.workspaceId;
+  const [savedFilter, setFilter] = useLayoutPreference(`notes.${scopeKey}.filter`);
+  const filter = savedFilter ?? "";
+  const [selectedNodeId, setSelectedNodeId] = useLayoutPreference(`notes.${scopeKey}.node`);
   const [openNodeId, setOpenNodeId] = useState<string | null>(null);
   const [draft, setDraft] = useState<MemoryNode | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const loadVersion = useRef(0);
-  const scopeKey = scope.type === "global" ? "global" : scope.workspaceId;
   const title = scope.type === "global" ? "Personal knowledge" : `${workspaceName ?? "Project"} knowledge`;
 
   const refresh = useCallback(async () => {
@@ -90,8 +92,6 @@ export function KnowledgeView({
   }, [scope]);
 
   useEffect(() => {
-    setFilter("");
-    setSelectedNodeId(null);
     setOpenNodeId(null);
     setDraft(null);
     setConfirmDelete(false);
@@ -264,7 +264,7 @@ export function KnowledgeView({
                 </label>
                 <label className="block space-y-1.5 text-xs">
                   <span>Markdown</span>
-                  <Textarea value={draft.content} disabled={saving} onChange={(event) => setDraft({ ...draft, content: event.target.value })} className="min-h-56 resize-y font-mono text-xs" />
+                  <PersistentTextarea preference="notes.editor-height" value={draft.content} disabled={saving} onChange={(event) => setDraft({ ...draft, content: event.target.value })} className="min-h-56 resize-y font-mono text-xs" />
                 </label>
               </div>
               <DialogFooter className="shrink-0">

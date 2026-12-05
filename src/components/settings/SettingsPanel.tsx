@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useLayoutPreference } from "@/hooks/use-layout-preference";
 import {
   Check,
   ChevronLeft,
@@ -76,10 +77,14 @@ export function SettingsPanel({
   const shouldReduceMotion = useReducedMotion();
 
   const [fonts, setFonts] = useState<AvailableFont[]>(() => [...BUNDLED_FONTS]);
-  const [fontQuery, setFontQuery] = useState("");
-  const [themeQuery, setThemeQuery] = useState("");
-  const [themeAppearanceFilter, setThemeAppearanceFilter] = useState<"all" | "light" | "dark">("all");
-  const [iconQuery, setIconQuery] = useState("");
+  const [savedFontQuery, setFontQuery] = useLayoutPreference("appearance.font-search");
+  const [savedThemeQuery, setThemeQuery] = useLayoutPreference("appearance.theme-search");
+  const [savedThemeFilter, setThemeAppearanceFilter] = useLayoutPreference("appearance.theme-filter");
+  const [savedIconQuery, setIconQuery] = useLayoutPreference("appearance.icon-search");
+  const fontQuery = savedFontQuery ?? "";
+  const themeQuery = savedThemeQuery ?? "";
+  const themeAppearanceFilter = savedThemeFilter === "light" || savedThemeFilter === "dark" ? savedThemeFilter : "all";
+  const iconQuery = savedIconQuery ?? "";
   const [providerToEdit, setProviderToEdit] = useState<string>();
   const themesSectionRef = useRef<HTMLElement>(null);
   const iconsSectionRef = useRef<HTMLElement>(null);

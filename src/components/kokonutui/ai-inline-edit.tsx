@@ -1009,32 +1009,8 @@ function PromptBar({
 }) {
   return (
     <>
-      <form
-        className="flex h-11 items-center gap-2 pr-1.5 pl-3"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (instruction.trim()) {
-            onRun(instruction.trim());
-          }
-        }}
-      >
-        <input
-          aria-label="Tell AI how to edit the selection"
-          className="min-w-0 flex-1 bg-transparent text-[13px] text-zinc-900 caret-sky-500 outline-hidden placeholder:text-zinc-400 dark:text-zinc-100 dark:caret-sky-400 dark:placeholder:text-zinc-500 [@media(pointer:coarse)]:text-base"
-          onChange={(event) => onInstruction(event.target.value)}
-          placeholder="Ask AI to edit…"
-          ref={inputRef}
-          value={instruction}
-        />
-        <button
-          aria-label="Rewrite"
-          className="flex size-7 shrink-0 items-center justify-center rounded-full bg-zinc-900 text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.14),0_1px_2px_rgb(0_0_0/0.16)] transition-[background-color,opacity] duration-150 hover:bg-zinc-800 active:bg-zinc-700 disabled:opacity-30 dark:bg-white dark:text-zinc-900 dark:active:bg-zinc-300 dark:hover:bg-zinc-200"
-          disabled={!instruction.trim()}
-          type="submit"
-        >
-          <ArrowUp className="size-3.5" />
-        </button>
-      </form>
+      <AIInlinePrompt label="Tell AI how to edit the selection" placeholder="Ask AI to edit…" actionLabel="Rewrite"
+        inputRef={inputRef} value={instruction} onChange={onInstruction} onSubmit={onRun} />
       {error ? (
         <p
           className="px-3 pb-2 text-[12px] text-rose-600 dark:text-rose-400"
@@ -1056,6 +1032,33 @@ function PromptBar({
         ))}
       </div>
     </>
+  );
+}
+
+export function AIInlinePrompt({ label, placeholder, actionLabel, value, inputRef, onChange, onSubmit, disabled }: {
+  label: string;
+  placeholder: string;
+  actionLabel: string;
+  value: string;
+  inputRef: RefObject<HTMLInputElement | null>;
+  onChange: (value: string) => void;
+  onSubmit: (value: string) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <form className="flex h-11 items-center gap-2 px-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!disabled && value.trim()) onSubmit(value.trim());
+      }}>
+      <input aria-label={label} ref={inputRef} value={value}
+        onChange={(event) => onChange(event.target.value)} placeholder={placeholder} disabled={disabled}
+        className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground caret-primary outline-hidden placeholder:text-muted-foreground [@media(pointer:coarse)]:text-base" />
+      <button aria-label={actionLabel} type="submit" disabled={disabled || !value.trim()}
+        className="grid size-7 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-30">
+        <ArrowUp aria-hidden="true" className="size-3.5" />
+      </button>
+    </form>
   );
 }
 

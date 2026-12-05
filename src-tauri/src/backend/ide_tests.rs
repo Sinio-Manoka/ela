@@ -163,6 +163,8 @@ fn git_push_sends_only_the_reviewed_branch_and_sets_upstream() {
         serde_json::to_value(&upstream).unwrap()["hasUpstream"],
         true
     );
+    assert_eq!(serde_json::to_value(&upstream).unwrap()["ahead"], 0);
+    assert_eq!(serde_json::to_value(&upstream).unwrap()["behind"], 0);
     git_fixture(root, &["mv", "note.txt", "renamed.txt"]);
     let diff = git::diff(
         root,
@@ -182,6 +184,77 @@ fn git_push_sends_only_the_reviewed_branch_and_sets_upstream() {
         .unwrap();
     assert!(staged.ends_with("fixture"));
     assert!(worktree.ends_with("unstaged revision"));
+
+    git::commit(root, "Rename note").unwrap();
+    let ahead = git::push_target(root).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(&ahead).unwrap()["ahead"], 1);
+    let other = temp.workspace("other clone");
+    git_fixture(Path::new(&other), &["clone", "-qb", "main", &remote, "."]);
+    git_fixture(Path::new(&other), &["config", "user.name", "Ela Test"]);
+    git_fixture(Path::new(&other), &["config", "user.email", "ela@example.test"]);
+    git_fixture(Path::new(&other), &["config", "commit.gpgsign", "false"]);
+    fs::write(Path::new(&other).join("other.txt"), "Other commit\n").unwrap();
+    git::set_staged(Path::new(&other), &["other.txt".into()], true).unwrap();
+    git::commit(Path::new(&other), "Add remote note").unwrap();
+    git_fixture(Path::new(&other), &["push", "-q", "origin", "main"]);
+    assert!(matches!(git::push(root, &ahead), Err(Error::Runtime(message)) if message.contains("integrate")));
+}
+
+#[test]
+fn git_commit_context_prefers_the_index_and_can_use_unstaged_changes() {
+    let temp = TestDirectory::new();
+    let folder = temp.workspace("commit context");
+    let root = Path::new(&folder);
+    git_fixture(root, &["init", "-qb", "main"]);
+    fs::write(root.join(".env"), "SECRET=private-fixture\n").unwrap();
+    fs::write(root.join("note.txt"), "new note\n").unwrap();
+    let unstaged = serde_json::to_value(git::commit_context(root).unwrap()).unwrap();
+    assert_eq!(unstaged["scope"], "working tree");
+    assert_eq!(unstaged["files"], json!([["note.txt", "?"]]));
+    assert!(unstaged["diff"].as_str().unwrap().contains("+new note"));
+    assert_eq!(unstaged["truncated"], true);
+    assert!(!unstaged.to_string().contains("private-fixture"));
+
+    git::set_staged(root, &["note.txt".into()], true).unwrap();
+    fs::write(root.join("note.txt"), "unstaged revision\n").unwrap();
+    let staged = serde_json::to_value(git::commit_context(root).unwrap()).unwrap();
+    assert_eq!(staged["scope"], "staged");
+    assert_eq!(staged["files"], json!([["note.txt", "A"]]));
+    assert!(staged["diff"].as_str().unwrap().contains("+new note"));
+    assert!(!staged.to_string().contains("unstaged revision"));
+}
+
+#[test]
+fn git_stage_all_stages_additions_edits_and_deletions_within_the_workspace() {
+    let temp = TestDirectory::new();
+    let folder = temp.workspace("stage all");
+    let root = Path::new(&folder);
+    git_fixture(root, &["init", "-qb", "main"]);
+    git_fixture(root, &["config", "user.name", "Ela Test"]);
+    git_fixture(root, &["config", "user.email", "ela@example.test"]);
+    git_fixture(root, &["config", "commit.gpgsign", "false"]);
+    fs::create_dir(root.join("project")).unwrap();
+    fs::write(root.join(".gitignore"), "*.ignore\n").unwrap();
+    fs::write(root.join("project/edit.txt"), "before\n").unwrap();
+    fs::write(root.join("project/delete.txt"), "delete\n").unwrap();
+    git::stage_all(root).unwrap();
+    git::commit(root, "Seed repository").unwrap();
+
+    fs::write(root.join("project/edit.txt"), "after\n").unwrap();
+    fs::remove_file(root.join("project/delete.txt")).unwrap();
+    fs::write(root.join("project/new.txt"), "new\n").unwrap();
+    fs::write(root.join("project/local.ignore"), "ignored\n").unwrap();
+    fs::write(root.join("outside.txt"), "outside the workspace\n").unwrap();
+    git::stage_all(&root.join("project")).unwrap();
+
+    let changes = git::status(root).unwrap();
+    let staged: Vec<_> = changes.iter()
+        .filter(|change| !matches!(change.index, ' ' | '?'))
+        .map(|change| (change.path.as_str(), change.index))
+        .collect();
+    assert_eq!(staged, [("project/delete.txt", 'D'), ("project/edit.txt", 'M'), ("project/new.txt", 'A')]);
+    assert!(changes.iter().any(|change| change.path == "outside.txt" && change.index == '?'));
+    assert!(!changes.iter().any(|change| change.path.ends_with(".ignore")));
 }
 
 #[test]

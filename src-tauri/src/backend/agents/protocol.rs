@@ -409,6 +409,7 @@ impl Driver {
             self.prompt(session, "/compact".into(), PermissionMode::Ask, None, &[])?
         };
         let mut confirmed = false;
+        let mut antigravity_usage_reported = false;
         let mut terminal = None;
         let mut cancellation = None;
         let started = Instant::now();
@@ -469,6 +470,11 @@ impl Driver {
                 return Err(Error::Runtime(update["error"].as_str().unwrap_or("Context compaction failed.").into()));
             }
             if let Some((used, limit)) = super::context_usage(method, params) {
+                if self.kind == RuntimeKind::Antigravity && used.is_some() {
+                    // Antigravity's native /compact sends usage_update and ends the
+                    // turn without an ACP compaction_update.
+                    antigravity_usage_reported = true;
+                }
                 update_usage(used, limit);
             }
             if codex && method == "turn/completed" {
@@ -481,7 +487,11 @@ impl Driver {
             }
         }
         let status = terminal.unwrap_or(TurnStatus::Cancelled);
-        if status == TurnStatus::Completed && !confirmed && self.kind != RuntimeKind::Copilot {
+        if status == TurnStatus::Completed
+            && !confirmed
+            && !antigravity_usage_reported
+            && self.kind != RuntimeKind::Copilot
+        {
             return Err(Error::Runtime("The agent did not confirm that it compacted this chat.".into()));
         }
         Ok(status)
